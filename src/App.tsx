@@ -1,49 +1,727 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+
+import { useEffect, useState } from "react";
+
+import Sidebar, { type Page } from "./components/Sidebar";
+
+import Chat from "./components/Chat";
+
+import RoutingSettings from "./components/RoutingSettings";
+
+import ConfirmDialog from "./components/ConfirmDialog";
+
+
+import {
+  saveApiKey,
+  hasApiKey,
+  deleteApiKey,
+  type AIProvider,
+} from "./services/secureStorage";
+
+import { listTokenMurahModels } from "./services/ai";
+
+// Service untuk mengelola percakapan
+import {
+  createConversation,
+  listConversations,
+  listArchivedConversations,
+  deleteConversation,
+  updateConversationTitle,
+  archiveConversation,
+  restoreConversation,
+  searchConversations,
+  type Conversation,
+} from "./services/conversation";
+
+// Available AI providers
+const providers: {
+  id: AIProvider;
+  name: string;
+  description: string;
+}[] = [
+    {
+      id: "tokenmurah",
+      name: "TokenMurah",
+      description: "Primary AI provider",
+    },
+    {
+      id: "openai",
+      name: "OpenAI",
+      description: "Direct OpenAI API",
+    },
+    {
+      id: "gemini",
+      name: "Google Gemini",
+      description: "Direct Gemini API",
+    },
+  ];
+
+// Page titles and descriptions
+const pageInfo: Record<Page, { title: string; description: string }> = {
+  dashboard: {
+    title: "Dashboard",
+    description: "Your personal workspace, all in one place.",
+  },
+  chat: {
+    title: "AI Chat",
+    description: "A space to think, explore, and get things done.",
+  },
+  tasks: {
+    title: "Tasks",
+    description: "Keep track of what needs to get done.",
+  },
+  scheduling: {
+    title: "Scheduling",
+    description: "Manage your time and upcoming events.",
+  },
+  memory: {
+    title: "Memory",
+    description: "Your personal context and saved memories.",
+  },
+  knowledge: {
+    title: "Knowledge",
+    description: "Your personal library of knowledge.",
+  },
+  history: {
+    title: "History",
+    description: "Revisit your previous conversations.",
+  },
+  insights: {
+    title: "Insights",
+    description: "Understand your activity and patterns.",
+  },
+  settings: {
+    title: "Settings",
+    description: "Configure AERA and manage your preferences.",
+  },
+};
 
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+  // Current selected page
+  const [activePage, setActivePage] = useState<Page>("dashboard");
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+  // Daftar seluruh percakapan aktif & terarsip
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [archivedConversations, setArchivedConversations] = useState<Conversation[]>([]);
+
+  // ID percakapan yang sedang dibuka
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+
+  // Status pemuatan daftar percakapan
+  const [loadingConversations, setLoadingConversations] = useState(true);
+
+  // State dialog konfirmasi hapus percakapan
+  const [deleteTarget, setDeleteTarget] = useState<{
+    id: string;
+    title: string;
+    isArchived: boolean;
+  } | null>(null);
+  const [isDeletingConversation, setIsDeletingConversation] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+
+  // API provider connection status
+  const [statuses, setStatuses] = useState<Record<AIProvider, boolean>>({
+    tokenmurah: false,
+    openai: false,
+    gemini: false,
+  });
+
+  // Temporary API key input values
+  const [apiKeys, setApiKeys] = useState<Record<AIProvider, string>>({
+    tokenmurah: "",
+    openai: "",
+    gemini: "",
+  });
+
+  // Loading and operation states
+  const [loading, setLoading] = useState(true);
+  const [busyProvider, setBusyProvider] = useState<AIProvider | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  // Feedback and model catalog
+  const [notice, setNotice] = useState("");
+  const [models, setModels] = useState<string[]>([]);
+
+  // Check which API keys are already stored in Keychain
+  async function refreshStatuses() {
+    try {
+      const results = await Promise.all(
+        providers.map(async (provider) => ({
+          id: provider.id,
+          saved: await hasApiKey(provider.id),
+        })),
+      );
+
+      setStatuses((previous) => {
+        const updated = { ...previous };
+
+        for (const result of results) {
+          updated[result.id] = result.saved;
+        }
+
+        return updated;
+      });
+    } catch (error) {
+      setNotice(`Failed to check Keychain: ${String(error)}`);
+    } finally {
+      setLoading(false);
+    }
   }
 
+  // Run the Keychain check when the app starts
+  useEffect(() => {
+    void refreshStatuses();
+  }, []);
+
+  // Memuat daftar percakapan aktif dan terarsip dari SQLite
+  async function loadConversations() {
+    setLoadingConversations(true);
+
+    try {
+      const [activeResult, archivedResult] = await Promise.all([
+        listConversations(),
+        listArchivedConversations(),
+      ]);
+
+      setConversations(activeResult);
+      setArchivedConversations(archivedResult);
+
+      // Pertahankan percakapan yang sedang dibuka (baik aktif maupun arsip), atau pilih yang pertama
+      setActiveConversationId((currentId) => {
+        if (
+          currentId &&
+          (activeResult.some((item) => item.id === currentId) ||
+            archivedResult.some((item) => item.id === currentId))
+        ) {
+          return currentId;
+        }
+
+        return activeResult.length > 0 ? activeResult[0].id : null;
+      });
+    } catch (error) {
+      console.error("Failed to load conversations:", error);
+    } finally {
+      setLoadingConversations(false);
+    }
+  }
+
+  // Memuat percakapan ketika aplikasi pertama kali dibuka
+  useEffect(() => {
+    void loadConversations();
+  }, []);
+
+  // Memperbarui daftar percakapan ketika judul berubah
+useEffect(() => {
+  // Dengarkan event perubahan percakapan dari Chat
+  const handleConversationUpdate = () => {
+      void loadConversations();
+  };
+
+  window.addEventListener(
+      "conversation-updated",
+      handleConversationUpdate
+  );
+
+  // Hapus listener ketika komponen dilepas
+  return () => {
+      window.removeEventListener(
+          "conversation-updated",
+          handleConversationUpdate
+      );
+  };
+}, []);
+
+  // Membuat percakapan baru
+  async function handleNewChat() {
+    try {
+      const conversation = await createConversation("New conversation");
+
+      // Masukkan percakapan baru ke daftar
+      setConversations((previous) => [
+        conversation,
+        ...previous,
+      ]);
+
+      // Jadikan percakapan baru sebagai percakapan aktif
+      setActiveConversationId(conversation.id);
+
+      // Buka halaman AI Chat
+      setActivePage("chat");
+    } catch (error) {
+      console.error("Failed to create conversation:", error);
+    }
+  }
+
+  // Membuka dialog konfirmasi hapus percakapan
+  function requestDeleteConversation(target: {
+    id: string;
+    title: string;
+    isArchived: boolean;
+  }) {
+    setDeleteError("");
+    setDeleteTarget(target);
+  }
+
+  // Menghapus percakapan secara permanen setelah konfirmasi pengguna
+  async function handleConfirmDeleteConversation() {
+    if (!deleteTarget || isDeletingConversation) return;
+
+    const { id } = deleteTarget;
+    setIsDeletingConversation(true);
+    setDeleteError("");
+
+    try {
+      // Hapus percakapan dari SQLite
+      await deleteConversation(id);
+
+      // Ambil ulang daftar percakapan aktif dan terarsip
+      const [remainingActive, remainingArchived] = await Promise.all([
+        listConversations(),
+        listArchivedConversations(),
+      ]);
+      setConversations(remainingActive);
+      setArchivedConversations(remainingArchived);
+
+      // Jika percakapan aktif dihapus, pilih percakapan aktif lain
+      if (activeConversationId === id) {
+        if (remainingActive.length > 0) {
+          setActiveConversationId(remainingActive[0].id);
+          setActivePage("chat");
+        } else {
+          setActiveConversationId(null);
+          setActivePage("dashboard");
+        }
+      }
+
+      setDeleteTarget(null);
+    } catch (error) {
+      console.error("Failed to delete conversation:", error);
+      setDeleteError(`Failed to delete conversation: ${String(error)}`);
+    } finally {
+      setIsDeletingConversation(false);
+    }
+  }
+
+  // Mengarsipkan percakapan dan memindahkan seleksi jika sedang aktif
+  async function handleArchiveConversation(id: string) {
+    try {
+      await archiveConversation(id);
+
+      const [remainingActive, remainingArchived] = await Promise.all([
+        listConversations(),
+        listArchivedConversations(),
+      ]);
+      setConversations(remainingActive);
+      setArchivedConversations(remainingArchived);
+
+      if (activeConversationId === id) {
+        if (remainingActive.length > 0) {
+          setActiveConversationId(remainingActive[0].id);
+          setActivePage("chat");
+        } else {
+          setActiveConversationId(null);
+          setActivePage("dashboard");
+        }
+      }
+    } catch (error) {
+      console.error("Failed to archive conversation:", error);
+      setNotice(`Failed to archive conversation: ${String(error)}`);
+    }
+  }
+
+  // Memulihkan percakapan yang diarsipkan ke daftar aktif
+  async function handleRestoreConversation(id: string) {
+    try {
+      await restoreConversation(id);
+      window.dispatchEvent(new Event("conversation-updated"));
+    } catch (error) {
+      console.error("Failed to restore conversation:", error);
+      setNotice(`Failed to restore conversation: ${String(error)}`);
+    }
+  }
+
+  // Mengubah judul percakapan secara manual dan menyinkronkan sidebar
+  async function handleRenameConversation(id: string, title: string) {
+    await updateConversationTitle(id, title);
+    window.dispatchEvent(new Event("conversation-updated"));
+  }
+
+  // Save an API key securely
+  async function handleSave(provider: AIProvider) {
+    const apiKey = apiKeys[provider].trim();
+
+    if (!apiKey) {
+      setNotice("Please enter an API key first.");
+      return;
+    }
+
+    setBusyProvider(provider);
+    setNotice("");
+
+    try {
+      await saveApiKey(provider, apiKey);
+
+      setApiKeys((previous) => ({
+        ...previous,
+        [provider]: "",
+      }));
+
+      setStatuses((previous) => ({
+        ...previous,
+        [provider]: true,
+      }));
+
+      setNotice(`${provider} API key saved securely.`);
+    } catch (error) {
+      setNotice(`Failed to save API key: ${String(error)}`);
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  // Delete an API key from Keychain
+  async function handleDelete(provider: AIProvider) {
+    setBusyProvider(provider);
+    setNotice("");
+
+    try {
+      await deleteApiKey(provider);
+
+      setStatuses((previous) => ({
+        ...previous,
+        [provider]: false,
+      }));
+
+      setNotice(`${provider} API key deleted.`);
+    } catch (error) {
+      setNotice(`Failed to delete API key: ${String(error)}`);
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  // Retrieve available models from TokenMurah
+  async function handleLoadModels() {
+    setLoadingModels(true);
+    setNotice("");
+
+    try {
+      const result = await listTokenMurahModels();
+      setModels(result);
+      setNotice(`Successfully loaded ${result.length} models.`);
+    } catch (error) {
+      setNotice(`Failed to load models: ${String(error)}`);
+    } finally {
+      setLoadingModels(false);
+    }
+  }
+
+  // Reusable page heading
+  const currentPage = pageInfo[activePage];
+
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
+    <main className="app-shell">
+      {/* Main application navigation */}
+      <Sidebar
+        activePage={activePage}
+        onNavigate={setActivePage}
+        conversations={conversations}
+        archivedConversations={archivedConversations}
+        activeConversationId={activeConversationId}
+        onNewChat={handleNewChat}
+        onSelectConversation={(id) => {
+          // Ganti percakapan yang sedang aktif
+          setActiveConversationId(id);
 
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
+          // Buka halaman AI Chat
+          setActivePage("chat");
         }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
+        onDeleteConversation={requestDeleteConversation}
+        onRenameConversation={handleRenameConversation}
+        onArchiveConversation={handleArchiveConversation}
+        onRestoreConversation={handleRestoreConversation}
+        onSearchConversations={(query) => searchConversations(query)}
+      />
+
+      {/* Main content area */}
+      <section className="main-area">
+        <header className="topbar">
+          <div className="topbar-breadcrumb">
+            <span>AERA</span>
+            <span className="breadcrumb-divider">/</span>
+            <span className="breadcrumb-current">{currentPage.title}</span>
+          </div>
+
+          <div className="topbar-status">
+            <span className="status-indicator" />
+            <span>Personal workspace</span>
+          </div>
+        </header>
+
+        <div className="page-content">
+          {/* Page heading */}
+          <div className="page-heading">
+            <div>
+              <h1>{currentPage.title}</h1>
+              <p>{currentPage.description}</p>
+            </div>
+          </div>
+
+          {/* Dashboard */}
+          {activePage === "dashboard" && (
+            <div className="dashboard-content">
+              <section className="welcome-card">
+                <div className="welcome-icon">
+                  <span>✦</span>
+                </div>
+
+                <div className="welcome-copy">
+                  <span className="eyebrow">YOUR PERSONAL AI ASSISTANT</span>
+                  <h2>Just ask Aera.</h2>
+                  <p>
+                    Your thoughts, tasks, and ideas — all in one place.
+                  </p>
+                </div>
+              </section>
+
+              <div className="dashboard-section-heading">
+                <h2>Workspace</h2>
+                <span>Your personal tools</span>
+              </div>
+
+              <div className="dashboard-grid">
+                {[
+                  {
+                    title: "AI Chat",
+                    description: "Start a conversation with Aera.",
+                    icon: "✦",
+                    page: "chat" as Page,
+                  },
+                  {
+                    title: "Tasks",
+                    description: "Organize your daily activities.",
+                    icon: "✓",
+                    page: "tasks" as Page,
+                  },
+                  {
+                    title: "Scheduling",
+                    description: "Keep your schedule organized.",
+                    icon: "◷",
+                    page: "scheduling" as Page,
+                  },
+                  {
+                    title: "Knowledge",
+                    description: "Explore your personal library.",
+                    icon: "⌘",
+                    page: "knowledge" as Page,
+                  },
+                ].map((item) => (
+                  <button
+                    className="dashboard-card"
+                    key={item.page}
+                    onClick={() => setActivePage(item.page)}
+                  >
+                    <span className="dashboard-card-icon">{item.icon}</span>
+                    <span className="dashboard-card-title">{item.title}</span>
+                    <span className="dashboard-card-description">
+                      {item.description}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <section className="dashboard-footer-card">
+                <div>
+                  <h3>Make Aera yours.</h3>
+                  <p>
+                    Configure your AI providers and choose how Aera responds.
+                  </p>
+                </div>
+
+                <button
+                  className="secondary-button"
+                  onClick={() => setActivePage("settings")}
+                >
+                  Open Settings
+                </button>
+              </section>
+            </div>
+          )}
+
+          {/* Settings */}
+          {activePage === "settings" && (
+            <div className="settings-content">
+              <div className="settings-section-heading">
+                <h2>AI Providers</h2>
+                <p>
+                  Manage the credentials Aera uses to connect to AI services.
+                </p>
+              </div>
+
+              <div className="provider-grid">
+                {providers.map((provider) => (
+                  <article className="provider-card" key={provider.id}>
+                    <div className="provider-card-header">
+                      <div>
+                        <h3>{provider.name}</h3>
+                        <p>{provider.description}</p>
+                      </div>
+
+                      <span
+                        className={`connection-status ${statuses[provider.id] ? "connected" : ""
+                          }`}
+                      >
+                        <span className="connection-dot" />
+                        {loading
+                          ? "Checking"
+                          : statuses[provider.id]
+                            ? "Connected"
+                            : "Not configured"}
+                      </span>
+                    </div>
+
+                    <input
+                      className="settings-input"
+                      type="password"
+                      value={apiKeys[provider.id]}
+                      onChange={(event) =>
+                        setApiKeys((previous) => ({
+                          ...previous,
+                          [provider.id]: event.target.value,
+                        }))
+                      }
+                      placeholder="Enter API key"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+
+                    <div className="provider-actions">
+                      <button
+                        className="primary-button"
+                        onClick={() => void handleSave(provider.id)}
+                        disabled={busyProvider !== null || loading}
+                      >
+                        {busyProvider === provider.id ? "Saving..." : "Save Key"}
+                      </button>
+
+                      {statuses[provider.id] && (
+                        <button
+                          className="danger-button"
+                          onClick={() => void handleDelete(provider.id)}
+                          disabled={busyProvider !== null}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+
+              <section className="settings-card model-catalog">
+                <div>
+                  <h3>TokenMurah Model Catalog</h3>
+                  <p>
+                    Retrieve the models available to your TokenMurah API key.
+                  </p>
+                </div>
+
+                <button
+                  className="secondary-button"
+                  onClick={() => void handleLoadModels()}
+                  disabled={loadingModels || !statuses.tokenmurah}
+                >
+                  {loadingModels ? "Loading models..." : "Load Available Models"}
+                </button>
+
+                {models.length > 0 && (
+                  <div className="model-list">
+                    {models.map((model) => (
+                      <span className="model-chip" key={model}>
+                        {model}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <div className="settings-section-heading routing-heading">
+                <h2>Model Routing</h2>
+                <p>
+                  Choose the AI models used for different response modes.
+                </p>
+              </div>
+
+              <RoutingSettings />
+
+              <p className="security-note">
+                API keys are stored in macOS Keychain, not in Aera's SQLite
+                database. Keys are never displayed after saving.
+              </p>
+            </div>
+          )}
+
+          {/* AI Chat */}
+          {activePage === "chat" && (
+            loadingConversations ? (
+              <div className="chat-empty">
+                <p>Loading conversations...</p>
+              </div>
+            ) : activeConversationId ? (
+              <Chat conversationId={activeConversationId} />
+            ) : (
+              <div className="chat-empty">
+                <p>No conversation available.</p>
+                <button onClick={() => void handleNewChat()}>
+                  Start a new chat
+                </button>
+              </div>
+            )
+          )}
+
+          {/* Placeholder for pages that are not implemented yet */}
+          {!["dashboard", "settings", "chat"].includes(activePage) && (
+            <section className="coming-soon-card">
+              <div className="coming-soon-icon">✦</div>
+              <h2>{currentPage.title}</h2>
+              <p>
+                This part of Aera is still being built. It will be available
+                in a future development stage.
+              </p>
+              <span className="coming-soon-label">UNDER DEVELOPMENT</span>
+            </section>
+          )}
+
+          {/* Application feedback */}
+          {notice && activePage === "settings" && (
+            <div className="app-notice" role="status">
+              {notice}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Dialog konfirmasi penghapusan percakapan */}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Delete conversation?"
+        description={
+          deleteTarget?.isArchived
+            ? `Permanently delete "${deleteTarget.title}" and all of its messages? This archived conversation cannot be recovered.`
+            : `Delete "${deleteTarget?.title ?? ""}" and all of its messages? This action is permanent and cannot be undone.`
+        }
+        confirmLabel="Delete"
+        cancelLabel="Cancel"
+        destructive
+        loading={isDeletingConversation}
+        error={deleteError}
+        onConfirm={handleConfirmDeleteConversation}
+        onCancel={() => {
+          if (!isDeletingConversation) {
+            setDeleteTarget(null);
+            setDeleteError("");
+          }
+        }}
+      />
     </main>
   );
 }

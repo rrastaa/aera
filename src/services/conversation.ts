@@ -1,0 +1,108 @@
+
+import { invoke } from "@tauri-apps/api/core";
+
+export interface Conversation {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+}
+
+export interface ConversationSearchResult extends Conversation {
+  match_source: "title" | "message";
+  snippet: string | null;
+}
+
+export interface Message {
+  id: string;
+  conversation_id: string;
+  role: string;
+  content: string;
+  model: string | null;
+  mode: string | null;
+  token_count: number | null;
+  created_at: string;
+}
+
+export function createConversation(title: string) {
+  return invoke<Conversation>("create_conversation", { title });
+}
+
+export function listConversations() {
+  return invoke<Conversation[]>("list_conversations");
+}
+
+export function createMessage(
+  conversationId: string,
+  role: string,
+  content: string,
+  model: string | null = null,
+  mode: string | null = null,
+) {
+  return invoke<Message>("create_message", {
+    conversationId,
+    role,
+    content,
+    model,
+    mode,
+  });
+}
+
+export function listMessages(conversationId: string) {
+  return invoke<Message[]>("list_messages", {
+    conversationId,
+  });
+}
+
+// Menghapus percakapan berdasarkan ID
+export async function deleteConversation(
+  conversationId: string
+): Promise<void> {
+  // Memanggil Tauri Command untuk menghapus percakapan
+  return await invoke("delete_conversation", {
+    conversationId,
+  });
+}
+
+// Memperbarui judul percakapan melalui Rust
+export async function updateConversationTitle(
+  conversationId: string,
+  title: string
+): Promise<void> {
+  return await invoke("update_conversation_title", {
+    conversationId,
+    title,
+  });
+}
+
+// Mencari percakapan berdasarkan judul dan isi pesan
+export function searchConversations(query: string, limit?: number) {
+  return invoke<ConversationSearchResult[]>("search_conversations", {
+    query,
+    limit,
+  });
+}
+
+// Mengarsipkan percakapan tanpa menghapus data
+export async function archiveConversation(
+  conversationId: string
+): Promise<void> {
+  return await invoke("archive_conversation", {
+    conversationId,
+  });
+}
+
+// Memulihkan percakapan yang diarsipkan
+export async function restoreConversation(
+  conversationId: string
+): Promise<void> {
+  return await invoke("restore_conversation", {
+    conversationId,
+  });
+}
+
+// Mengambil daftar percakapan yang diarsipkan
+export function listArchivedConversations() {
+  return invoke<Conversation[]>("list_archived_conversations");
+}
