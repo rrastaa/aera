@@ -55,6 +55,33 @@ export function listMessages(conversationId: string) {
   });
 }
 
+export interface RegenerateTarget {
+  prompt: string;
+  mode: string | null;
+}
+
+export function editUserMessage(
+  conversationId: string,
+  messageId: string,
+  content: string,
+) {
+  return invoke<Message>("edit_user_message", {
+    conversationId,
+    messageId,
+    content,
+  });
+}
+
+export function prepareRegenerateAssistantMessage(
+  conversationId: string,
+  assistantMessageId: string,
+) {
+  return invoke<RegenerateTarget>("prepare_regenerate_assistant_message", {
+    conversationId,
+    assistantMessageId,
+  });
+}
+
 // Menghapus percakapan berdasarkan ID
 export async function deleteConversation(
   conversationId: string

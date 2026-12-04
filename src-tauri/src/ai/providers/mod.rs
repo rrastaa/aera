@@ -18,8 +18,14 @@ pub enum AIResponseMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct AIMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct AIRequest {
-    pub message: String,
+    pub messages: Vec<AIMessage>,
     pub model: String,
 }
 

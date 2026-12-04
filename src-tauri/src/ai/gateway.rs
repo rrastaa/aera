@@ -79,7 +79,7 @@ impl AIGateway {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::providers::mock::MockProvider;
+    use crate::ai::providers::{AIMessage, mock::MockProvider};
     use std::sync::Arc;
 
     // Membuat runtime untuk menjalankan async test
@@ -92,7 +92,10 @@ mod tests {
     // Membuat request sederhana untuk pengujian
     fn request() -> AIRequest {
         AIRequest {
-            message: "Hello Aera".to_string(),
+            messages: vec![AIMessage {
+                role: "user".to_string(),
+                content: "Hello Aera".to_string(),
+            }],
             model: "mock-model".to_string(),
         }
     }

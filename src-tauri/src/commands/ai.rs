@@ -1,12 +1,18 @@
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use serde::Serialize;
 use tauri::State;
+use tauri::ipc::Channel;
 use crate::ai::providers::mock::MockProvider;
 
 use crate::ai::{
     gateway::AIGateway,
     providers::{
-        AIRequest, AIResponse, AIResponseMode, ProviderRegistry,
+        AIMessage, AIRequest, AIResponse, AIResponseMode, ProviderRegistry,
         adapters::{ProviderConfig, tokenmurah::TokenMurahProvider},
     },
     routing::RoutingConfig,
@@ -72,7 +78,10 @@ pub async fn generate_ai_response(
 
             // 7. Siapkan request untuk model utama
             let primary_request = AIRequest {
-                message: message.clone(),
+                messages: vec![AIMessage {
+                    role: "user".to_string(),
+                    content: message.clone(),
+                }],
                 model: route.model,
             };
 
@@ -87,7 +96,10 @@ pub async fn generate_ai_response(
                         .map_err(|error| error.to_string())?;
 
                     let fallback_request = AIRequest {
-                        message: message.clone(),
+                        messages: vec![AIMessage {
+                            role: "user".to_string(),
+                            content: message.clone(),
+                        }],
                         model,
                     };
 
@@ -128,6 +140,170 @@ pub async fn generate_ai_response(
     }
 }
 
+// Menyimpan status pembatalan untuk stream AI yang sedang berjalan
+pub struct StreamRegistry {
+    active: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl StreamRegistry {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(&self, stream_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active.lock() {
+            map.insert(stream_id.to_string(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    fn cancel(&self, stream_id: &str) -> bool {
+        if let Ok(map) = self.active.lock() {
+            if let Some(flag) = map.get(stream_id) {
+                flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove(&self, stream_id: &str) {
+        if let Ok(mut map) = self.active.lock() {
+            map.remove(stream_id);
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    Chunk { delta: String },
+    Done { response: AIResponse },
+    Error { message: String },
+}
+
+#[tauri::command]
+pub async fn generate_ai_response_stream(
+    stream_id: String,
+    message: String,
+    mode: AIResponseMode,
+    on_event: Channel<StreamEvent>,
+    app_state: State<'_, AppState>,
+    stream_registry: State<'_, Arc<StreamRegistry>>,
+) -> Result<AIResponse, String> {
+    let saved_config = settings::get(&app_state.database, "ai.routing")?
+        .ok_or_else(|| "AI routing configuration has not been saved yet. Configure Model Routing in Settings.".to_string())?;
+
+    let config: RoutingConfig = serde_json::from_str(&saved_config)
+        .map_err(|error| format!("Invalid routing configuration: {error}"))?;
+
+    config.validate()?;
+
+    let route = config.get_route(mode).clone();
+
+    let api_key = security::get_api_key("tokenmurah")?
+        .ok_or_else(|| "TokenMurah API key is not configured. Add it in Settings.".to_string())?;
+
+    if route.provider.as_str() != "tokenmurah" {
+        return Err(format!(
+            "Provider '{}' belum didukung oleh AI Gateway",
+            route.provider
+        ));
+    }
+
+    let provider = create_tokenmurah_provider(api_key);
+    let cancel_flag = stream_registry.register(&stream_id);
+    let mut emitted_any_chunk = false;
+
+    let primary_request = AIRequest {
+        messages: vec![AIMessage {
+            role: "user".to_string(),
+            content: message.clone(),
+        }],
+        model: route.model,
+    };
+
+    let primary_result = provider
+        .generate_stream(primary_request, |delta| {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return false;
+            }
+            emitted_any_chunk = true;
+            let _ = on_event.send(StreamEvent::Chunk {
+                delta: delta.to_string(),
+            });
+            true
+        })
+        .await;
+
+    let final_result = match primary_result {
+        Ok(response) => Ok(response),
+        Err(primary_error) => {
+            let cancelled = cancel_flag.load(Ordering::SeqCst);
+            if !cancelled
+                && !emitted_any_chunk
+                && primary_error.is_retryable()
+                && route.fallback_provider.as_deref() == Some("tokenmurah")
+            {
+                if let Some(fallback_model) = route.fallback_model {
+                    let fallback_request = AIRequest {
+                        messages: vec![AIMessage {
+                            role: "user".to_string(),
+                            content: message,
+                        }],
+                        model: fallback_model,
+                    };
+                    provider
+                        .generate_stream(fallback_request, |delta| {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            emitted_any_chunk = true;
+                            let _ = on_event.send(StreamEvent::Chunk {
+                                delta: delta.to_string(),
+                            });
+                            true
+                        })
+                        .await
+                } else {
+                    Err(primary_error)
+                }
+            } else {
+                Err(primary_error)
+            }
+        }
+    };
+
+    stream_registry.remove(&stream_id);
+
+    match final_result {
+        Ok(response) => {
+            let _ = on_event.send(StreamEvent::Done {
+                response: response.clone(),
+            });
+            Ok(response)
+        }
+        Err(error) => {
+            let msg = format!("AI stream failed: {error:?}");
+            let _ = on_event.send(StreamEvent::Error {
+                message: msg.clone(),
+            });
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_ai_stream(
+    stream_id: String,
+    stream_registry: State<'_, Arc<StreamRegistry>>,
+) -> bool {
+    stream_registry.cancel(&stream_id)
+}
+
 // Mengambil daftar model TokenMurah untuk halaman pengaturan
 #[tauri::command]
 pub async fn list_tokenmurah_models() -> Result<Vec<String>, String> {
@@ -162,7 +338,10 @@ pub async fn generate_mock_ai_response(
 
         // Menyiapkan request untuk Mock Provider
         let request = AIRequest {
-            message,
+            messages: vec![AIMessage {
+                role: "user".to_string(),
+                content: message,
+            }],
             model: model.to_string(),
         };
 

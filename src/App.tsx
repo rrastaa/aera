@@ -173,8 +173,10 @@ function App() {
   }, []);
 
   // Memuat daftar percakapan aktif dan terarsip dari SQLite
-  async function loadConversations() {
-    setLoadingConversations(true);
+  async function loadConversations(showLoading = false) {
+    if (showLoading) {
+      setLoadingConversations(true);
+    }
 
     try {
       const [activeResult, archivedResult] = await Promise.all([
@@ -200,20 +202,22 @@ function App() {
     } catch (error) {
       console.error("Failed to load conversations:", error);
     } finally {
-      setLoadingConversations(false);
+      if (showLoading) {
+        setLoadingConversations(false);
+      }
     }
   }
 
   // Memuat percakapan ketika aplikasi pertama kali dibuka
   useEffect(() => {
-    void loadConversations();
+    void loadConversations(true);
   }, []);
 
-  // Memperbarui daftar percakapan ketika judul berubah
+  // Memperbarui daftar percakapan tanpa me-unmount komponen Chat
 useEffect(() => {
   // Dengarkan event perubahan percakapan dari Chat
   const handleConversationUpdate = () => {
-      void loadConversations();
+      void loadConversations(false);
   };
 
   window.addEventListener(

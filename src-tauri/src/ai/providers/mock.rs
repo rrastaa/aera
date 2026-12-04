@@ -35,10 +35,19 @@ impl AIProvider for MockProvider {
                 return Err(error.clone());
             }
 
+            let latest_message = request
+                .messages
+                .iter()
+                .rev()
+                .find(|msg| msg.role == "user")
+                .or_else(|| request.messages.last())
+                .map(|msg| msg.content.as_str())
+                .unwrap_or("");
+
             Ok(AIResponse {
                 content: format!(
                     "Halo! Aku Aera. Aku menerima pesanmu: {}",
-                    request.message
+                    latest_message
                 ),
                 model: request.model,
                 provider: self.name().to_string(),
@@ -50,13 +59,17 @@ impl AIProvider for MockProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::providers::AIMessage;
 
     #[test]
     fn mock_provider_returns_success() {
         let provider = MockProvider::success();
 
         let request = AIRequest {
-            message: "Hello Aera".to_string(),
+            messages: vec![AIMessage {
+                role: "user".to_string(),
+                content: "Hello Aera".to_string(),
+            }],
             model: "mock-model".to_string(),
         };
 
@@ -75,7 +88,10 @@ mod tests {
         let provider = MockProvider::failure(AIError::Network);
 
         let request = AIRequest {
-            message: "Hello Aera".to_string(),
+            messages: vec![AIMessage {
+                role: "user".to_string(),
+                content: "Hello Aera".to_string(),
+            }],
             model: "mock-model".to_string(),
         };
 

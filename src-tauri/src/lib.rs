@@ -31,6 +31,9 @@ pub fn run() {
             let ai_gateway = Arc::new(AIGateway::new());
             app.manage(ai_gateway);
 
+            let stream_registry = Arc::new(commands::ai::StreamRegistry::new());
+            app.manage(stream_registry);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -46,7 +49,11 @@ pub fn run() {
             commands::conversation::list_archived_conversations,
             commands::message::create_message,
             commands::message::list_messages,
+            commands::message::edit_user_message,
+            commands::message::prepare_regenerate_assistant_message,
             commands::ai::generate_ai_response,
+            commands::ai::generate_ai_response_stream,
+            commands::ai::cancel_ai_stream,
             commands::ai::generate_mock_ai_response,
             commands::security::save_api_key,
             commands::security::has_api_key,
