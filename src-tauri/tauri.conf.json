@@ -15,9 +15,15 @@
         "title": "Aera",
         "width": 1100,
         "height": 750,
-        "minWidth": 800,
-        "minHeight": 600,
-        "resizable": true
+        "minWidth": 760,
+        "minHeight": 580,
+        "resizable": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 24,
+          "y": 24
+        }
       }
     ],
     "security": {

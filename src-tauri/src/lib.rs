@@ -9,9 +9,8 @@ use std::fs;
 use state::AppState;
 use tauri::Manager;
 
-use std::sync::Arc;
 use ai::gateway::AIGateway;
-
+use std::sync::Arc;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -61,6 +60,8 @@ pub fn run() {
             commands::ai::list_tokenmurah_models,
             commands::settings::set_app_setting,
             commands::settings::get_app_setting,
+            commands::settings::get_user_preferences,
+            commands::settings::update_user_preferences,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aera");

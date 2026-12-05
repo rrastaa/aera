@@ -1,4 +1,3 @@
-
 use rusqlite::params;
 use serde::Serialize;
 use uuid::Uuid;
@@ -39,69 +38,65 @@ pub fn create(
         .transaction()
         .map_err(|error| error.to_string())?;
 
-    transaction.execute(
-        "INSERT INTO messages (
+    transaction
+        .execute(
+            "INSERT INTO messages (
             id, conversation_id, role, content, model, mode
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            id,
-            conversation_id,
-            role,
-            content,
-            model,
-            mode
-        ],
-    ).map_err(|error| error.to_string())?;
+            params![id, conversation_id, role, content, model, mode],
+        )
+        .map_err(|error| error.to_string())?;
 
-    transaction.execute(
-        "UPDATE conversations
+    transaction
+        .execute(
+            "UPDATE conversations
          SET updated_at = CURRENT_TIMESTAMP
          WHERE id = ?1",
-        [&conversation_id],
-    ).map_err(|error| error.to_string())?;
+            [&conversation_id],
+        )
+        .map_err(|error| error.to_string())?;
 
-    let message = transaction.query_row(
-        "SELECT id, conversation_id, role, content,
+    let message = transaction
+        .query_row(
+            "SELECT id, conversation_id, role, content,
                 model, mode, token_count, created_at
          FROM messages WHERE id = ?1",
-        [&id],
-        |row| {
-            Ok(Message {
-                id: row.get(0)?,
-                conversation_id: row.get(1)?,
-                role: row.get(2)?,
-                content: row.get(3)?,
-                model: row.get(4)?,
-                mode: row.get(5)?,
-                token_count: row.get(6)?,
-                created_at: row.get(7)?,
-            })
-        },
-    ).map_err(|error| error.to_string())?;
-
-    transaction.commit()
+            [&id],
+            |row| {
+                Ok(Message {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    model: row.get(4)?,
+                    mode: row.get(5)?,
+                    token_count: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            },
+        )
         .map_err(|error| error.to_string())?;
+
+    transaction.commit().map_err(|error| error.to_string())?;
 
     Ok(message)
 }
 
-pub fn list(
-    database: &Database,
-    conversation_id: String,
-) -> Result<Vec<Message>, String> {
+pub fn list(database: &Database, conversation_id: String) -> Result<Vec<Message>, String> {
     let connection = database.connection()?;
 
-    let mut statement = connection.prepare(
-        "SELECT id, conversation_id, role, content,
+    let mut statement = connection
+        .prepare(
+            "SELECT id, conversation_id, role, content,
                 model, mode, token_count, created_at
          FROM messages
          WHERE conversation_id = ?1
-         ORDER BY created_at ASC, rowid ASC"
-    ).map_err(|error| error.to_string())?;
+         ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|error| error.to_string())?;
 
-    let rows = statement.query_map(
-        [&conversation_id],
-        |row| {
+    let rows = statement
+        .query_map([&conversation_id], |row| {
             Ok(Message {
                 id: row.get(0)?,
                 conversation_id: row.get(1)?,
@@ -112,8 +107,8 @@ pub fn list(
                 token_count: row.get(6)?,
                 created_at: row.get(7)?,
             })
-        },
-    ).map_err(|error| error.to_string())?;
+        })
+        .map_err(|error| error.to_string())?;
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
@@ -195,9 +190,7 @@ pub fn update_and_truncate_after(
         )
         .map_err(|error| error.to_string())?;
 
-    transaction
-        .commit()
-        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
 
     Ok(updated)
 }
@@ -257,9 +250,7 @@ pub fn prepare_regenerate(
         )
         .map_err(|error| error.to_string())?;
 
-    transaction
-        .commit()
-        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
 
     Ok(RegenerateTarget { prompt, mode })
 }
@@ -281,10 +272,42 @@ mod tests {
         let (db, path) = temp_db();
         let conv = conversation::create(&db, "Test Chat".to_string()).unwrap();
 
-        let u1 = create(&db, conv.id.clone(), "user".to_string(), "First prompt".to_string(), None, Some("quick".to_string())).unwrap();
-        let a1 = create(&db, conv.id.clone(), "assistant".to_string(), "First reply".to_string(), None, Some("quick".to_string())).unwrap();
-        let _u2 = create(&db, conv.id.clone(), "user".to_string(), "Second prompt".to_string(), None, None).unwrap();
-        let a2 = create(&db, conv.id.clone(), "assistant".to_string(), "Second reply".to_string(), None, None).unwrap();
+        let u1 = create(
+            &db,
+            conv.id.clone(),
+            "user".to_string(),
+            "First prompt".to_string(),
+            None,
+            Some("quick".to_string()),
+        )
+        .unwrap();
+        let a1 = create(
+            &db,
+            conv.id.clone(),
+            "assistant".to_string(),
+            "First reply".to_string(),
+            None,
+            Some("quick".to_string()),
+        )
+        .unwrap();
+        let _u2 = create(
+            &db,
+            conv.id.clone(),
+            "user".to_string(),
+            "Second prompt".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let a2 = create(
+            &db,
+            conv.id.clone(),
+            "assistant".to_string(),
+            "Second reply".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
 
         // Prepare regenerate on a2 should remove a2 and return u2's prompt
         let regen = prepare_regenerate(&db, conv.id.clone(), a2.id.clone()).unwrap();
@@ -292,14 +315,22 @@ mod tests {
         assert_eq!(list(&db, conv.id.clone()).unwrap().len(), 3);
 
         // Editing u1 should update u1 and remove a1 and u2
-        let edited = update_and_truncate_after(&db, conv.id.clone(), u1.id.clone(), "Edited first prompt".to_string()).unwrap();
+        let edited = update_and_truncate_after(
+            &db,
+            conv.id.clone(),
+            u1.id.clone(),
+            "Edited first prompt".to_string(),
+        )
+        .unwrap();
         assert_eq!(edited.content, "Edited first prompt");
         let remaining = list(&db, conv.id.clone()).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, u1.id);
 
         // Cannot edit assistant message
-        assert!(update_and_truncate_after(&db, conv.id.clone(), a1.id, "Hack".to_string()).is_err());
+        assert!(
+            update_and_truncate_after(&db, conv.id.clone(), a1.id, "Hack".to_string()).is_err()
+        );
 
         drop(db);
         let _ = std::fs::remove_file(path);

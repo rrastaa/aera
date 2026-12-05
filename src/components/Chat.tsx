@@ -196,9 +196,8 @@ export default function Chat({ conversationId }: ChatProps) {
     }
   }
 
-  // Menjalankan streaming AI (dengan fallback non-streaming) dan menyimpan respons sekali ke SQLite
+  // Menjalankan streaming AI (dengan fallback non-streaming) menggunakan riwayat percakapan dari SQLite
   async function streamAndPersistAssistantResponse(
-    prompt: string,
     targetMode: AIResponseMode,
   ) {
     const targetConversationId = conversationId;
@@ -225,7 +224,7 @@ export default function Chat({ conversationId }: ChatProps) {
       try {
         response = await generateAIResponseStream(
           streamId,
-          prompt,
+          targetConversationId,
           targetMode,
           (delta) => {
             if (activeConversationRef.current !== targetConversationId) return;
@@ -245,7 +244,7 @@ export default function Chat({ conversationId }: ChatProps) {
           throw streamError;
         }
         // Fallback ke endpoint non-streaming standar
-        response = await generateAIResponse(prompt, targetMode);
+        response = await generateAIResponse(targetConversationId, targetMode);
       }
 
       if (activeConversationRef.current !== targetConversationId) return;
@@ -375,7 +374,7 @@ export default function Chat({ conversationId }: ChatProps) {
         },
       ]);
 
-      await streamAndPersistAssistantResponse(content, mode);
+      await streamAndPersistAssistantResponse(mode);
     } catch (error) {
       setMessages((previous) => [
         ...previous,
@@ -451,7 +450,7 @@ export default function Chat({ conversationId }: ChatProps) {
       });
 
       const targetMode = isValidMode(updated.mode) ? updated.mode : mode;
-      await streamAndPersistAssistantResponse(updated.content, targetMode);
+      await streamAndPersistAssistantResponse(targetMode);
     } catch (error) {
       setEditError(String(error));
     } finally {
@@ -477,7 +476,7 @@ export default function Chat({ conversationId }: ChatProps) {
       });
 
       const targetMode = isValidMode(target.mode) ? target.mode : mode;
-      await streamAndPersistAssistantResponse(target.prompt, targetMode);
+      await streamAndPersistAssistantResponse(targetMode);
     } catch (error) {
       setMessages((previous) => [
         ...previous,

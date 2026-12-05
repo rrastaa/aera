@@ -7,6 +7,8 @@ import Chat from "./components/Chat";
 
 import RoutingSettings from "./components/RoutingSettings";
 
+import PreferencesSettings from "./components/PreferencesSettings";
+
 import ConfirmDialog from "./components/ConfirmDialog";
 
 
@@ -448,16 +450,16 @@ useEffect(() => {
 
       {/* Main content area */}
       <section className="main-area">
-        <header className="topbar">
-          <div className="topbar-breadcrumb">
-            <span>AERA</span>
-            <span className="breadcrumb-divider">/</span>
-            <span className="breadcrumb-current">{currentPage.title}</span>
+        <header className="topbar" data-tauri-drag-region>
+          <div className="topbar-breadcrumb" data-tauri-drag-region>
+            <span data-tauri-drag-region>AERA</span>
+            <span className="breadcrumb-divider" data-tauri-drag-region>/</span>
+            <span className="breadcrumb-current" data-tauri-drag-region>{currentPage.title}</span>
           </div>
 
-          <div className="topbar-status">
+          <div className="topbar-status" data-tauri-drag-region>
             <span className="status-indicator" />
-            <span>Personal workspace</span>
+            <span data-tauri-drag-region>Personal workspace</span>
           </div>
         </header>
 
@@ -648,14 +650,9 @@ useEffect(() => {
                 )}
               </section>
 
-              <div className="settings-section-heading routing-heading">
-                <h2>Model Routing</h2>
-                <p>
-                  Choose the AI models used for different response modes.
-                </p>
-              </div>
-
               <RoutingSettings />
+
+              <PreferencesSettings />
 
               <p className="security-note">
                 API keys are stored in macOS Keychain, not in Aera's SQLite

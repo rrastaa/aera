@@ -1,11 +1,6 @@
-
 use tauri::State;
 
-use crate::database::repositories::conversation::{
-    self,
-    Conversation,
-    ConversationSearchResult,
-};
+use crate::database::repositories::conversation::{self, Conversation, ConversationSearchResult};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -17,9 +12,7 @@ pub fn create_conversation(
 }
 
 #[tauri::command]
-pub fn list_conversations(
-    state: State<'_, AppState>,
-) -> Result<Vec<Conversation>, String> {
+pub fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, String> {
     conversation::list(&state.database)
 }
 
@@ -41,11 +34,7 @@ pub fn update_conversation_title(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     // Meneruskan permintaan ke repository SQLite
-    conversation::update_title(
-        &state.database,
-        conversation_id,
-        title,
-    )
+    conversation::update_title(&state.database, conversation_id, title)
 }
 
 // Command untuk mencari percakapan berdasarkan judul dan isi pesan

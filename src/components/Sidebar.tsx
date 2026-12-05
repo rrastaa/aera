@@ -238,13 +238,13 @@ export default function Sidebar({
 
   return (
     <aside className="sidebar">
-      {/* Brand identity */}
-      <div className="sidebar-brand">
-        <div className="sidebar-logo">
+      {/* Brand identity (area drag window macOS) */}
+      <div className="sidebar-brand" data-tauri-drag-region>
+        <div className="sidebar-logo" data-tauri-drag-region>
           <Sparkles size={20} />
         </div>
 
-        <span className="sidebar-brand-name">AERA</span>
+        <span className="sidebar-brand-name" data-tauri-drag-region>AERA</span>
       </div>
 
       {/* Workspace navigation */}

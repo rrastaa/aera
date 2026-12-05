@@ -1,9 +1,8 @@
-
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 use std::sync::MutexGuard;
+use std::time::Duration;
 
 use super::migrations::run_migrations;
 
@@ -22,7 +21,7 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA synchronous = FULL;
-            "
+            ",
         )?;
 
         run_migrations(&mut connection)?;
@@ -33,39 +32,28 @@ impl Database {
     }
 
     pub fn health_check(&self) -> Result<String, String> {
-        let connection = self.connection
-            .lock()
-            .map_err(|e| e.to_string())?;
+        let connection = self.connection.lock().map_err(|e| e.to_string())?;
 
         let version: String = connection
-            .query_row(
-                "SELECT sqlite_version()",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
 
         Ok(version)
     }
 
     pub fn migration_version(&self) -> Result<i64, String> {
-        let connection = self.connection
-            .lock()
-            .map_err(|e| e.to_string())?;
+        let connection = self.connection.lock().map_err(|e| e.to_string())?;
 
-        connection.query_row(
-            "SELECT COALESCE(MAX(version), 0)
+        connection
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0)
              FROM schema_migrations",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
-    pub fn connection(
-        &self,
-    ) -> Result<MutexGuard<'_, Connection>, String> {
-        self.connection
-            .lock()
-            .map_err(|error| error.to_string())
+    pub fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        self.connection.lock().map_err(|error| error.to_string())
     }
 }

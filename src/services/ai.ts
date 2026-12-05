@@ -21,11 +21,11 @@ export type StreamEvent =
 
 // Mengirim pesan ke backend Rust untuk diproses AI (non-streaming fallback)
 export async function generateAIResponse(
-  message: string,
+  conversationId: string,
   mode: AIResponseMode,
 ): Promise<AIResponse> {
   return await invoke<AIResponse>("generate_ai_response", {
-    message,
+    conversationId,
     mode,
   });
 }
@@ -33,7 +33,7 @@ export async function generateAIResponse(
 // Mengirim pesan dengan streaming SSE melalui Tauri Channel
 export async function generateAIResponseStream(
   streamId: string,
-  message: string,
+  conversationId: string,
   mode: AIResponseMode,
   onChunk: (delta: string) => void,
 ): Promise<AIResponse> {
@@ -47,7 +47,7 @@ export async function generateAIResponseStream(
 
   return await invoke<AIResponse>("generate_ai_response_stream", {
     streamId,
-    message,
+    conversationId,
     mode,
     onEvent: channel,
   });

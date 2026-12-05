@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Poll, Waker};
 
 pub mod adapters;
 pub mod mock;
 
-use serde::{Deserialize, Serialize};
 use crate::ai::error::AIError;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +47,87 @@ pub trait AIProvider: Send + Sync {
         &self,
         request: AIRequest,
     ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + '_>>;
+}
+
+// Token pembatalan async berbasis Waker tanpa busy-wait atau dependency tambahan
+#[derive(Clone, Default)]
+pub struct StreamCancelToken {
+    cancelled: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl StreamCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // Menandai pembatalan dan membangunkan future yang sedang menunggu
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.waker.lock() {
+            if let Some(waker) = guard.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    // Future yang selesai seketika saat token dibatalkan
+    pub async fn wait_cancelled(&self) {
+        std::future::poll_fn(|cx| {
+            if self.is_cancelled() {
+                return Poll::Ready(());
+            }
+
+            if let Ok(mut guard) = self.waker.lock() {
+                *guard = Some(cx.waker().clone());
+            }
+
+            // Cek ulang setelah menyimpan waker untuk menghindari race condition
+            if self.is_cancelled() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+// Menjalankan future hingga selesai atau langsung menghentikannya saat dibatalkan
+pub async fn await_or_cancel<T, F: Future<Output = T>>(
+    fut: F,
+    cancel_token: &StreamCancelToken,
+) -> Option<T> {
+    let mut fut = std::pin::pin!(fut);
+    let mut cancel_fut = std::pin::pin!(cancel_token.wait_cancelled());
+
+    std::future::poll_fn(|cx| {
+        if cancel_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(value) => Poll::Ready(Some(value)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+// Abstraksi provider streaming agar gateway dapat diuji dengan mock tanpa dependensi jaringan
+pub trait StreamProvider: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn stream_generate<'a>(
+        &'a self,
+        request: AIRequest,
+        cancel_token: &'a StreamCancelToken,
+        on_chunk: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>>;
 }
 
 pub struct ProviderRegistry {

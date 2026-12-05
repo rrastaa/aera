@@ -1,4 +1,3 @@
-
 use rusqlite::Connection;
 
 const INITIAL_MIGRATION: &str = include_str!("0001_initial.sql");
@@ -32,9 +31,7 @@ fn apply_migration(
     Ok(())
 }
 
-pub fn run_migrations(
-    connection: &mut Connection,
-) -> Result<(), rusqlite::Error> {
+pub fn run_migrations(connection: &mut Connection) -> Result<(), rusqlite::Error> {
     connection.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -42,11 +39,16 @@ pub fn run_migrations(
             name TEXT NOT NULL,
             applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
-        "
+        ",
     )?;
 
     apply_migration(connection, 1, "initial_schema", INITIAL_MIGRATION)?;
-    apply_migration(connection, 2, "conversation_search_fts", SEARCH_FTS_MIGRATION)?;
+    apply_migration(
+        connection,
+        2,
+        "conversation_search_fts",
+        SEARCH_FTS_MIGRATION,
+    )?;
 
     Ok(())
 }

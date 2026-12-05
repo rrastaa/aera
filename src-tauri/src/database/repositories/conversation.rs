@@ -1,4 +1,3 @@
-
 use std::collections::HashSet;
 
 use rusqlite::params;
@@ -27,24 +26,50 @@ pub struct ConversationSearchResult {
     pub snippet: Option<String>,
 }
 
-pub fn create(
-    database: &Database,
-    title: String,
-) -> Result<Conversation, String> {
+pub fn create(database: &Database, title: String) -> Result<Conversation, String> {
     let connection = database.connection()?;
     let id = Uuid::new_v4().to_string();
 
-    connection.execute(
-        "INSERT INTO conversations (id, title)
+    connection
+        .execute(
+            "INSERT INTO conversations (id, title)
          VALUES (?1, ?2)",
-        params![id, title],
-    ).map_err(|error| error.to_string())?;
+            params![id, title],
+        )
+        .map_err(|error| error.to_string())?;
 
-    connection.query_row(
-        "SELECT id, title, created_at, updated_at, archived_at
+    connection
+        .query_row(
+            "SELECT id, title, created_at, updated_at, archived_at
          FROM conversations WHERE id = ?1",
-        [&id],
-        |row| {
+            [&id],
+            |row| {
+                Ok(Conversation {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    created_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    archived_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|error| error.to_string())
+}
+
+pub fn list(database: &Database) -> Result<Vec<Conversation>, String> {
+    let connection = database.connection()?;
+
+    let mut statement = connection
+        .prepare(
+            "SELECT id, title, created_at, updated_at, archived_at
+         FROM conversations
+         WHERE archived_at IS NULL
+         ORDER BY updated_at DESC",
+        )
+        .map_err(|error| error.to_string())?;
+
+    let rows = statement
+        .query_map([], |row| {
             Ok(Conversation {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -52,31 +77,8 @@ pub fn create(
                 updated_at: row.get(3)?,
                 archived_at: row.get(4)?,
             })
-        },
-    ).map_err(|error| error.to_string())
-}
-
-pub fn list(
-    database: &Database,
-) -> Result<Vec<Conversation>, String> {
-    let connection = database.connection()?;
-
-    let mut statement = connection.prepare(
-        "SELECT id, title, created_at, updated_at, archived_at
-         FROM conversations
-         WHERE archived_at IS NULL
-         ORDER BY updated_at DESC"
-    ).map_err(|error| error.to_string())?;
-
-    let rows = statement.query_map([], |row| {
-        Ok(Conversation {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            created_at: row.get(2)?,
-            updated_at: row.get(3)?,
-            archived_at: row.get(4)?,
         })
-    }).map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?;
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
@@ -116,10 +118,7 @@ pub fn update_title(
 }
 
 // Menghapus percakapan berdasarkan ID
-pub fn delete(
-    database: &Database,
-    conversation_id: String,
-) -> Result<(), String> {
+pub fn delete(database: &Database, conversation_id: String) -> Result<(), String> {
     // Mengakses koneksi SQLite
     let connection = database.connection()?;
 
@@ -139,10 +138,7 @@ pub fn delete(
 }
 
 // Mengarsipkan percakapan tanpa menghapus data
-pub fn archive(
-    database: &Database,
-    conversation_id: String,
-) -> Result<(), String> {
+pub fn archive(database: &Database, conversation_id: String) -> Result<(), String> {
     if conversation_id.trim().is_empty() {
         return Err("Conversation ID cannot be empty".to_string());
     }
@@ -166,10 +162,7 @@ pub fn archive(
 }
 
 // Mengembalikan percakapan yang diarsipkan ke daftar aktif
-pub fn restore(
-    database: &Database,
-    conversation_id: String,
-) -> Result<(), String> {
+pub fn restore(database: &Database, conversation_id: String) -> Result<(), String> {
     if conversation_id.trim().is_empty() {
         return Err("Conversation ID cannot be empty".to_string());
     }
@@ -193,9 +186,7 @@ pub fn restore(
 }
 
 // Mengambil daftar percakapan yang diarsipkan
-pub fn list_archived(
-    database: &Database,
-) -> Result<Vec<Conversation>, String> {
+pub fn list_archived(database: &Database) -> Result<Vec<Conversation>, String> {
     let connection = database.connection()?;
 
     let mut statement = connection
@@ -257,11 +248,7 @@ fn extract_snippet(content: &str, query: &str) -> String {
     }
 
     let lower = normalized.to_lowercase();
-    let first_term = query
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
+    let first_term = query.split_whitespace().next().unwrap_or("").to_lowercase();
 
     let match_byte_idx = if !first_term.is_empty() {
         lower.find(&first_term).unwrap_or(0)

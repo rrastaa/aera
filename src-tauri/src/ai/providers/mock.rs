@@ -1,4 +1,3 @@
-
 use super::{AIError, AIProvider, AIRequest, AIResponse};
 
 pub struct MockProvider {
@@ -23,13 +22,8 @@ impl AIProvider for MockProvider {
     fn generate(
         &self,
         request: AIRequest,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                Output = Result<AIResponse, AIError>
-            > + Send + '_
-        >
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AIResponse, AIError>> + Send + '_>>
+    {
         Box::pin(async move {
             if let Some(error) = &self.error {
                 return Err(error.clone());
@@ -45,10 +39,7 @@ impl AIProvider for MockProvider {
                 .unwrap_or("");
 
             Ok(AIResponse {
-                content: format!(
-                    "Halo! Aku Aera. Aku menerima pesanmu: {}",
-                    latest_message
-                ),
+                content: format!("Halo! Aku Aera. Aku menerima pesanmu: {}", latest_message),
                 model: request.model,
                 provider: self.name().to_string(),
             })

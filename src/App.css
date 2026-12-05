@@ -63,16 +63,33 @@ html,
 body,
 #root {
   width: 100%;
-  min-width: 800px;
-  min-height: 100%;
+  height: 100%;
   margin: 0;
+  overflow: hidden;
 }
 
 body {
-  min-height: 100vh;
   background: var(--color-bg);
   color: var(--color-text);
-  overflow-x: hidden;
+}
+
+/* Scrollbar halus untuk tema gelap */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(180, 198, 225, 0.16);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(180, 198, 225, 0.28);
 }
 
 /* ========================================
@@ -231,12 +248,25 @@ a:hover {
 .sidebar {
   width: 248px;
   min-width: 248px;
-  height: 100vh;
+  height: calc(100vh - 24px);
+  margin: 12px 0 12px 12px;
   display: flex;
   flex-direction: column;
-  padding: 24px 16px;
-  background: rgba(17, 26, 41, 0.92);
-  border-right: 1px solid var(--color-border);
+  padding: 46px 14px 16px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-radius: 18px;
+  background: linear-gradient(
+    180deg,
+    rgba(25, 39, 68, 0.72) 0%,
+    rgba(16, 25, 45, 0.68) 100%
+  );
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  border: 1px solid rgba(155, 190, 255, 0.14);
+  box-shadow:
+    0 20px 44px rgba(3, 7, 18, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 /* Brand */
@@ -245,7 +275,10 @@ a:hover {
   align-items: center;
   gap: 12px;
   padding: 4px 10px;
-  margin-bottom: 42px;
+  margin-bottom: 22px;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .sidebar-logo {
@@ -271,7 +304,7 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  margin-bottom: 30px;
+  margin-bottom: 20px;
 }
 
 .sidebar-section-label {
@@ -329,8 +362,12 @@ a:hover {
 .app-shell {
   display: flex;
   width: 100%;
-  min-height: 100vh;
-  background: var(--color-bg);
+  height: 100vh;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 78% 12%, rgba(72, 125, 245, 0.16), transparent 52%),
+    radial-gradient(circle at 22% 88%, rgba(57, 100, 210, 0.12), transparent 48%),
+    linear-gradient(160deg, #0a101d 0%, #0f182b 55%, #0c1424 100%);
 }
 
 .main-area {
@@ -347,14 +384,15 @@ a:hover {
 ======================================== */
 
 .topbar {
-  height: 68px;
-  min-height: 68px;
+  height: 56px;
+  min-height: 56px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 36px;
-  border-bottom: 1px solid var(--color-border);
-  background: rgba(13, 20, 33, 0.72);
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .topbar-breadcrumb {
@@ -382,7 +420,11 @@ a:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--color-text-muted);
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(155, 190, 255, 0.12);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--color-text-secondary);
   font-size: 11px;
 }
 
@@ -401,8 +443,10 @@ a:hover {
 
 .page-content {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
-  padding: 38px 42px 56px;
+  overflow-x: hidden;
+  padding: 16px 40px 52px;
 }
 
 .page-heading {
@@ -586,10 +630,13 @@ a:hover {
 
 .provider-card,
 .settings-card {
+  min-width: 0;
   padding: 20px;
-  border: 1px solid var(--color-border);
-  border-radius: 14px;
-  background: var(--color-surface);
+  border: 1px solid rgba(155, 190, 255, 0.11);
+  border-radius: 16px;
+  background: rgba(20, 31, 52, 0.62);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 
 .provider-card-header {
@@ -709,10 +756,13 @@ a:hover {
 
 .model-list {
   width: 100%;
+  max-height: 180px;
+  overflow-y: auto;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   padding-top: 10px;
+  padding-right: 4px;
   border-top: 1px solid var(--color-border);
 }
 
@@ -829,15 +879,23 @@ a:hover {
 .routing-settings {
   display: flex;
   flex-direction: column;
-  gap: 22px;
-  margin-top: 34px;
+  gap: 18px;
+  margin-top: 40px;
+  padding-top: 28px;
+  border-top: 1px solid var(--color-border);
 }
 
 .routing-header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 20px;
+  gap: 16px;
+}
+
+.routing-header > div:first-child {
+  min-width: 0;
+  flex: 1;
 }
 
 .routing-eyebrow {
@@ -914,6 +972,7 @@ a:hover {
 
 .routing-catalog {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 16px;
@@ -921,6 +980,10 @@ a:hover {
   border: 1px solid var(--border, #26334d);
   border-radius: 13px;
   background: rgba(255, 255, 255, 0.025);
+}
+
+.routing-catalog > div:first-child {
+  min-width: 0;
 }
 
 .routing-catalog strong,
@@ -969,9 +1032,11 @@ a:hover {
 
 .routing-mode-card {
   padding: 19px;
-  border: 1px solid var(--border, #26334d);
-  border-radius: 15px;
-  background: var(--surface, #121a2b);
+  border: 1px solid rgba(155, 190, 255, 0.11);
+  border-radius: 16px;
+  background: rgba(20, 31, 52, 0.62);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   transition: border-color 180ms ease, background 180ms ease;
 }
 
@@ -982,9 +1047,10 @@ a:hover {
 
 .routing-mode-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 .routing-mode-icon {
@@ -1086,10 +1152,17 @@ a:hover {
 
 .routing-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
-  padding-top: 5px;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+@media (max-width: 860px) {
+  .routing-fields {
+    grid-template-columns: 1fr;
+  }
 }
 
 .routing-save-info {
@@ -1296,6 +1369,7 @@ a:hover {
   align-items: flex-start;
   gap: 11px;
   max-width: 85%;
+  min-width: 0;
 }
 
 .chat-message.user {
@@ -1626,7 +1700,7 @@ a:hover {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  padding: 24px 42px 20px;
+  padding: 10px 40px 20px;
 }
 
 /* Jarak heading dengan area percakapan */
@@ -1777,17 +1851,16 @@ a:hover {
 
 /* Grup tombol aksi (rename & hapus) */
 .sidebar-conversation-actions {
-  display: flex;
+  display: none;
   align-items: center;
   gap: 2px;
   margin-right: 5px;
-  opacity: 0;
-  transition: opacity 0.2s ease;
+  flex-shrink: 0;
 }
 
 .sidebar-conversation-item:hover .sidebar-conversation-actions,
 .sidebar-conversation-item:focus-within .sidebar-conversation-actions {
-  opacity: 1;
+  display: flex;
 }
 
 /* Tombol edit, arsip, pulihkan, & hapus */
@@ -2015,6 +2088,11 @@ a:hover {
   max-width: 100%;
 }
 
+.chat-message.assistant .chat-message-body {
+  flex: 1;
+  max-width: calc(100% - 41px);
+}
+
 .chat-message.user .chat-message-body {
   align-items: flex-end;
 }
@@ -2078,7 +2156,8 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  min-width: 300px;
+  width: min(460px, 100%);
+  min-width: 0;
   max-width: 100%;
   padding: 10px 12px;
   border-radius: 12px;
@@ -2198,8 +2277,7 @@ a:hover {
 .chat-scroll-bottom-btn {
   position: sticky;
   bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2207,7 +2285,7 @@ a:hover {
   height: 34px;
   border-radius: 999px;
   border: 1px solid rgba(114, 152, 255, 0.35);
-  background: rgba(16, 23, 41, 0.9);
+  background: rgba(16, 23, 41, 0.92);
   backdrop-filter: blur(10px);
   color: #dbe8ff;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
@@ -2377,4 +2455,98 @@ a:hover {
 
 .confirm-dialog-btn.destructive:hover:not(:disabled) {
   background: rgba(229, 72, 77, 1);
+}
+
+/* User Preferences Settings (Step 47) */
+.preferences-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 16px;
+  padding: 13px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  cursor: pointer;
+  transition: border-color 180ms ease, background 180ms ease;
+}
+
+.preferences-toggle-row:hover {
+  border-color: rgba(120, 157, 255, 0.28);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.preferences-toggle-row > div {
+  min-width: 0;
+}
+
+.preferences-toggle-row strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.preferences-toggle-row span {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Switch pill gaya macOS */
+.preferences-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 40px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.preferences-checkbox {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.preferences-switch-track {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  transition: background 180ms ease, border-color 180ms ease;
+}
+
+.preferences-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #e8edf8;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 180ms ease;
+}
+
+.preferences-checkbox:checked + .preferences-switch-track {
+  background: #477ff5;
+  border-color: rgba(130, 163, 255, 0.6);
+}
+
+.preferences-checkbox:checked + .preferences-switch-track::after {
+  transform: translateX(18px);
+}
+
+.preferences-checkbox:focus-visible + .preferences-switch-track {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }

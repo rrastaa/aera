@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AIError {
     Timeout,
@@ -7,6 +6,7 @@ pub enum AIError {
     Server { status: u16 },
     Authentication,
     InvalidRequest { status: u16 },
+    Cancelled,
     Unknown(String),
 }
 
@@ -19,11 +19,11 @@ impl AIError {
             AIError::Server { status } => (500..=599).contains(status),
             AIError::Authentication => false,
             AIError::InvalidRequest { .. } => false,
+            AIError::Cancelled => false,
             AIError::Unknown(_) => false,
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -43,6 +43,7 @@ mod tests {
         assert!(!AIError::Authentication.is_retryable());
         assert!(!AIError::InvalidRequest { status: 400 }.is_retryable());
         assert!(!AIError::Server { status: 404 }.is_retryable());
+        assert!(!AIError::Cancelled.is_retryable());
         assert!(!AIError::Unknown("Unknown error".to_string()).is_retryable());
     }
 }
