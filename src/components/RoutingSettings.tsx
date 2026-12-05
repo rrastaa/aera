@@ -9,9 +9,11 @@ import {
   ShieldCheck,
   Sparkles,
   AlertCircle,
-  CheckCircle2,
   type LucideIcon,
 } from "lucide-react";
+
+import SolidSelect from "./SolidSelect";
+import { emitToast } from "./ToastNotice";
 
 import { listTokenMurahModels } from "../services/ai";
 import {
@@ -64,15 +66,16 @@ export default function RoutingSettings() {
   const [loadingModels, setLoadingModels] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
-  const [noticeType, setNoticeType] = useState<"success" | "error" | "info">("info");
 
-  // Mengatur notifikasi agar konsisten
+  // Mengatur notifikasi agar tampil sebagai pop-up fixed
   function showNotice(
     message: string,
     type: "success" | "error" | "info" = "info",
   ) {
     setNotice(message);
-    setNoticeType(type);
+    if (message) {
+      emitToast(message, type);
+    }
   }
 
   // Membaca konfigurasi dan status API Key dari penyimpanan
@@ -271,25 +274,15 @@ export default function RoutingSettings() {
               <div className="routing-fields">
                 <div className="routing-field">
                   <label htmlFor={`model-${mode.id}`}>Primary model</label>
-                  <select
+                  <SolidSelect
                     id={`model-${mode.id}`}
                     value={route.model}
-                    onChange={(event) =>
-                      handleModelChange(mode.id, event.target.value)
-                    }
-                  >
-                    <option value="">Choose a primary model</option>
-
-                    {route.model && !models.includes(route.model) && (
-                      <option value={route.model}>{route.model}</option>
-                    )}
-
-                    {models.map((model) => (
-                      <option key={model} value={model}>
-                        {model}
-                      </option>
-                    ))}
-                  </select>
+                    options={models.map((m) => ({ value: m, label: m }))}
+                    placeholder="Choose a primary model"
+                    searchable
+                    emptyText="Click Refresh models above to load available models."
+                    onChange={(selected) => handleModelChange(mode.id, selected)}
+                  />
                 </div>
 
                 {/* Pemilihan model cadangan */}
@@ -298,30 +291,21 @@ export default function RoutingSettings() {
                     Fallback model <span>Optional</span>
                   </label>
 
-                  <select
+                  <SolidSelect
                     id={`fallback-${mode.id}`}
                     value={route.fallback_model ?? ""}
-                    onChange={(event) =>
-                      handleFallbackModelChange(mode.id, event.target.value)
-                    }
-                  >
-                    <option value="">No fallback model</option>
-
-                    {route.fallback_model &&
-                      !models.includes(route.fallback_model) && (
-                        <option value={route.fallback_model}>
-                          {route.fallback_model}
-                        </option>
-                      )}
-
-                    {models
+                    options={models
                       .filter((model) => model !== route.model)
-                      .map((model) => (
-                        <option key={model} value={model}>
-                          {model}
-                        </option>
-                      ))}
-                  </select>
+                      .map((m) => ({ value: m, label: m }))}
+                    placeholder="No fallback model"
+                    searchable
+                    allowClear
+                    clearLabel="No fallback model"
+                    emptyText="Click Refresh models above to load available models."
+                    onChange={(selected) =>
+                      handleFallbackModelChange(mode.id, selected)
+                    }
+                  />
                 </div>
               </div>
 
@@ -351,18 +335,6 @@ export default function RoutingSettings() {
           {saving ? "Saving..." : "Save changes"}
         </button>
       </div>
-
-      {/* Notifikasi hasil operasi */}
-      {notice && (
-        <div className={`routing-notice ${noticeType}`} role="status">
-          {noticeType === "success" ? (
-            <CheckCircle2 size={17} />
-          ) : (
-            <AlertCircle size={17} />
-          )}
-          <span>{notice}</span>
-        </div>
-      )}
     </section>
   );
 }

@@ -62,6 +62,11 @@ pub fn run() {
             commands::settings::get_app_setting,
             commands::settings::get_user_preferences,
             commands::settings::update_user_preferences,
+            commands::memory::list_memories,
+            commands::memory::get_memory,
+            commands::memory::create_memory,
+            commands::memory::update_memory,
+            commands::memory::delete_memory,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aera");

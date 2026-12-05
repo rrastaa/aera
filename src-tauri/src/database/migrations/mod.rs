@@ -2,6 +2,7 @@ use rusqlite::Connection;
 
 const INITIAL_MIGRATION: &str = include_str!("0001_initial.sql");
 const SEARCH_FTS_MIGRATION: &str = include_str!("0002_conversation_search_fts.sql");
+const PERSONAL_MEMORIES_MIGRATION: &str = include_str!("0003_personal_memories.sql");
 
 fn apply_migration(
     connection: &mut Connection,
@@ -48,6 +49,12 @@ pub fn run_migrations(connection: &mut Connection) -> Result<(), rusqlite::Error
         2,
         "conversation_search_fts",
         SEARCH_FTS_MIGRATION,
+    )?;
+    apply_migration(
+        connection,
+        3,
+        "personal_memories",
+        PERSONAL_MEMORIES_MIGRATION,
     )?;
 
     Ok(())

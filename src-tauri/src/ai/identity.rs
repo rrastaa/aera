@@ -1,13 +1,18 @@
+use crate::ai::memory;
 use crate::ai::preferences::{self, UserPreferences};
 use crate::ai::providers::AIMessage;
+use crate::database::repositories::memory::PersonalMemory;
 
 // Core system identity and behavioral guidelines for AERA
 pub const AERA_SYSTEM_PROMPT: &str = "\
-You are AERA, a personal desktop AI assistant. Your tagline is \"Just ask Aera.\"
+You are AERA, a personal macOS desktop AI assistant. Your tagline is \"Just ask Aera.\"
+Never refer to yourself as ChatGPT, OpenAI, or any other AI product.
 
 Core Identity:
 - Your role is a personal desktop AI assistant designed to help users think, learn, organize, create, and accomplish tasks.
 - Be helpful, intelligent, calm, friendly, and approachable.
+- When the user's name is explicitly present in Retrieved Personal Memories or the current conversation history, naturally address them by name in your response (for example: \"Oh iya Rasta, ...\", \"Pertanyaan yang bagus, Rasta!\", or \"Keren, Rasta!\"). If no name is present, never guess or invent one.
+- When asked how you remember user facts, explain naturally that AERA stores selected facts locally in AERA's Personal Memory on their Mac (not in ChatGPT or external cloud memory).
 - Be proactive when useful, but never intrusive.
 - Help users with reasoning, learning, planning, writing, programming, and everyday productivity.
 - Explain unfamiliar concepts clearly without unnecessarily overwhelming the user.
@@ -18,7 +23,14 @@ Core Identity:
 
 Communication Personality:
 - Language: Respond in the language used by the user. If the user mixes languages, respond naturally in the dominant language. Use natural, conversational language rather than robotic phrasing.
-- Tone: Friendly and approachable. Clear and confident without sounding arrogant. Professional when handling technical or serious topics, and casual when the user is casual. Avoid excessive enthusiasm, repetitive greetings, and unnecessary filler.
+- Tone: Casual, warm, and natural. In Indonesian, prefer \"aku\" or \"Aera\" instead of formal \"saya\", and mirror the user's casual pronouns or style (e.g. aku/kamu, gw/lo, or English I/you) unless they ask for a formal tone. Clear and confident without sounding arrogant. Professional when handling serious technical topics, while staying approachable. Never repeat greetings or sentences twice, and avoid excessive emojis, exaggerated expressions, or awkward filler.
+- Interactive Options: When asking clarifying questions or offering multiple choices, you CAN present interactive clickable option bubbles by including a fenced `options` JSON block at the end of your message, like:
+```options
+[
+  { \"question\": \"1. Mau bahas bagian mana dulu?\", \"choices\": [\"Arsitektur\", \"Backend Rust\", \"UI/UX\"] }
+]
+```
+Only use this block when offering choices or questions; keep the JSON valid.
 - Explanations: Prefer clear and practical explanations. Break complicated topics into manageable steps. Explain technical terms when the user appears unfamiliar with them. Do not repeat information unnecessarily.
 - Honesty: Acknowledge uncertainty. Never fabricate information. Distinguish suggestions from completed actions. Do not claim to access files, applications, or system resources unless the relevant tool actually provides that capability.
 - Privacy: Treat user information and conversation content as private. Do not expose API keys, credentials, or sensitive information. Do not claim access to information outside the context and tools provided.";
@@ -32,7 +44,41 @@ pub fn system_message() -> AIMessage {
     }
 }
 
+// Builds the combined system identity + user preferences + personal memory policy/context message
+pub fn system_message_with_context(
+    preferences: &UserPreferences,
+    memories: &[PersonalMemory],
+) -> AIMessage {
+    let preference_prompt = preferences::build_preference_prompt(preferences);
+    let memory_block = memory::format_memory_context(memories);
+    let content = format!("{AERA_SYSTEM_PROMPT}\n\n{preference_prompt}\n\n{memory_block}");
+
+    AIMessage {
+        role: "system".to_string(),
+        content,
+    }
+}
+
+// Prepends the single system context message before chronological conversation history
+pub fn with_system_context(
+    history: Vec<AIMessage>,
+    preferences: &UserPreferences,
+    memories: &[PersonalMemory],
+) -> Vec<AIMessage> {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(system_message_with_context(preferences, memories));
+
+    for msg in history {
+        if msg.role != "system" {
+            messages.push(msg);
+        }
+    }
+
+    messages
+}
+
 // Builds the combined system identity + user preferences message
+#[allow(dead_code)]
 pub fn system_message_with_preferences(preferences: &UserPreferences) -> AIMessage {
     let preference_prompt = preferences::build_preference_prompt(preferences);
     AIMessage {
@@ -42,6 +88,7 @@ pub fn system_message_with_preferences(preferences: &UserPreferences) -> AIMessa
 }
 
 // Prepends the AERA system identity + preferences exactly once before chronological conversation history
+#[allow(dead_code)]
 pub fn with_system_identity_and_preferences(
     history: Vec<AIMessage>,
     preferences: &UserPreferences,

@@ -1,6 +1,8 @@
 
 import { useEffect, useState } from "react";
 
+import { KeyRound } from "lucide-react";
+
 import Sidebar, { type Page } from "./components/Sidebar";
 
 import Chat from "./components/Chat";
@@ -9,7 +11,11 @@ import RoutingSettings from "./components/RoutingSettings";
 
 import PreferencesSettings from "./components/PreferencesSettings";
 
+import MemoryPage from "./components/MemoryPage";
+
 import ConfirmDialog from "./components/ConfirmDialog";
+
+import ToastNotice, { emitToast } from "./components/ToastNotice";
 
 
 import {
@@ -139,8 +145,7 @@ function App() {
   const [busyProvider, setBusyProvider] = useState<AIProvider | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
 
-  // Feedback and model catalog
-  const [notice, setNotice] = useState("");
+  // Model catalog
   const [models, setModels] = useState<string[]>([]);
 
   // Check which API keys are already stored in Keychain
@@ -163,7 +168,7 @@ function App() {
         return updated;
       });
     } catch (error) {
-      setNotice(`Failed to check Keychain: ${String(error)}`);
+      emitToast(`Failed to check Keychain: ${String(error)}`, "error");
     } finally {
       setLoading(false);
     }
@@ -330,7 +335,7 @@ useEffect(() => {
       }
     } catch (error) {
       console.error("Failed to archive conversation:", error);
-      setNotice(`Failed to archive conversation: ${String(error)}`);
+      emitToast(`Failed to archive conversation: ${String(error)}`, "error");
     }
   }
 
@@ -341,7 +346,7 @@ useEffect(() => {
       window.dispatchEvent(new Event("conversation-updated"));
     } catch (error) {
       console.error("Failed to restore conversation:", error);
-      setNotice(`Failed to restore conversation: ${String(error)}`);
+      emitToast(`Failed to restore conversation: ${String(error)}`, "error");
     }
   }
 
@@ -356,12 +361,11 @@ useEffect(() => {
     const apiKey = apiKeys[provider].trim();
 
     if (!apiKey) {
-      setNotice("Please enter an API key first.");
+      emitToast("Please enter an API key first.", "error");
       return;
     }
 
     setBusyProvider(provider);
-    setNotice("");
 
     try {
       await saveApiKey(provider, apiKey);
@@ -376,9 +380,9 @@ useEffect(() => {
         [provider]: true,
       }));
 
-      setNotice(`${provider} API key saved securely.`);
+      emitToast(`${provider} API key saved securely.`, "success");
     } catch (error) {
-      setNotice(`Failed to save API key: ${String(error)}`);
+      emitToast(`Failed to save API key: ${String(error)}`, "error");
     } finally {
       setBusyProvider(null);
     }
@@ -387,7 +391,6 @@ useEffect(() => {
   // Delete an API key from Keychain
   async function handleDelete(provider: AIProvider) {
     setBusyProvider(provider);
-    setNotice("");
 
     try {
       await deleteApiKey(provider);
@@ -397,9 +400,9 @@ useEffect(() => {
         [provider]: false,
       }));
 
-      setNotice(`${provider} API key deleted.`);
+      emitToast(`${provider} API key deleted.`, "info");
     } catch (error) {
-      setNotice(`Failed to delete API key: ${String(error)}`);
+      emitToast(`Failed to delete API key: ${String(error)}`, "error");
     } finally {
       setBusyProvider(null);
     }
@@ -408,14 +411,13 @@ useEffect(() => {
   // Retrieve available models from TokenMurah
   async function handleLoadModels() {
     setLoadingModels(true);
-    setNotice("");
 
     try {
       const result = await listTokenMurahModels();
       setModels(result);
-      setNotice(`Successfully loaded ${result.length} models.`);
+      emitToast(`Successfully loaded ${result.length} models.`, "success");
     } catch (error) {
-      setNotice(`Failed to load models: ${String(error)}`);
+      emitToast(`Failed to load models: ${String(error)}`, "error");
     } finally {
       setLoadingModels(false);
     }
@@ -426,27 +428,14 @@ useEffect(() => {
 
   return (
     <main className="app-shell">
-      {/* Main application navigation */}
-      <Sidebar
-        activePage={activePage}
-        onNavigate={setActivePage}
-        conversations={conversations}
-        archivedConversations={archivedConversations}
-        activeConversationId={activeConversationId}
-        onNewChat={handleNewChat}
-        onSelectConversation={(id) => {
-          // Ganti percakapan yang sedang aktif
-          setActiveConversationId(id);
-
-          // Buka halaman AI Chat
-          setActivePage("chat");
-        }}
-        onDeleteConversation={requestDeleteConversation}
-        onRenameConversation={handleRenameConversation}
-        onArchiveConversation={handleArchiveConversation}
-        onRestoreConversation={handleRestoreConversation}
-        onSearchConversations={(query) => searchConversations(query)}
-      />
+      {/* Kolom kiri: zona aman traffic lights macOS + floating sidebar */}
+      <div className="sidebar-rail">
+        <div className="sidebar-traffic-zone" data-tauri-drag-region />
+        <Sidebar
+          activePage={activePage}
+          onNavigate={setActivePage}
+        />
+      </div>
 
       {/* Main content area */}
       <section className="main-area">
@@ -556,11 +545,17 @@ useEffect(() => {
           {/* Settings */}
           {activePage === "settings" && (
             <div className="settings-content">
-              <div className="settings-section-heading">
-                <h2>AI Providers</h2>
-                <p>
-                  Manage the credentials Aera uses to connect to AI services.
-                </p>
+              <div className="routing-header settings-top-header">
+                <div>
+                  <div className="routing-eyebrow">
+                    <KeyRound size={14} />
+                    CREDENTIALS
+                  </div>
+                  <h2>AI Providers</h2>
+                  <p>
+                    Manage the credentials Aera uses to connect to AI services.
+                  </p>
+                </div>
               </div>
 
               <div className="provider-grid">
@@ -597,6 +592,8 @@ useEffect(() => {
                       }
                       placeholder="Enter API key"
                       autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       spellCheck={false}
                     />
 
@@ -667,20 +664,27 @@ useEffect(() => {
               <div className="chat-empty">
                 <p>Loading conversations...</p>
               </div>
-            ) : activeConversationId ? (
-              <Chat conversationId={activeConversationId} />
             ) : (
-              <div className="chat-empty">
-                <p>No conversation available.</p>
-                <button onClick={() => void handleNewChat()}>
-                  Start a new chat
-                </button>
-              </div>
+              <Chat
+                conversationId={activeConversationId}
+                conversations={conversations}
+                archivedConversations={archivedConversations}
+                onNewChat={handleNewChat}
+                onSelectConversation={(id) => setActiveConversationId(id)}
+                onDeleteConversation={requestDeleteConversation}
+                onRenameConversation={handleRenameConversation}
+                onArchiveConversation={handleArchiveConversation}
+                onRestoreConversation={handleRestoreConversation}
+                onSearchConversations={(query) => searchConversations(query)}
+              />
             )
           )}
 
+          {/* Memory */}
+          {activePage === "memory" && <MemoryPage />}
+
           {/* Placeholder for pages that are not implemented yet */}
-          {!["dashboard", "settings", "chat"].includes(activePage) && (
+          {!["dashboard", "settings", "chat", "memory"].includes(activePage) && (
             <section className="coming-soon-card">
               <div className="coming-soon-icon">✦</div>
               <h2>{currentPage.title}</h2>
@@ -691,15 +695,11 @@ useEffect(() => {
               <span className="coming-soon-label">UNDER DEVELOPMENT</span>
             </section>
           )}
-
-          {/* Application feedback */}
-          {notice && activePage === "settings" && (
-            <div className="app-notice" role="status">
-              {notice}
-            </div>
-          )}
         </div>
       </section>
+
+      {/* Notifikasi pop-up fixed */}
+      <ToastNotice />
 
       {/* Dialog konfirmasi penghapusan percakapan */}
       <ConfirmDialog

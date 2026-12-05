@@ -1,12 +1,8 @@
 import { useEffect, useState } from "react";
-import {
-  AlertCircle,
-  CheckCircle2,
-  Save,
-  ShieldCheck,
-  SlidersHorizontal,
-} from "lucide-react";
+import { Save, ShieldCheck, SlidersHorizontal } from "lucide-react";
 
+import SolidSelect from "./SolidSelect";
+import { emitToast } from "./ToastNotice";
 import {
   defaultUserPreferences,
   getUserPreferences,
@@ -24,18 +20,6 @@ export default function PreferencesSettings() {
   );
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [noticeType, setNoticeType] = useState<"success" | "error" | "info">(
-    "info",
-  );
-
-  function showNotice(
-    message: string,
-    type: "success" | "error" | "info" = "info",
-  ) {
-    setNotice(message);
-    setNoticeType(type);
-  }
 
   // Muat preferensi tersimpan dari SQLite saat Settings dibuka
   useEffect(() => {
@@ -49,7 +33,7 @@ export default function PreferencesSettings() {
         }
       } catch (error) {
         if (!cancelled) {
-          showNotice(`Failed to load preferences: ${String(error)}`, "error");
+          emitToast(`Failed to load preferences: ${String(error)}`, "error");
         }
       } finally {
         if (!cancelled) {
@@ -67,14 +51,13 @@ export default function PreferencesSettings() {
   async function handleSave() {
     if (saving) return;
     setSaving(true);
-    showNotice("");
 
     try {
       const saved = await updateUserPreferences(preferences);
       setPreferences(saved);
-      showNotice("Your personalization preferences have been saved.", "success");
+      emitToast("Your personalization preferences have been saved.", "success");
     } catch (error) {
-      showNotice(`Failed to save preferences: ${String(error)}`, "error");
+      emitToast(`Failed to save preferences: ${String(error)}`, "error");
     } finally {
       setSaving(false);
     }
@@ -106,74 +89,78 @@ export default function PreferencesSettings() {
         <div className="routing-fields">
           <div className="routing-field">
             <label htmlFor="pref-language">Preferred language</label>
-            <select
+            <SolidSelect
               id="pref-language"
               value={preferences.language}
-              onChange={(event) =>
+              options={[
+                { value: "auto", label: "Auto (match conversation)" },
+                { value: "id", label: "Indonesian" },
+                { value: "en", label: "English" },
+              ]}
+              onChange={(val) =>
                 setPreferences((prev) => ({
                   ...prev,
-                  language: event.target.value as PreferredLanguage,
+                  language: val as PreferredLanguage,
                 }))
               }
-            >
-              <option value="auto">Auto (match conversation)</option>
-              <option value="id">Indonesian</option>
-              <option value="en">English</option>
-            </select>
+            />
           </div>
 
           <div className="routing-field">
             <label htmlFor="pref-style">Communication style</label>
-            <select
+            <SolidSelect
               id="pref-style"
               value={preferences.communication_style}
-              onChange={(event) =>
+              options={[
+                { value: "casual", label: "Casual" },
+                { value: "balanced", label: "Balanced" },
+                { value: "professional", label: "Professional" },
+              ]}
+              onChange={(val) =>
                 setPreferences((prev) => ({
                   ...prev,
-                  communication_style: event.target.value as CommunicationStyle,
+                  communication_style: val as CommunicationStyle,
                 }))
               }
-            >
-              <option value="casual">Casual</option>
-              <option value="balanced">Balanced</option>
-              <option value="professional">Professional</option>
-            </select>
+            />
           </div>
 
           <div className="routing-field">
             <label htmlFor="pref-detail">Response detail</label>
-            <select
+            <SolidSelect
               id="pref-detail"
               value={preferences.response_detail}
-              onChange={(event) =>
+              options={[
+                { value: "concise", label: "Concise" },
+                { value: "balanced", label: "Balanced" },
+                { value: "detailed", label: "Detailed" },
+              ]}
+              onChange={(val) =>
                 setPreferences((prev) => ({
                   ...prev,
-                  response_detail: event.target.value as ResponseDetail,
+                  response_detail: val as ResponseDetail,
                 }))
               }
-            >
-              <option value="concise">Concise</option>
-              <option value="balanced">Balanced</option>
-              <option value="detailed">Detailed</option>
-            </select>
+            />
           </div>
 
           <div className="routing-field">
             <label htmlFor="pref-level">Learning level</label>
-            <select
+            <SolidSelect
               id="pref-level"
               value={preferences.learning_level}
-              onChange={(event) =>
+              options={[
+                { value: "beginner", label: "Beginner" },
+                { value: "intermediate", label: "Intermediate" },
+                { value: "advanced", label: "Advanced" },
+              ]}
+              onChange={(val) =>
                 setPreferences((prev) => ({
                   ...prev,
-                  learning_level: event.target.value as LearningLevel,
+                  learning_level: val as LearningLevel,
                 }))
               }
-            >
-              <option value="beginner">Beginner</option>
-              <option value="intermediate">Intermediate</option>
-              <option value="advanced">Advanced</option>
-            </select>
+            />
           </div>
         </div>
 
@@ -218,17 +205,6 @@ export default function PreferencesSettings() {
           {saving ? "Saving..." : "Save preferences"}
         </button>
       </div>
-
-      {notice && (
-        <div className={`routing-notice ${noticeType}`} role="status">
-          {noticeType === "success" ? (
-            <CheckCircle2 size={17} />
-          ) : (
-            <AlertCircle size={17} />
-          )}
-          <span>{notice}</span>
-        </div>
-      )}
     </section>
   );
 }

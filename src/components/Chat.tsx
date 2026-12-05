@@ -12,6 +12,8 @@ import {
   X,
   ArrowDown,
   Square,
+  PanelLeft,
+  Plus,
 } from "lucide-react";
 
 import type { AIResponseMode } from "../services/ai";
@@ -27,7 +29,10 @@ import {
   listMessages,
   prepareRegenerateAssistantMessage,
   updateConversationTitle,
+  type Conversation,
+  type ConversationSearchResult,
 } from "../services/conversation";
+import ConversationPanel from "./ConversationPanel";
 import MarkdownMessage from "./MarkdownMessage";
 
 // Pilihan mode respons AI
@@ -49,7 +54,20 @@ interface ChatMessage {
 }
 
 interface ChatProps {
-  conversationId: string;
+  conversationId: string | null;
+  conversations: Conversation[];
+  archivedConversations: Conversation[];
+  onNewChat: () => void;
+  onSelectConversation: (id: string) => void;
+  onDeleteConversation: (target: {
+    id: string;
+    title: string;
+    isArchived: boolean;
+  }) => void;
+  onRenameConversation: (id: string, title: string) => Promise<void>;
+  onArchiveConversation: (id: string) => Promise<void>;
+  onRestoreConversation: (id: string) => Promise<void>;
+  onSearchConversations: (query: string) => Promise<ConversationSearchResult[]>;
 }
 
 // Memformat timestamp SQLite (UTC) ke waktu lokal yang ringkas
@@ -71,7 +89,19 @@ function isValidMode(value: string | null | undefined): value is AIResponseMode 
   return value === "quick" || value === "conversation" || value === "deep";
 }
 
-export default function Chat({ conversationId }: ChatProps) {
+export default function Chat({
+  conversationId,
+  conversations,
+  archivedConversations,
+  onNewChat,
+  onSelectConversation,
+  onDeleteConversation,
+  onRenameConversation,
+  onArchiveConversation,
+  onRestoreConversation,
+  onSearchConversations,
+}: ChatProps) {
+  const [showConversations, setShowConversations] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isInitializing, setIsInitializing] = useState(true);
   const [input, setInput] = useState("");
@@ -90,8 +120,10 @@ export default function Chat({ conversationId }: ChatProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
 
-  // Ref untuk textarea auto-resize dan pembatalan stream
+  // Ref untuk textarea auto-resize, history arrow navigation, dan pembatalan stream
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [historyIndex, setHistoryIndex] = useState<number | null>(null);
+  const draftInputRef = useRef("");
   const activeStreamIdRef = useRef<string | null>(null);
   const cancelledStreamRef = useRef(false);
   const activeConversationRef = useRef(conversationId);
@@ -104,10 +136,18 @@ export default function Chat({ conversationId }: ChatProps) {
     setEditingMessageId(null);
     setEditingContent("");
     setEditError("");
+    setHistoryIndex(null);
+    draftInputRef.current = "";
     isNearBottomRef.current = true;
     setShowScrollToBottom(false);
 
     async function loadMessages() {
+      if (!conversationId) {
+        setMessages([]);
+        setIsInitializing(false);
+        return;
+      }
+
       setIsInitializing(true);
       setMessages([]);
 
@@ -200,6 +240,7 @@ export default function Chat({ conversationId }: ChatProps) {
   async function streamAndPersistAssistantResponse(
     targetMode: AIResponseMode,
   ) {
+    if (!conversationId) return;
     const targetConversationId = conversationId;
     const streamId = crypto.randomUUID();
     activeStreamIdRef.current = streamId;
@@ -344,6 +385,8 @@ export default function Chat({ conversationId }: ChatProps) {
 
     const isFirstMessage = messages.length === 0;
     setInput("");
+    setHistoryIndex(null);
+    draftInputRef.current = "";
     setIsLoading(true);
     isNearBottomRef.current = true;
 
@@ -419,7 +462,7 @@ export default function Chat({ conversationId }: ChatProps) {
 
   // Menyimpan edit pesan user, menghapus respons setelahnya, lalu meregenerasi jawaban
   async function handleSaveEditedMessage(messageId: string) {
-    if (isLoading) return;
+    if (isLoading || !conversationId) return;
     const trimmed = editingContent.trim();
     if (!trimmed) {
       setEditError("Message cannot be empty.");
@@ -460,7 +503,7 @@ export default function Chat({ conversationId }: ChatProps) {
 
   // Meregenerasi respons asisten dari prompt user sebelumnya
   async function handleRegenerateMessage(assistantMessageId: string) {
-    if (isLoading) return;
+    if (isLoading || !conversationId) return;
     setIsLoading(true);
 
     try {
@@ -493,23 +536,141 @@ export default function Chat({ conversationId }: ChatProps) {
     }
   }
 
-  // Mengirim pesan saat pengguna menekan Enter (Shift+Enter untuk baris baru)
+  // Mengirim pesan saat pengguna menekan Enter, serta navigasi history ArrowUp/ArrowDown seperti terminal
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void handleSend();
+      return;
+    }
+
+    const userHistory = messages
+      .filter((msg) => msg.role === "user")
+      .map((msg) => msg.content);
+    if (userHistory.length === 0) return;
+
+    const target = event.currentTarget;
+
+    if (event.key === "ArrowUp") {
+      const atStart =
+        target.selectionStart === 0 && target.selectionEnd === 0;
+      const isSingleLine = !input.includes("\n");
+      if (!atStart && !isSingleLine && historyIndex === null) return;
+
+      event.preventDefault();
+      if (historyIndex === null) {
+        draftInputRef.current = input;
+        const nextIdx = userHistory.length - 1;
+        setHistoryIndex(nextIdx);
+        setInput(userHistory[nextIdx]);
+      } else if (historyIndex > 0) {
+        const nextIdx = historyIndex - 1;
+        setHistoryIndex(nextIdx);
+        setInput(userHistory[nextIdx]);
+      }
+      return;
+    }
+
+    if (event.key === "ArrowDown" && historyIndex !== null) {
+      const atEnd =
+        target.selectionStart === input.length &&
+        target.selectionEnd === input.length;
+      const isSingleLine = !input.includes("\n");
+      if (!atEnd && !isSingleLine) return;
+
+      event.preventDefault();
+      if (historyIndex < userHistory.length - 1) {
+        const nextIdx = historyIndex + 1;
+        setHistoryIndex(nextIdx);
+        setInput(userHistory[nextIdx]);
+      } else {
+        setHistoryIndex(null);
+        setInput(draftInputRef.current);
+      }
     }
   }
 
+  const activeConversation =
+    conversations.find((c) => c.id === conversationId) ??
+    archivedConversations.find((c) => c.id === conversationId) ??
+    null;
+
   return (
-    <div className="chat-layout">
-      {/* Area percakapan */}
-      <div
-        ref={conversationScrollRef}
-        className="chat-conversation"
-        onScroll={handleConversationScroll}
-      >
-        {isInitializing ? (
+    <div className="chat-workspace">
+      {showConversations && (
+        <ConversationPanel
+          conversations={conversations}
+          archivedConversations={archivedConversations}
+          activeConversationId={conversationId}
+          onNewChat={onNewChat}
+          onSelectConversation={onSelectConversation}
+          onDeleteConversation={onDeleteConversation}
+          onRenameConversation={onRenameConversation}
+          onArchiveConversation={onArchiveConversation}
+          onRestoreConversation={onRestoreConversation}
+          onSearchConversations={onSearchConversations}
+          onClose={() => setShowConversations(false)}
+        />
+      )}
+
+      <div className="chat-layout">
+        {/* Bilah kontrol percakapan di dalam AI Chat */}
+        <div className="chat-toolbar">
+          <button
+            type="button"
+            className={`chat-panel-toggle ${showConversations ? "active" : ""}`}
+            onClick={() => setShowConversations((prev) => !prev)}
+            aria-expanded={showConversations}
+            title="Toggle conversations"
+          >
+            <PanelLeft size={15} />
+            <span>Conversations</span>
+            <span className="chat-panel-count">{conversations.length}</span>
+          </button>
+
+          {activeConversation && (
+            <span className="chat-active-title" title={activeConversation.title}>
+              {activeConversation.title}
+            </span>
+          )}
+
+          <button
+            type="button"
+            className="chat-new-btn"
+            onClick={onNewChat}
+            title="New Chat"
+          >
+            <Plus size={14} />
+            <span>New chat</span>
+          </button>
+        </div>
+
+        {/* Area percakapan */}
+        <div
+          ref={conversationScrollRef}
+          className="chat-conversation"
+          onScroll={handleConversationScroll}
+        >
+          {!conversationId ? (
+            <div className="chat-empty">
+              <div className="chat-empty-icon">
+                <Sparkles size={27} />
+              </div>
+              <h2>No conversation selected</h2>
+              <p>Start a new chat or open your saved conversations.</p>
+              <div className="chat-suggestions">
+                <button type="button" onClick={onNewChat}>
+                  Start a new chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowConversations(true)}
+                >
+                  Open conversations
+                </button>
+              </div>
+            </div>
+          ) : isInitializing ? (
           <div className="chat-empty">
             <div className="chat-empty-icon">
               <Sparkles size={27} />
@@ -587,6 +748,10 @@ export default function Chat({ conversationId }: ChatProps) {
                           }}
                           rows={3}
                           disabled={isLoading}
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          spellCheck={false}
                           aria-label="Edit message"
                         />
 
@@ -633,7 +798,13 @@ export default function Chat({ conversationId }: ChatProps) {
                               <span className="chat-thinking-label">Aera is thinking...</span>
                             </div>
                           ) : (
-                            <MarkdownMessage content={message.content} />
+                            <MarkdownMessage
+                              content={message.content}
+                              onSelectOptions={(selectedText) => {
+                                setInput(selectedText);
+                                textareaRef.current?.focus();
+                              }}
+                            />
                           )
                         ) : (
                           message.content
@@ -717,11 +888,20 @@ export default function Chat({ conversationId }: ChatProps) {
           <textarea
             ref={textareaRef}
             value={input}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => {
+              setInput(event.target.value);
+              if (historyIndex !== null) {
+                setHistoryIndex(null);
+              }
+            }}
             onKeyDown={handleKeyDown}
             placeholder="Message Aera..."
             rows={1}
             disabled={isLoading}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
           />
 
           {isLoading ? (
@@ -771,6 +951,7 @@ export default function Chat({ conversationId }: ChatProps) {
           </span>
         </div>
       </div>
+    </div>
     </div>
   );
 }

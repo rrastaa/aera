@@ -7,7 +7,7 @@ use tauri::ipc::Channel;
 
 use crate::ai::{
     gateway::{self, AIGateway},
-    identity, preferences,
+    identity, memory as ai_memory, preferences,
     providers::{
         AIMessage, AIRequest, AIResponse, AIResponseMode, ProviderRegistry, StreamCancelToken,
         StreamProvider,
@@ -46,17 +46,53 @@ fn load_conversation_history(
         .collect())
 }
 
-// Menyusun payload pesan lengkap (identitas sistem AERA + preferensi pengguna + riwayat kronologis SQLite)
+// Menyusun payload pesan lengkap (identitas sistem AERA + preferensi pengguna + memori relevan + riwayat kronologis SQLite)
 fn build_request_messages(
     database: &Database,
     conversation_id: &str,
 ) -> Result<Vec<AIMessage>, String> {
     let history = load_conversation_history(database, conversation_id)?;
     let user_preferences = preferences::load(database)?;
-    Ok(identity::with_system_identity_and_preferences(
+
+    let latest_user_query = history
+        .iter()
+        .rev()
+        .find(|msg| msg.role == "user")
+        .map(|msg| msg.content.as_str())
+        .unwrap_or("");
+
+    let mut relevant_memories =
+        ai_memory::retrieve_relevant_memories(database, latest_user_query, 5)?;
+
+    // Sertakan nama user terkonfirmasi (jika ada) agar AERA selalu dapat menyapa user secara natural
+    if let Some(name_memory) = ai_memory::retrieve_confirmed_user_name(database)? {
+        if !relevant_memories.iter().any(|m| m.id == name_memory.id) {
+            if relevant_memories.len() >= 5 {
+                relevant_memories.pop();
+            }
+            relevant_memories.insert(0, name_memory);
+        }
+    }
+
+    Ok(identity::with_system_context(
         history,
         &user_preferences,
+        &relevant_memories,
     ))
+}
+
+// Mengekstrak kandidat memori dari pesan user terakhir tanpa memengaruhi hasil respons AI
+fn extract_memories_for_latest_user_turn(database: &Database, conversation_id: &str) {
+    if let Ok(saved_messages) = message::list(database, conversation_id.to_string()) {
+        if let Some(last_user) = saved_messages.iter().rev().find(|m| m.role == "user") {
+            let _ = ai_memory::extract_and_store_from_user_message(
+                database,
+                conversation_id,
+                &last_user.id,
+                &last_user.content,
+            );
+        }
+    }
 }
 
 // Menyusun AIRequest agar jalur streaming dan non-streaming selalu menyertakan system prompt AERA
@@ -98,6 +134,7 @@ pub async fn generate_ai_response(
     // 5. Ambil API key dari Keychain
     let api_key = security::get_api_key("tokenmurah")?
         .ok_or_else(|| "TokenMurah API key belum tersimpan".to_string())?;
+    let _ = settings::set(&app_state.database, "security.has_key.tokenmurah", "true");
 
     // 6. Buat provider dan daftarkan ke registry
     match route.provider.as_str() {
@@ -136,8 +173,8 @@ pub async fn generate_ai_response(
                 }
             };
 
-            // 9. Jalankan Gateway dengan mekanisme fallback
-            gateway
+            // 10. Jalankan Gateway dengan mekanisme fallback
+            let response = gateway
                 .generate_with_fallback(
                     primary_provider.as_ref(),
                     fallback
@@ -146,7 +183,10 @@ pub async fn generate_ai_response(
                     primary_request,
                 )
                 .await
-                .map_err(|error| format!("AI request failed: {error:?}"))
+                .map_err(|error| format!("AI request failed: {error:?}"))?;
+
+            extract_memories_for_latest_user_turn(&app_state.database, &conversation_id);
+            Ok(response)
         }
 
         unsupported => Err(format!(
@@ -295,6 +335,7 @@ pub async fn generate_ai_response_stream(
 
     match final_result {
         Ok(response) => {
+            extract_memories_for_latest_user_turn(&app_state.database, &conversation_id);
             let _ = on_event.send(StreamEvent::Done {
                 response: response.clone(),
             });
@@ -512,6 +553,129 @@ mod tests {
         let stored = message::list(&db, conv.id).unwrap();
         assert_eq!(stored.len(), 3);
         assert!(stored.iter().all(|m| m.role != "system"));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Memastikan hanya memori relevan yang masuk ke context AI dan tetap terpisah dari history
+    #[test]
+    fn builds_request_with_relevant_memory_isolated_from_unrelated_memories() {
+        let (db, path) = temp_db();
+        let conv = conversation::create(&db, "Rust Help".to_string()).unwrap();
+
+        crate::database::repositories::memory::create(
+            &db,
+            crate::database::repositories::memory::CreateMemoryInput {
+                content: "User is building Aera in Rust".to_string(),
+                category: crate::database::repositories::memory::MemoryCategory::Projects,
+                importance: 4,
+                confidence: 0.9,
+                source_conversation_id: None,
+                sources: vec![],
+            },
+        )
+        .unwrap();
+
+        crate::database::repositories::memory::create(
+            &db,
+            crate::database::repositories::memory::CreateMemoryInput {
+                content: "User likes espresso in the morning".to_string(),
+                category: crate::database::repositories::memory::MemoryCategory::Personal,
+                importance: 3,
+                confidence: 0.9,
+                source_conversation_id: None,
+                sources: vec![],
+            },
+        )
+        .unwrap();
+
+        message::create(
+            &db,
+            conv.id.clone(),
+            "user".to_string(),
+            "Help me debug Rust async code".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let messages = build_request_messages(&db, &conv.id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "system");
+        assert!(messages[0].content.contains("Retrieved Personal Memories:"));
+        assert!(
+            messages[0]
+                .content
+                .contains("User is building Aera in Rust")
+        );
+        assert!(!messages[0].content.contains("espresso"));
+        assert_eq!(messages[1].role, "user");
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Memastikan percakapan baru dapat mengambil nama user dari memori percakapan sebelumnya secara konsisten di jalur streaming & non-streaming
+    #[test]
+    fn new_conversation_retrieves_user_name_consistently_for_stream_and_non_stream() {
+        let (db, path) = temp_db();
+        let old_conv = conversation::create(&db, "Old Chat".to_string()).unwrap();
+        let old_msg = message::create(
+            &db,
+            old_conv.id.clone(),
+            "user".to_string(),
+            "Nama saya Rasta.".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        ai_memory::extract_and_store_from_user_message(
+            &db,
+            &old_conv.id,
+            &old_msg.id,
+            "Nama saya Rasta.",
+        )
+        .unwrap();
+
+        let new_conv = conversation::create(&db, "New Chat".to_string()).unwrap();
+        message::create(
+            &db,
+            new_conv.id.clone(),
+            "user".to_string(),
+            "Aku siapa?".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let messages = build_request_messages(&db, &new_conv.id).unwrap();
+        let non_stream_req = build_ai_request(messages.clone(), "model-a".to_string());
+        let stream_req = build_ai_request(messages, "model-a".to_string());
+
+        assert_eq!(non_stream_req.messages.len(), stream_req.messages.len());
+        assert_eq!(
+            non_stream_req.messages[0].content,
+            stream_req.messages[0].content
+        );
+        assert_eq!(
+            stream_req
+                .messages
+                .iter()
+                .filter(|m| m.role == "system")
+                .count(),
+            1
+        );
+        assert!(
+            stream_req.messages[0]
+                .content
+                .contains("User's name is Rasta")
+        );
+        assert!(
+            !stream_req.messages[0]
+                .content
+                .contains("Always mention user's name")
+        );
 
         drop(db);
         let _ = std::fs::remove_file(path);
