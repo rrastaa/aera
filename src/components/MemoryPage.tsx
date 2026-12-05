@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 
 import ConfirmDialog from "./ConfirmDialog";
+import SolidSelect from "./SolidSelect";
 import {
   createMemory,
   deleteMemory,
@@ -188,15 +189,50 @@ export default function MemoryPage() {
     }
   }
 
+  const categorySelectOptions = CATEGORY_OPTIONS.map((cat) => ({
+    value: cat.id,
+    label: cat.label,
+  }));
+  const importanceSelectOptions = [1, 2, 3, 4, 5].map((lvl) => ({
+    value: String(lvl),
+    label: `Level ${lvl} ${lvl >= 4 ? "(High)" : lvl === 3 ? "(Medium)" : "(Low)"}`,
+  }));
+
+  // Tutup bottom pop-up saat menekan Escape (jika dialog hapus tidak sedang terbuka)
+  useEffect(() => {
+    if (!selectedMemory || deleteTarget !== null) return;
+
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === "Escape" && !savingEdit) {
+        setSelectedMemory(null);
+        setIsEditing(false);
+      }
+    }
+
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [selectedMemory, deleteTarget, savingEdit]);
+
+  const primaryBtnClasses =
+    "flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-[17px] py-[11px] text-[12px] font-[650] text-white transition-[transform,filter] duration-150 hover:enabled:-translate-y-[1px] hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-60";
+  const secondaryBtnClasses =
+    "inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border-strong bg-elevated px-[14px] text-[11px] font-semibold text-text hover:bg-[#293b55]";
+  const dangerBtnClasses =
+    "inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[rgba(255,125,141,0.2)] bg-[rgba(255,125,141,0.08)] px-[14px] text-[11px] font-semibold text-danger hover:bg-[rgba(255,125,141,0.15)]";
+
   return (
-    <div className="memory-page">
+    <div className="flex max-w-[1020px] flex-col gap-4">
       {/* Toolbar: search + add button */}
-      <div className="memory-toolbar">
-        <div className="memory-search-box">
-          <Search size={15} className="memory-search-icon" aria-hidden="true" />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex min-w-[220px] flex-1 items-center">
+          <Search
+            size={15}
+            className="pointer-events-none absolute left-3 text-text-muted"
+            aria-hidden="true"
+          />
           <input
             type="text"
-            className="memory-search-input"
+            className="h-10 w-full rounded-[10px] border border-[rgba(155,190,255,0.14)] bg-[rgba(16,25,45,0.65)] pr-[34px] pl-9 text-[13px] text-text outline-none focus:border-accent"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="Search saved memories..."
@@ -209,7 +245,7 @@ export default function MemoryPage() {
           {searchQuery && (
             <button
               type="button"
-              className="memory-search-clear"
+              className="absolute right-2 grid h-[22px] w-[22px] place-items-center rounded-[6px] border-none bg-white/[0.08] text-text-secondary"
               onClick={() => setSearchQuery("")}
               aria-label="Clear search"
             >
@@ -220,7 +256,7 @@ export default function MemoryPage() {
 
         <button
           type="button"
-          className="routing-save memory-add-btn"
+          className={primaryBtnClasses}
           onClick={() => {
             setShowAddForm((prev) => !prev);
             setError("");
@@ -232,12 +268,16 @@ export default function MemoryPage() {
       </div>
 
       {/* Category filter pills */}
-      <div className="memory-filter-pills" role="tablist" aria-label="Memory categories">
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Memory categories">
         <button
           type="button"
           role="tab"
           aria-selected={selectedCategory === "all"}
-          className={`memory-pill ${selectedCategory === "all" ? "active" : ""}`}
+          className={`rounded-full border px-3 py-1.5 text-[11px] font-medium ${
+            selectedCategory === "all"
+              ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#e8edf8]"
+              : "border-[rgba(155,190,255,0.12)] bg-white/[0.03] text-text-secondary"
+          }`}
           onClick={() => setSelectedCategory("all")}
         >
           All
@@ -248,7 +288,11 @@ export default function MemoryPage() {
             type="button"
             role="tab"
             aria-selected={selectedCategory === cat.id}
-            className={`memory-pill ${selectedCategory === cat.id ? "active" : ""}`}
+            className={`rounded-full border px-3 py-1.5 text-[11px] font-medium ${
+              selectedCategory === cat.id
+                ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#e8edf8]"
+                : "border-[rgba(155,190,255,0.12)] bg-white/[0.03] text-text-secondary"
+            }`}
             onClick={() => setSelectedCategory(cat.id)}
           >
             {cat.label}
@@ -257,19 +301,30 @@ export default function MemoryPage() {
       </div>
 
       {error && (
-        <div className="routing-notice error" role="alert">
+        <div
+          className="flex items-start gap-[9px] rounded-[10px] border border-[rgba(255,100,120,0.2)] bg-[rgba(255,100,120,0.07)] px-[14px] py-3 text-[11px] leading-[1.5] text-[#ff9ba8] [overflow-wrap:anywhere]"
+          role="alert"
+        >
           <span>{error}</span>
         </div>
       )}
 
       {/* Optional Add Memory Form */}
       {showAddForm && (
-        <form className="routing-mode-card memory-add-form" onSubmit={(e) => void handleCreateMemory(e)}>
-          <div className="memory-form-row">
-            <label htmlFor="new-memory-content">Memory fact or context</label>
+        <form
+          className="relative flex flex-col gap-[14px] rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-[19px]"
+          onSubmit={(e) => void handleCreateMemory(e)}
+        >
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="new-memory-content"
+              className="text-[11px] font-semibold text-[#a1aec4]"
+            >
+              Memory fact or context
+            </label>
             <textarea
               id="new-memory-content"
-              className="memory-textarea"
+              className="w-full resize-y rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 py-2.5 text-[13px] text-[#e8edf8] outline-none focus:border-[#7298ff] focus:shadow-[0_0_0_3px_rgba(114,152,255,0.14)]"
               value={newContent}
               onChange={(event) => setNewContent(event.target.value)}
               placeholder="e.g., User is building a macOS AI assistant in Rust and React"
@@ -283,49 +338,49 @@ export default function MemoryPage() {
             />
           </div>
 
-          <div className="routing-fields">
-            <div className="routing-field">
-              <label htmlFor="new-memory-category">Category</label>
-              <select
+          <div className="grid grid-cols-2 gap-[14px] max-[860px]:grid-cols-1">
+            <div className="min-w-0">
+              <label
+                htmlFor="new-memory-category"
+                className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+              >
+                Category
+              </label>
+              <SolidSelect
                 id="new-memory-category"
                 value={newCategory}
-                onChange={(event) => setNewCategory(event.target.value as MemoryCategory)}
-              >
-                {CATEGORY_OPTIONS.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {cat.label}
-                  </option>
-                ))}
-              </select>
+                options={categorySelectOptions}
+                onChange={(val) => setNewCategory(val as MemoryCategory)}
+              />
             </div>
 
-            <div className="routing-field">
-              <label htmlFor="new-memory-importance">Importance (1–5)</label>
-              <select
-                id="new-memory-importance"
-                value={newImportance}
-                onChange={(event) => setNewImportance(Number(event.target.value))}
+            <div className="min-w-0">
+              <label
+                htmlFor="new-memory-importance"
+                className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
               >
-                {[1, 2, 3, 4, 5].map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    Level {lvl} {lvl >= 4 ? "(High)" : lvl === 3 ? "(Medium)" : "(Low)"}
-                  </option>
-                ))}
-              </select>
+                Importance (1–5)
+              </label>
+              <SolidSelect
+                id="new-memory-importance"
+                value={String(newImportance)}
+                options={importanceSelectOptions}
+                onChange={(val) => setNewImportance(Number(val))}
+              />
             </div>
           </div>
 
-          <div className="memory-form-actions">
+          <div className="flex justify-end gap-2.5">
             <button
               type="button"
-              className="secondary-button"
+              className={secondaryBtnClasses}
               onClick={() => setShowAddForm(false)}
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="routing-save"
+              className={primaryBtnClasses}
               disabled={creating || !newContent.trim()}
             >
               <Check size={15} />
@@ -335,94 +390,119 @@ export default function MemoryPage() {
         </form>
       )}
 
-      {/* Main Split: List + Detail Inspector */}
-      <div className="memory-workspace">
-        <div className="memory-list">
-          {loading ? (
-            <div className="routing-loading">Loading saved memories...</div>
-          ) : memories.length === 0 ? (
-            <div className="memory-empty">
-              <Brain size={28} />
-              <h3>No memories found</h3>
-              <p>
-                {searchQuery || selectedCategory !== "all"
-                  ? "Try clearing your search or switching category filters."
-                  : "Aera will remember helpful, stable context from your conversations—or you can add one manually."}
-              </p>
-            </div>
-          ) : (
-            memories.map((memory) => {
-              const isSelected = selectedMemory?.id === memory.id;
-              return (
-                <article
-                  key={memory.id}
-                  className={`memory-card ${isSelected ? "selected" : ""}`}
+      {/* Full-width Memory List (tidak terpotong saat pop-up edit/detail dibuka) */}
+      <div className="flex min-w-0 flex-col gap-2.5">
+        {loading ? (
+          <div className="py-5 text-[13px] text-text-secondary">
+            Loading saved memories...
+          </div>
+        ) : memories.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-[rgba(155,190,255,0.18)] px-6 py-12 text-center text-text-secondary">
+            <Brain size={28} />
+            <h3 className="mt-1 mb-0 text-[15px] text-text">No memories found</h3>
+            <p className="m-0 max-w-[380px] text-[12px]">
+              {searchQuery || selectedCategory !== "all"
+                ? "Try clearing your search or switching category filters."
+                : "Aera will remember helpful, stable context from your conversations—or you can add one manually."}
+            </p>
+          </div>
+        ) : (
+          memories.map((memory) => {
+            const isSelected = selectedMemory?.id === memory.id;
+            return (
+              <article
+                key={memory.id}
+                className={`flex items-start gap-2.5 rounded-[14px] border px-4 py-[14px] transition-[border-color,background-color] duration-150 ${
+                  isSelected
+                    ? "border-[rgba(107,156,255,0.55)] bg-[#16233d]"
+                    : "border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] hover:border-[rgba(120,157,255,0.32)]"
+                }`}
+              >
+                <button
+                  type="button"
+                  className="min-w-0 flex-1 border-none bg-transparent p-0 text-left"
+                  onClick={() => {
+                    setSelectedMemory(memory);
+                    setIsEditing(false);
+                  }}
                 >
+                  <div className="mb-2 flex items-center gap-2">
+                    <span className="rounded-full bg-[rgba(107,156,255,0.16)] px-2 py-0.5 text-[10px] font-semibold capitalize text-[#a9c4ff]">
+                      {memory.category}
+                    </span>
+                    <span className="text-[10px] text-text-muted">
+                      Importance {memory.importance}/5
+                    </span>
+                  </div>
+                  <p className="mt-0 mb-2 text-[13px] leading-[1.5] text-text [overflow-wrap:anywhere]">
+                    {memory.content}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 text-[11px] text-text-muted">
+                    <span>{formatConfidence(memory.confidence)}</span>
+                    <span>·</span>
+                    <span>Updated {formatDate(memory.updated_at)}</span>
+                  </div>
+                </button>
+
+                <div className="flex shrink-0 gap-1">
                   <button
                     type="button"
-                    className="memory-card-select"
-                    onClick={() => {
-                      setSelectedMemory(memory);
-                      setIsEditing(false);
-                    }}
+                    className="grid h-7 w-7 place-items-center rounded-[7px] border-none bg-transparent text-text-secondary hover:bg-[rgba(110,160,255,0.16)] hover:text-[#9ec2ff]"
+                    onClick={() => startEdit(memory)}
+                    title="Edit memory"
+                    aria-label={`Edit memory: ${memory.content}`}
                   >
-                    <div className="memory-card-top">
-                      <span className="memory-category-badge">{memory.category}</span>
-                      <span className="memory-importance-badge">
-                        Importance {memory.importance}/5
-                      </span>
-                    </div>
-                    <p className="memory-card-content">{memory.content}</p>
-                    <div className="memory-card-meta">
-                      <span>{formatConfidence(memory.confidence)}</span>
-                      <span>·</span>
-                      <span>Updated {formatDate(memory.updated_at)}</span>
-                    </div>
+                    <Pencil size={14} />
                   </button>
+                  <button
+                    type="button"
+                    className="grid h-7 w-7 place-items-center rounded-[7px] border-none bg-transparent text-text-secondary hover:bg-[rgba(255,90,90,0.15)] hover:text-[#ff8a8a]"
+                    onClick={() => {
+                      setDeleteError("");
+                      setDeleteTarget(memory);
+                    }}
+                    title="Delete memory"
+                    aria-label={`Delete memory: ${memory.content}`}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </article>
+            );
+          })
+        )}
+      </div>
 
-                  <div className="memory-card-actions">
-                    <button
-                      type="button"
-                      className="memory-icon-btn"
-                      onClick={() => startEdit(memory)}
-                      title="Edit memory"
-                      aria-label={`Edit memory: ${memory.content}`}
-                    >
-                      <Pencil size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="memory-icon-btn danger"
-                      onClick={() => {
-                        setDeleteError("");
-                        setDeleteTarget(memory);
-                      }}
-                      title="Delete memory"
-                      aria-label={`Delete memory: ${memory.content}`}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                </article>
-              );
-            })
-          )}
-        </div>
-
-        {/* Detail / Edit Inspector */}
-        {selectedMemory && (
-          <aside className="routing-mode-card memory-detail">
-            <div className="memory-detail-header">
-              <div className="routing-eyebrow">
-                <Sparkles size={13} />
-                MEMORY DETAILS
+      {/* Focused Bottom Pop-up untuk Detail / Edit Memory (solid dark-navy tanpa glass) */}
+      {selectedMemory && (
+        <div
+          className="fixed inset-0 z-[900] flex items-end justify-center bg-[rgba(5,8,16,0.72)] p-4 sm:p-6"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !savingEdit) {
+              setSelectedMemory(null);
+              setIsEditing(false);
+            }
+          }}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label={isEditing ? "Edit memory" : "Memory details"}
+            className="relative flex w-full max-w-[680px] animate-toast-slide-in flex-col gap-4 rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-5 shadow-[0_24px_60px_rgba(2,6,16,0.85)]"
+          >
+            <div className="flex items-center justify-between border-b border-[#1e2b45] pb-3">
+              <div className="flex items-center gap-2 text-[11px] font-bold tracking-[1.2px] text-[#8baeff]">
+                <Sparkles size={14} />
+                {isEditing ? "EDIT MEMORY" : "MEMORY DETAILS"}
               </div>
               <button
                 type="button"
-                className="memory-icon-btn"
+                className="grid h-7 w-7 place-items-center rounded-[7px] border-none bg-transparent text-text-secondary hover:bg-white/[0.08] hover:text-text"
                 onClick={() => {
-                  setSelectedMemory(null);
-                  setIsEditing(false);
+                  if (!savingEdit) {
+                    setSelectedMemory(null);
+                    setIsEditing(false);
+                  }
                 }}
                 aria-label="Close memory details"
               >
@@ -431,12 +511,17 @@ export default function MemoryPage() {
             </div>
 
             {isEditing ? (
-              <div className="memory-edit-form">
-                <div className="memory-form-row">
-                  <label htmlFor="edit-memory-content">Content</label>
+              <div className="flex flex-col gap-4">
+                <div className="flex flex-col gap-2">
+                  <label
+                    htmlFor="edit-memory-content"
+                    className="text-[11px] font-semibold text-[#a1aec4]"
+                  >
+                    Content
+                  </label>
                   <textarea
                     id="edit-memory-content"
-                    className="memory-textarea"
+                    className="w-full resize-y rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 py-2.5 text-[13px] leading-[1.5] text-[#e8edf8] outline-none focus:border-[#7298ff] focus:shadow-[0_0_0_3px_rgba(114,152,255,0.14)]"
                     value={editContent}
                     onChange={(event) => setEditContent(event.target.value)}
                     rows={3}
@@ -448,42 +533,44 @@ export default function MemoryPage() {
                   />
                 </div>
 
-                <div className="routing-field">
-                  <label htmlFor="edit-memory-category">Category</label>
-                  <select
-                    id="edit-memory-category"
-                    value={editCategory}
-                    onChange={(event) =>
-                      setEditCategory(event.target.value as MemoryCategory)
-                    }
-                  >
-                    {CATEGORY_OPTIONS.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.label}
-                      </option>
-                    ))}
-                  </select>
+                <div className="grid grid-cols-2 gap-[14px] max-[640px]:grid-cols-1">
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="edit-memory-category"
+                      className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+                    >
+                      Category
+                    </label>
+                    <SolidSelect
+                      id="edit-memory-category"
+                      value={editCategory}
+                      options={categorySelectOptions}
+                      menuPlacement="top"
+                      onChange={(val) => setEditCategory(val as MemoryCategory)}
+                    />
+                  </div>
+
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="edit-memory-importance"
+                      className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+                    >
+                      Importance (1–5)
+                    </label>
+                    <SolidSelect
+                      id="edit-memory-importance"
+                      value={String(editImportance)}
+                      options={importanceSelectOptions}
+                      menuPlacement="top"
+                      onChange={(val) => setEditImportance(Number(val))}
+                    />
+                  </div>
                 </div>
 
-                <div className="routing-field">
-                  <label htmlFor="edit-memory-importance">Importance (1–5)</label>
-                  <select
-                    id="edit-memory-importance"
-                    value={editImportance}
-                    onChange={(event) => setEditImportance(Number(event.target.value))}
-                  >
-                    {[1, 2, 3, 4, 5].map((lvl) => (
-                      <option key={lvl} value={lvl}>
-                        Level {lvl}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="memory-form-actions">
+                <div className="flex justify-end gap-2.5 border-t border-[#1e2b45] pt-3">
                   <button
                     type="button"
-                    className="secondary-button"
+                    className={secondaryBtnClasses}
                     onClick={() => setIsEditing(false)}
                     disabled={savingEdit}
                   >
@@ -491,7 +578,7 @@ export default function MemoryPage() {
                   </button>
                   <button
                     type="button"
-                    className="routing-save"
+                    className={primaryBtnClasses}
                     onClick={() => void handleSaveEdit()}
                     disabled={savingEdit}
                   >
@@ -501,54 +588,85 @@ export default function MemoryPage() {
                 </div>
               </div>
             ) : (
-              <>
-                <p className="memory-detail-content">{selectedMemory.content}</p>
+              <div className="flex max-h-[68vh] flex-col gap-4 overflow-y-auto pr-1">
+                <p className="m-0 text-[14px] leading-[1.6] text-text [overflow-wrap:anywhere]">
+                  {selectedMemory.content}
+                </p>
 
-                <dl className="memory-detail-stats">
+                <dl className="m-0 grid grid-cols-2 gap-3 rounded-xl border border-[#1e2b45] bg-[#0a111f] p-3.5 sm:grid-cols-3">
                   <div>
-                    <dt>Category</dt>
-                    <dd>{selectedMemory.category}</dd>
+                    <dt className="text-[10px] tracking-[0.06em] text-text-muted uppercase">
+                      Category
+                    </dt>
+                    <dd className="mt-[3px] ml-0 flex items-center gap-[5px] text-[12px] capitalize text-text">
+                      {selectedMemory.category}
+                    </dd>
                   </div>
                   <div>
-                    <dt>Importance</dt>
-                    <dd>{selectedMemory.importance} / 5</dd>
+                    <dt className="text-[10px] tracking-[0.06em] text-text-muted uppercase">
+                      Importance
+                    </dt>
+                    <dd className="mt-[3px] ml-0 flex items-center gap-[5px] text-[12px] capitalize text-text">
+                      {selectedMemory.importance} / 5
+                    </dd>
                   </div>
                   <div>
-                    <dt>Confidence</dt>
-                    <dd>{formatConfidence(selectedMemory.confidence)}</dd>
+                    <dt className="text-[10px] tracking-[0.06em] text-text-muted uppercase">
+                      Confidence
+                    </dt>
+                    <dd className="mt-[3px] ml-0 flex items-center gap-[5px] text-[12px] capitalize text-text">
+                      {formatConfidence(selectedMemory.confidence)}
+                    </dd>
                   </div>
                   <div>
-                    <dt>Created</dt>
-                    <dd>
+                    <dt className="text-[10px] tracking-[0.06em] text-text-muted uppercase">
+                      Created
+                    </dt>
+                    <dd className="mt-[3px] ml-0 flex items-center gap-[5px] text-[12px] capitalize text-text">
                       <Clock size={12} /> {formatDate(selectedMemory.created_at)}
                     </dd>
                   </div>
                   <div>
-                    <dt>Last updated</dt>
-                    <dd>
+                    <dt className="text-[10px] tracking-[0.06em] text-text-muted uppercase">
+                      Last updated
+                    </dt>
+                    <dd className="mt-[3px] ml-0 flex items-center gap-[5px] text-[12px] capitalize text-text">
                       <Clock size={12} /> {formatDate(selectedMemory.updated_at)}
                     </dd>
                   </div>
                 </dl>
 
-                <div className="memory-sources-section">
-                  <h4>Sources</h4>
+                <div>
+                  <h4 className="mt-0 mb-2 text-[12px] text-text-secondary">
+                    Sources
+                  </h4>
                   {selectedMemory.sources.length === 0 &&
                   !selectedMemory.source_conversation_id ? (
-                    <p className="memory-sources-empty">Added manually</p>
+                    <p className="m-0 text-[12px] text-text-muted">
+                      Added manually
+                    </p>
                   ) : (
-                    <ul className="memory-sources-list">
+                    <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
                       {selectedMemory.sources.map((src) => (
-                        <li key={src.id}>
-                          <span className="memory-source-type">{src.source_type}</span>
-                          <span className="memory-source-id">{src.source_id}</span>
+                        <li
+                          key={src.id}
+                          className="flex items-center gap-2 rounded-lg border border-[#1e2b45] bg-[#0a111f] px-2.5 py-1.5 text-[11px]"
+                        >
+                          <span className="shrink-0 rounded-[5px] bg-[rgba(107,156,255,0.14)] px-1.5 py-[1px] capitalize text-[#9ec2ff]">
+                            {src.source_type}
+                          </span>
+                          <span className="truncate font-mono text-text-muted">
+                            {src.source_id}
+                          </span>
                         </li>
                       ))}
                       {selectedMemory.sources.length === 0 &&
                         selectedMemory.source_conversation_id && (
-                          <li>
-                            <span className="memory-source-type">conversation</span>
-                            <span className="memory-source-id">
+                          <li className="flex items-center gap-2 rounded-lg border border-[#1e2b45] bg-[#0a111f] px-2.5 py-1.5 text-[11px]">
+                            <span className="shrink-0 rounded-[5px] bg-[rgba(107,156,255,0.14)] px-1.5 py-[1px] capitalize text-[#9ec2ff]">
+                              conversation
+                            </span>
+                            <span className="truncate font-mono text-text-muted">
                               {selectedMemory.source_conversation_id}
                             </span>
                           </li>
@@ -557,17 +675,17 @@ export default function MemoryPage() {
                   )}
                 </div>
 
-                <div className="memory-form-actions">
+                <div className="flex justify-end gap-2.5 border-t border-[#1e2b45] pt-3">
                   <button
                     type="button"
-                    className="secondary-button"
+                    className={secondaryBtnClasses}
                     onClick={() => startEdit(selectedMemory)}
                   >
                     <Pencil size={14} /> Edit
                   </button>
                   <button
                     type="button"
-                    className="danger-button"
+                    className={dangerBtnClasses}
                     onClick={() => {
                       setDeleteError("");
                       setDeleteTarget(selectedMemory);
@@ -576,11 +694,11 @@ export default function MemoryPage() {
                     <Trash2 size={14} /> Delete
                   </button>
                 </div>
-              </>
+              </div>
             )}
           </aside>
-        )}
-      </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={deleteTarget !== null}

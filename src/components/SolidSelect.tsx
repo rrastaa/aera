@@ -15,6 +15,7 @@ interface SolidSelectProps {
   allowClear?: boolean;
   clearLabel?: string;
   emptyText?: string;
+  menuPlacement?: "bottom" | "top";
   onChange: (value: string) => void;
 }
 
@@ -28,6 +29,7 @@ export default function SolidSelect({
   allowClear = false,
   clearLabel = "None",
   emptyText = "No options available.",
+  menuPlacement = "bottom",
   onChange,
 }: SolidSelectProps) {
   const [open, setOpen] = useState(false);
@@ -94,30 +96,53 @@ export default function SolidSelect({
   }, [open, searchable]);
 
   return (
-    <div ref={containerRef} className="model-select">
+    <div ref={containerRef} className="relative w-full">
       <button
         id={id}
         type="button"
-        className={`model-select-trigger ${open ? "open" : ""}`}
+        className={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[9px] border bg-[#0c1424] px-3 py-2.5 text-left text-[12px] text-[#e8edf8] transition-[border-color,background-color] duration-150 hover:border-[#3f557d] hover:bg-[#101b30] focus-visible:border-[#7298ff] focus-visible:shadow-[0_0_0_3px_rgba(114,152,255,0.14)] focus-visible:outline-none ${
+          open
+            ? "border-[#7298ff] shadow-[0_0_0_3px_rgba(114,152,255,0.14)]"
+            : "border-[#2b3a57]"
+        }`}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span className={selectedLabel ? "model-select-value" : "model-select-placeholder"}>
+        <span
+          className={`truncate ${
+            selectedLabel ? "text-[#e8edf8]" : "text-text-muted"
+          }`}
+        >
           {selectedLabel || placeholder}
         </span>
-        <ChevronDown size={15} className="model-select-chevron" />
+        <ChevronDown
+          size={15}
+          className={`shrink-0 text-text-secondary transition-transform duration-150 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
       </button>
 
       {open && (
-        <div className="model-select-menu" role="listbox" aria-labelledby={id}>
+        <div
+          className={`absolute right-0 left-0 z-[60] overflow-hidden rounded-[11px] border border-[#2d3e5e] bg-[#0c1424] shadow-[0_18px_40px_rgba(2,6,16,0.78)] ${
+            menuPlacement === "top" ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]"
+          }`}
+          role="listbox"
+          aria-labelledby={id}
+        >
           {searchable && (
-            <div className="model-select-search">
-              <Search size={13} className="model-select-search-icon" aria-hidden="true" />
+            <div className="relative flex items-center border-b border-[#1e2b45] bg-[#0a111f] p-2">
+              <Search
+                size={13}
+                className="pointer-events-none absolute left-[17px] text-text-muted"
+                aria-hidden="true"
+              />
               <input
                 ref={searchInputRef}
                 type="text"
-                className="model-select-search-input"
+                className="h-8 w-full rounded-[7px] border border-[#263552] bg-[#111c32] pr-7 pl-7 text-[12px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Search models..."
@@ -130,7 +155,7 @@ export default function SolidSelect({
               {query && (
                 <button
                   type="button"
-                  className="model-select-search-clear"
+                  className="absolute right-[14px] grid h-[18px] w-[18px] place-items-center rounded border-none bg-white/[0.08] text-text-secondary"
                   onClick={() => {
                     setQuery("");
                     searchInputRef.current?.focus();
@@ -143,25 +168,29 @@ export default function SolidSelect({
             </div>
           )}
 
-          <div className="model-select-options">
+          <div className="flex max-h-[220px] flex-col gap-0.5 overflow-y-auto bg-[#0c1424] p-1.5">
             {allowClear && (
               <button
                 type="button"
                 role="option"
                 aria-selected={!value}
-                className={`model-select-option ${!value ? "selected" : ""}`}
+                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] border-none px-2.5 py-2 text-left text-[12px] ${
+                  !value
+                    ? "bg-[#1b2d50] font-medium text-[#9ec2ff]"
+                    : "bg-transparent text-text hover:bg-[#16233d]"
+                }`}
                 onClick={() => {
                   onChange("");
                   setOpen(false);
                 }}
               >
-                <span className="model-select-option-muted">{clearLabel}</span>
-                {!value && <Check size={14} className="model-select-check" />}
+                <span className="text-text-secondary">{clearLabel}</span>
+                {!value && <Check size={14} className="shrink-0 text-[#7298ff]" />}
               </button>
             )}
 
             {filteredOptions.length === 0 ? (
-              <div className="model-select-empty">
+              <div className="px-3 py-[14px] text-center text-[11px] text-text-muted">
                 {normalizedOptions.length === 0
                   ? emptyText
                   : `No matches for "${query}".`}
@@ -175,14 +204,20 @@ export default function SolidSelect({
                     type="button"
                     role="option"
                     aria-selected={isSelected}
-                    className={`model-select-option ${isSelected ? "selected" : ""}`}
+                    className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] border-none px-2.5 py-2 text-left text-[12px] ${
+                      isSelected
+                        ? "bg-[#1b2d50] font-medium text-[#9ec2ff]"
+                        : "bg-transparent text-text hover:bg-[#16233d]"
+                    }`}
                     onClick={() => {
                       onChange(option.value);
                       setOpen(false);
                     }}
                   >
                     <span>{option.label}</span>
-                    {isSelected && <Check size={14} className="model-select-check" />}
+                    {isSelected && (
+                      <Check size={14} className="shrink-0 text-[#7298ff]" />
+                    )}
                   </button>
                 );
               })

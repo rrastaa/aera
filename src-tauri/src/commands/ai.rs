@@ -14,11 +14,12 @@ use crate::ai::{
         adapters::{ProviderConfig, tokenmurah::TokenMurahProvider},
     },
     routing::RoutingConfig,
+    title as ai_title,
 };
 
 use crate::database::{
     Database,
-    repositories::{message, settings},
+    repositories::{conversation as conversation_repo, message, settings},
 };
 use crate::security;
 use crate::state::AppState;
@@ -115,7 +116,9 @@ pub async fn generate_ai_response(
     app_state: State<'_, AppState>,
     gateway: State<'_, Arc<AIGateway>>,
 ) -> Result<AIResponse, String> {
-    // 1. Muat riwayat percakapan dari SQLite dan sisipkan identitas sistem AERA di urutan pertama
+    // 1. Ekstrak memori dari pesan user terbaru lebih dulu agar tetap tersimpan meski AI error,
+    //    sekaligus langsung tersedia pada konteks turn ini
+    extract_memories_for_latest_user_turn(&app_state.database, &conversation_id);
     let messages = build_request_messages(&app_state.database, &conversation_id)?;
 
     // 2. Ambil konfigurasi routing dari SQLite
@@ -131,8 +134,8 @@ pub async fn generate_ai_response(
     // 4. Tentukan model berdasarkan mode Quick, Conversation, atau Deep
     let route = config.get_route(mode).clone();
 
-    // 5. Ambil API key dari Keychain
-    let api_key = security::get_api_key("tokenmurah")?
+    // 5. Ambil API key dari credential store lokal
+    let api_key = security::get_api_key(&app_state.app_data_dir, "tokenmurah")?
         .ok_or_else(|| "TokenMurah API key belum tersimpan".to_string())?;
     let _ = settings::set(&app_state.database, "security.has_key.tokenmurah", "true");
 
@@ -185,7 +188,6 @@ pub async fn generate_ai_response(
                 .await
                 .map_err(|error| format!("AI request failed: {error:?}"))?;
 
-            extract_memories_for_latest_user_turn(&app_state.database, &conversation_id);
             Ok(response)
         }
 
@@ -283,6 +285,7 @@ pub async fn generate_ai_response_stream(
     app_state: State<'_, AppState>,
     stream_registry: State<'_, Arc<StreamRegistry>>,
 ) -> Result<AIResponse, String> {
+    extract_memories_for_latest_user_turn(&app_state.database, &conversation_id);
     let messages = build_request_messages(&app_state.database, &conversation_id)?;
 
     let saved_config = settings::get(&app_state.database, "ai.routing")?.ok_or_else(|| {
@@ -297,7 +300,7 @@ pub async fn generate_ai_response_stream(
 
     let route = config.get_route(mode).clone();
 
-    let api_key = security::get_api_key("tokenmurah")?
+    let api_key = security::get_api_key(&app_state.app_data_dir, "tokenmurah")?
         .ok_or_else(|| "TokenMurah API key is not configured. Add it in Settings.".to_string())?;
 
     if route.provider.as_str() != "tokenmurah" {
@@ -335,7 +338,6 @@ pub async fn generate_ai_response_stream(
 
     match final_result {
         Ok(response) => {
-            extract_memories_for_latest_user_turn(&app_state.database, &conversation_id);
             let _ = on_event.send(StreamEvent::Done {
                 response: response.clone(),
             });
@@ -361,8 +363,8 @@ pub fn cancel_ai_stream(
 
 // Mengambil daftar model TokenMurah untuk halaman pengaturan
 #[tauri::command]
-pub async fn list_tokenmurah_models() -> Result<Vec<String>, String> {
-    let api_key = security::get_api_key("tokenmurah")?
+pub async fn list_tokenmurah_models(app_state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let api_key = security::get_api_key(&app_state.app_data_dir, "tokenmurah")?
         .ok_or_else(|| "TokenMurah API key belum tersimpan".to_string())?;
 
     let provider = create_tokenmurah_provider(api_key);
@@ -411,6 +413,163 @@ pub async fn generate_mock_ai_response(
         let _ = (message, mode);
         Err("Mock AI hanya tersedia pada development build".to_string())
     }
+}
+
+// Menghasilkan ringkasan judul percakapan lewat mode Fast (fallback lokal jika AI gagal/offline)
+async fn summarize_title_with_ai_or_fallback(
+    app_data_dir: &std::path::Path,
+    database: &Database,
+    gateway: &AIGateway,
+    first_user_message: &str,
+    assistant_preview: Option<&str>,
+) -> String {
+    let fallback = ai_title::fallback_summary_title(first_user_message);
+
+    let saved_config = match settings::get(database, "ai.routing") {
+        Ok(Some(cfg)) => cfg,
+        _ => return fallback,
+    };
+
+    let config: RoutingConfig = match serde_json::from_str::<RoutingConfig>(&saved_config) {
+        Ok(cfg) if cfg.validate().is_ok() => cfg,
+        _ => return fallback,
+    };
+
+    let route = config.get_route(AIResponseMode::Quick).clone();
+    if route.provider != "tokenmurah" {
+        return fallback;
+    }
+
+    let api_key = match security::get_api_key(app_data_dir, "tokenmurah") {
+        Ok(Some(key)) => key,
+        _ => return fallback,
+    };
+
+    let provider = Arc::new(create_tokenmurah_provider(api_key));
+    let mut registry = ProviderRegistry::new();
+    registry.register("tokenmurah".to_string(), provider);
+
+    let Ok(primary_provider) = registry.get(&route.provider) else {
+        return fallback;
+    };
+
+    let prompt_messages = ai_title::build_title_prompt(first_user_message, assistant_preview);
+    let primary_request = build_ai_request(prompt_messages.clone(), route.model);
+
+    let fallback_pair = match (route.fallback_provider, route.fallback_model) {
+        (Some(provider_id), Some(model)) => registry
+            .get(&provider_id)
+            .ok()
+            .map(|p| (p, build_ai_request(prompt_messages, model))),
+        _ => None,
+    };
+
+    match gateway
+        .generate_with_fallback(
+            primary_provider.as_ref(),
+            fallback_pair
+                .as_ref()
+                .map(|(p, req)| (p.as_ref(), req.clone())),
+            primary_request,
+        )
+        .await
+    {
+        Ok(response) => ai_title::sanitize_generated_title(&response.content).unwrap_or(fallback),
+        Err(_) => fallback,
+    }
+}
+
+#[tauri::command]
+pub async fn generate_conversation_title(
+    conversation_id: String,
+    app_state: State<'_, AppState>,
+    gateway: State<'_, Arc<AIGateway>>,
+) -> Result<String, String> {
+    let messages = message::list(&app_state.database, conversation_id.clone())?;
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .ok_or_else(|| "Conversation has no user messages".to_string())?;
+
+    let assistant_preview = messages
+        .iter()
+        .find(|m| m.role == "assistant")
+        .map(|m| m.content.clone());
+
+    let new_title = summarize_title_with_ai_or_fallback(
+        &app_state.app_data_dir,
+        &app_state.database,
+        gateway.as_ref(),
+        &first_user,
+        assistant_preview.as_deref(),
+    )
+    .await;
+
+    conversation_repo::update_title_preserving_timestamp(
+        &app_state.database,
+        &conversation_id,
+        new_title.clone(),
+    )?;
+
+    Ok(new_title)
+}
+
+#[tauri::command]
+pub async fn summarize_existing_conversation_titles(
+    app_state: State<'_, AppState>,
+    gateway: State<'_, Arc<AIGateway>>,
+) -> Result<usize, String> {
+    let mut all_conversations = conversation_repo::list(&app_state.database)?;
+    let archived = conversation_repo::list_archived(&app_state.database)?;
+    all_conversations.extend(archived);
+
+    let mut updated_count = 0usize;
+
+    for conv in all_conversations {
+        if updated_count >= 20 {
+            break;
+        }
+
+        let Ok(messages) = message::list(&app_state.database, conv.id.clone()) else {
+            continue;
+        };
+
+        let Some(first_user) = messages.iter().find(|m| m.role == "user") else {
+            continue;
+        };
+
+        if !ai_title::should_summarize_existing_title(&conv.title, &first_user.content) {
+            continue;
+        }
+
+        let assistant_preview = messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.content.as_str());
+
+        let summarized = summarize_title_with_ai_or_fallback(
+            &app_state.app_data_dir,
+            &app_state.database,
+            gateway.as_ref(),
+            &first_user.content,
+            assistant_preview,
+        )
+        .await;
+
+        if summarized != conv.title
+            && conversation_repo::update_title_preserving_timestamp(
+                &app_state.database,
+                &conv.id,
+                summarized,
+            )
+            .is_ok()
+        {
+            updated_count += 1;
+        }
+    }
+
+    Ok(updated_count)
 }
 
 #[cfg(test)]

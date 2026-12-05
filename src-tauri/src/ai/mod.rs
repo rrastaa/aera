@@ -5,3 +5,4 @@ pub mod memory;
 pub mod preferences;
 pub mod providers;
 pub mod routing;
+pub mod title;

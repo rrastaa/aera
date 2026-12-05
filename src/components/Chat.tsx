@@ -29,6 +29,7 @@ import {
   listMessages,
   prepareRegenerateAssistantMessage,
   updateConversationTitle,
+  generateConversationTitle,
   type Conversation,
   type ConversationSearchResult,
 } from "../services/conversation";
@@ -418,6 +419,14 @@ export default function Chat({
       ]);
 
       await streamAndPersistAssistantResponse(mode);
+
+      if (isFirstMessage) {
+        void generateConversationTitle(conversationId)
+          .then(() => {
+            window.dispatchEvent(new CustomEvent("conversation-updated"));
+          })
+          .catch(() => {});
+      }
     } catch (error) {
       setMessages((previous) => [
         ...previous,
@@ -595,8 +604,13 @@ export default function Chat({
     archivedConversations.find((c) => c.id === conversationId) ??
     null;
 
+  const toolbarBtnClasses =
+    "inline-flex shrink-0 items-center gap-[7px] rounded-[9px] border border-[rgba(155,190,255,0.14)] bg-[rgba(20,31,52,0.65)] px-[11px] py-1.5 text-[12px] font-medium text-text-secondary hover:border-[rgba(120,157,255,0.4)] hover:bg-[rgba(30,46,76,0.75)] hover:text-text";
+  const actionBtnClasses =
+    "inline-flex cursor-pointer items-center gap-1 rounded-[6px] border border-transparent bg-transparent px-[7px] py-[3px] font-inherit text-[11px] text-[#9db0d1] transition-all duration-150 hover:enabled:border-white/[0.08] hover:enabled:bg-white/[0.07] hover:enabled:text-[#e8edf8] disabled:cursor-not-allowed disabled:opacity-45";
+
   return (
-    <div className="chat-workspace">
+    <div className="flex min-h-0 flex-1 gap-4 overflow-hidden">
       {showConversations && (
         <ConversationPanel
           conversations={conversations}
@@ -613,30 +627,39 @@ export default function Chat({
         />
       )}
 
-      <div className="chat-layout">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* Bilah kontrol percakapan di dalam AI Chat */}
-        <div className="chat-toolbar">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[rgba(180,198,225,0.08)] pb-2.5">
           <button
             type="button"
-            className={`chat-panel-toggle ${showConversations ? "active" : ""}`}
+            className={`inline-flex shrink-0 items-center gap-[7px] rounded-[9px] border px-[11px] py-1.5 text-[12px] font-medium transition-colors ${
+              showConversations
+                ? "border-[rgba(110,160,255,0.5)] bg-[rgba(71,127,245,0.18)] text-[#dbe8ff]"
+                : "border-[rgba(155,190,255,0.14)] bg-[rgba(20,31,52,0.65)] text-text-secondary hover:border-[rgba(120,157,255,0.4)] hover:bg-[rgba(30,46,76,0.75)] hover:text-text"
+            }`}
             onClick={() => setShowConversations((prev) => !prev)}
             aria-expanded={showConversations}
             title="Toggle conversations"
           >
             <PanelLeft size={15} />
             <span>Conversations</span>
-            <span className="chat-panel-count">{conversations.length}</span>
+            <span className="rounded-full bg-white/[0.08] px-1.5 py-[1px] text-[10px]">
+              {conversations.length}
+            </span>
           </button>
 
           {activeConversation && (
-            <span className="chat-active-title" title={activeConversation.title}>
+            <span
+              className="min-w-0 flex-1 truncate text-center text-[12px] text-text-muted"
+              title={activeConversation.title}
+            >
               {activeConversation.title}
             </span>
           )}
 
           <button
             type="button"
-            className="chat-new-btn"
+            className={toolbarBtnClasses}
             onClick={onNewChat}
             title="New Chat"
           >
@@ -648,22 +671,31 @@ export default function Chat({
         {/* Area percakapan */}
         <div
           ref={conversationScrollRef}
-          className="chat-conversation"
+          className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
           onScroll={handleConversationScroll}
         >
           {!conversationId ? (
-            <div className="chat-empty">
-              <div className="chat-empty-icon">
+            <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+              <div className="grid h-[58px] w-[58px] place-items-center rounded-[18px] border border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.12)] text-[#a9c0ff]">
                 <Sparkles size={27} />
               </div>
-              <h2>No conversation selected</h2>
-              <p>Start a new chat or open your saved conversations.</p>
-              <div className="chat-suggestions">
-                <button type="button" onClick={onNewChat}>
+              <h2 className="mt-[22px] mb-2 text-[24px] tracking-[-0.7px]">
+                No conversation selected
+              </h2>
+              <p className="text-[13px] text-[#8998b2]">
+                Start a new chat or open your saved conversations.
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-[9px]">
+                <button
+                  type="button"
+                  className="cursor-pointer rounded-[20px] border border-[#26334d] bg-white/[0.035] px-[13px] py-2.5 text-[11px] text-[#b9c7df] hover:border-[#7298ff] hover:bg-[rgba(100,143,255,0.1)]"
+                  onClick={onNewChat}
+                >
                   Start a new chat
                 </button>
                 <button
                   type="button"
+                  className="cursor-pointer rounded-[20px] border border-[#26334d] bg-white/[0.035] px-[13px] py-2.5 text-[11px] text-[#b9c7df] hover:border-[#7298ff] hover:bg-[rgba(100,143,255,0.1)]"
                   onClick={() => setShowConversations(true)}
                 >
                   Open conversations
@@ -671,25 +703,29 @@ export default function Chat({
               </div>
             </div>
           ) : isInitializing ? (
-          <div className="chat-empty">
-            <div className="chat-empty-icon">
+          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <div className="grid h-[58px] w-[58px] place-items-center rounded-[18px] border border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.12)] text-[#a9c0ff]">
               <Sparkles size={27} />
             </div>
-            <p>Loading your conversation...</p>
+            <p className="mt-4 text-[13px] text-[#8998b2]">
+              Loading your conversation...
+            </p>
           </div>
         ) : messages.length === 0 ? (
-          <div className="chat-empty">
-            <div className="chat-empty-icon">
+          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <div className="grid h-[58px] w-[58px] place-items-center rounded-[18px] border border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.12)] text-[#a9c0ff]">
               <Sparkles size={27} />
             </div>
 
-            <h2>What’s on your mind?</h2>
+            <h2 className="mt-[22px] mb-2 text-[24px] tracking-[-0.7px]">
+              What’s on your mind?
+            </h2>
 
-            <p>
+            <p className="text-[13px] text-[#8998b2]">
               Ask Aera anything — brainstorm ideas, write code, or organize your day.
             </p>
 
-            <div className="chat-suggestions">
+            <div className="mt-6 flex flex-wrap justify-center gap-[9px]">
               {[
                 "Help me organize my day",
                 "Explain SQLite FTS5 indexing with an example",
@@ -697,6 +733,7 @@ export default function Chat({
               ].map((suggestion) => (
                 <button
                   key={suggestion}
+                  className="cursor-pointer rounded-[20px] border border-[#26334d] bg-white/[0.035] px-[13px] py-2.5 text-[11px] text-[#b9c7df] hover:border-[#7298ff] hover:bg-[rgba(100,143,255,0.1)]"
                   onClick={() => {
                     setInput(suggestion);
                     textareaRef.current?.focus();
@@ -708,30 +745,40 @@ export default function Chat({
             </div>
           </div>
         ) : (
-          <div className="chat-message-list">
+          <div className="mx-auto flex max-w-[850px] flex-col gap-[22px] px-2.5 py-6">
             {messages.map((message) => {
               const isEditing = editingMessageId === message.id;
               const isCopied = copiedMessageId === message.id;
               const timeLabel = formatMessageTime(message.created_at);
+              const isUser = message.role === "user";
 
               return (
                 <div
                   key={message.id}
-                  className={`chat-message ${message.role} ${
-                    message.isError ? "error" : ""
+                  className={`group flex max-w-[85%] min-w-0 items-start gap-[11px] ${
+                    isUser ? "self-end" : "self-start"
                   }`}
                 >
-                  {message.role === "assistant" && (
-                    <div className="chat-avatar" aria-hidden="true">
+                  {!isUser && (
+                    <div
+                      className="grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[10px] bg-[rgba(100,143,255,0.13)] text-[#a9c0ff]"
+                      aria-hidden="true"
+                    >
                       <Sparkles size={15} />
                     </div>
                   )}
 
-                  <div className="chat-message-body">
+                  <div
+                    className={`flex min-w-0 flex-col gap-[5px] ${
+                      isUser
+                        ? "max-w-full items-end"
+                        : "max-w-[calc(100%-41px)] flex-1"
+                    }`}
+                  >
                     {isEditing ? (
-                      <div className="chat-message-edit-box">
+                      <div className="flex w-[min(460px,100%)] max-w-full min-w-0 flex-col gap-2 rounded-xl border border-[rgba(114,152,255,0.45)] bg-[rgba(16,23,41,0.9)] px-3 py-2.5">
                         <textarea
-                          className="chat-message-edit-input"
+                          className="w-full resize-y rounded-lg border border-white/10 bg-[rgba(8,12,24,0.7)] px-2.5 py-2 font-inherit text-[13px] leading-[1.5] text-[#e8edf8] outline-none focus:border-[rgba(114,152,255,0.7)]"
                           value={editingContent}
                           onChange={(event) => {
                             setEditingContent(event.target.value);
@@ -756,19 +803,19 @@ export default function Chat({
                         />
 
                         {editError && (
-                          <span className="chat-message-edit-error" role="alert">
+                          <span className="text-[11px] text-[#ff8a8a]" role="alert">
                             {editError}
                           </span>
                         )}
 
-                        <div className="chat-message-edit-actions">
-                          <span className="chat-message-edit-note">
+                        <div className="flex flex-wrap items-center justify-between gap-2.5">
+                          <span className="text-[11px] text-[#9db0d1]">
                             Saving replaces subsequent replies and regenerates.
                           </span>
-                          <div className="chat-message-edit-buttons">
+                          <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              className="chat-message-edit-btn cancel"
+                              className="inline-flex cursor-pointer items-center gap-[5px] rounded-[7px] border border-transparent bg-white/[0.06] px-2.5 py-[5px] font-inherit text-[12px] text-[#b5c2dc]"
                               onClick={cancelEditingMessage}
                               disabled={isLoading}
                             >
@@ -777,7 +824,7 @@ export default function Chat({
                             </button>
                             <button
                               type="button"
-                              className="chat-message-edit-btn save"
+                              className="inline-flex cursor-pointer items-center gap-[5px] rounded-[7px] border border-[rgba(110,160,255,0.45)] bg-[rgba(110,160,255,0.24)] px-2.5 py-[5px] font-inherit text-[12px] text-[#e8edf8]"
                               onClick={() => void handleSaveEditedMessage(message.id)}
                               disabled={isLoading}
                             >
@@ -788,14 +835,27 @@ export default function Chat({
                         </div>
                       </div>
                     ) : (
-                      <div className="chat-message-content">
+                      <div
+                        className={`max-w-full min-w-0 rounded-[14px] border px-[15px] py-3 text-[13px] leading-[1.7] [overflow-wrap:anywhere] ${
+                          message.isError
+                            ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
+                            : isUser
+                              ? "border-[rgba(114,152,255,0.2)] bg-[rgba(83,124,220,0.16)] whitespace-pre-wrap text-[#e8edf8]"
+                              : "border-[#26334d] bg-[#121a2b] text-[#e8edf8]"
+                        }`}
+                      >
                         {message.role === "assistant" ? (
                           message.isStreaming && !message.content ? (
-                            <div className="chat-thinking" aria-label="Aera is thinking">
-                              <span className="chat-thinking-dot" />
-                              <span className="chat-thinking-dot" />
-                              <span className="chat-thinking-dot" />
-                              <span className="chat-thinking-label">Aera is thinking...</span>
+                            <div
+                              className="inline-flex items-center gap-[5px]"
+                              aria-label="Aera is thinking"
+                            >
+                              <span className="h-1.5 w-1.5 animate-chat-pulse rounded-full bg-[#8ab4ff]" />
+                              <span className="h-1.5 w-1.5 animate-chat-pulse rounded-full bg-[#8ab4ff] [animation-delay:0.2s]" />
+                              <span className="h-1.5 w-1.5 animate-chat-pulse rounded-full bg-[#8ab4ff] [animation-delay:0.4s]" />
+                              <span className="ml-1.5 text-[12.5px] text-[#9db0d1]">
+                                Aera is thinking...
+                              </span>
                             </div>
                           ) : (
                             <MarkdownMessage
@@ -814,14 +874,16 @@ export default function Chat({
 
                     {/* Bilah aksi pesan (tampil saat hover/focus) */}
                     {!isEditing && !message.isStreaming && (
-                      <div className="chat-message-actions">
+                      <div className="flex items-center gap-1.5 px-1 opacity-0 transition-opacity duration-150 group-focus-within:opacity-100 group-hover:opacity-100">
                         {timeLabel && (
-                          <span className="chat-message-time">{timeLabel}</span>
+                          <span className="mr-1 text-[11px] text-[#8fa0bf] opacity-75">
+                            {timeLabel}
+                          </span>
                         )}
 
                         <button
                           type="button"
-                          className="chat-message-action-btn"
+                          className={actionBtnClasses}
                           onClick={() =>
                             void handleCopyMessage(message.id, message.content)
                           }
@@ -835,7 +897,7 @@ export default function Chat({
                         {message.role === "assistant" && !message.isError && (
                           <button
                             type="button"
-                            className="chat-message-action-btn"
+                            className={actionBtnClasses}
                             onClick={() => void handleRegenerateMessage(message.id)}
                             disabled={isLoading}
                             title="Regenerate response"
@@ -849,7 +911,7 @@ export default function Chat({
                         {message.role === "user" && (
                           <button
                             type="button"
-                            className="chat-message-action-btn"
+                            className={actionBtnClasses}
                             onClick={() => startEditingMessage(message)}
                             disabled={isLoading}
                             title="Edit message"
@@ -872,7 +934,7 @@ export default function Chat({
         {showScrollToBottom && messages.length > 0 && (
           <button
             type="button"
-            className="chat-scroll-bottom-btn"
+            className="sticky bottom-[14px] mx-auto flex h-[34px] w-[34px] cursor-pointer items-center justify-center rounded-full border border-[rgba(114,152,255,0.35)] bg-[rgba(16,23,41,0.92)] text-[#dbe8ff] shadow-[0_8px_20px_rgba(0,0,0,0.35)] backdrop-blur-[10px] transition-all duration-200 hover:border-[rgba(110,160,255,0.65)] hover:bg-[rgba(110,160,255,0.25)]"
             onClick={scrollToBottom}
             aria-label="Scroll to bottom"
             title="Scroll to bottom"
@@ -883,10 +945,11 @@ export default function Chat({
       </div>
 
       {/* Area input dan kontrol mode AI */}
-      <div className="chat-composer-wrapper">
-        <div className="chat-composer">
+      <div className="mx-auto mt-3 w-full max-w-[850px] shrink-0">
+        <div className="flex min-h-16 w-full items-center gap-3 rounded-[20px] border border-white/10 bg-white/[0.045] py-2.5 pr-3 pl-5 focus-within:border-[#7298ff]">
           <textarea
             ref={textareaRef}
+            className="m-0 max-h-[140px] min-h-10 w-full min-w-0 flex-1 resize-none overflow-y-auto border-none bg-transparent py-2.5 text-left font-inherit text-[14px] leading-5 text-white shadow-none outline-none placeholder:text-white/40 placeholder:opacity-100"
             value={input}
             onChange={(event) => {
               setInput(event.target.value);
@@ -907,7 +970,7 @@ export default function Chat({
           {isLoading ? (
             <button
               type="button"
-              className="chat-send-button stop"
+              className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border-none bg-[rgba(229,72,77,0.85)] p-0 text-white hover:bg-[rgba(229,72,77,1)]"
               onClick={handleStopStream}
               aria-label="Stop generating"
               title="Stop generating"
@@ -917,7 +980,7 @@ export default function Chat({
           ) : (
             <button
               type="button"
-              className="chat-send-button"
+              className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border-none bg-[#527ff0] p-0 text-white disabled:cursor-not-allowed disabled:opacity-40"
               onClick={() => void handleSend()}
               disabled={!input.trim()}
               aria-label="Send message"
@@ -927,15 +990,19 @@ export default function Chat({
           )}
         </div>
 
-        <div className="chat-composer-footer">
-          <div className="chat-mode-selector">
+        <div className="mt-3 flex items-center justify-between gap-3 max-[650px]:flex-col max-[650px]:items-start">
+          <div className="flex flex-wrap gap-[5px]">
             {responseModes.map((item) => {
               const Icon = item.icon;
 
               return (
                 <button
                   key={item.id}
-                  className={mode === item.id ? "active" : ""}
+                  className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-[9px] py-[7px] text-[10px] ${
+                    mode === item.id
+                      ? "border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.1)] text-[#b9ceff]"
+                      : "border-transparent bg-transparent text-[#8492aa]"
+                  }`}
                   onClick={() => setMode(item.id)}
                   disabled={isLoading}
                 >
@@ -946,7 +1013,7 @@ export default function Chat({
             })}
           </div>
 
-          <span className="chat-hint">
+          <span className="text-right text-[10px] text-[#71809b] max-[650px]:text-left">
             Enter to send · Shift + Enter for new line
           </span>
         </div>

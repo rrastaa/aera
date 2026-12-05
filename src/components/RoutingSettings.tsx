@@ -190,49 +190,63 @@ export default function RoutingSettings() {
 
   // Tampilan saat konfigurasi sedang dimuat
   if (loading) {
-    return <div className="routing-loading">Loading AI configuration...</div>;
+    return (
+      <div className="py-5 text-[13px] text-text-secondary">
+        Loading AI configuration...
+      </div>
+    );
   }
 
   if (!config) {
     return (
-      <div className="routing-notice error">
-        <AlertCircle size={17} />
+      <div className="flex items-start gap-[9px] rounded-[10px] border border-[rgba(255,100,120,0.2)] bg-[rgba(255,100,120,0.07)] px-[14px] py-3 text-[11px] leading-[1.5] text-[#ff9ba8] [overflow-wrap:anywhere]">
+        <AlertCircle size={17} className="mt-[1px] shrink-0" />
         {notice || "AI configuration is unavailable."}
       </div>
     );
   }
 
   return (
-    <section className="routing-settings">
+    <section className="mt-10 flex flex-col gap-[18px] border-t border-border pt-7">
 
       {/* Header dan informasi provider */}
-      <div className="routing-header">
-        <div>
-          <div className="routing-eyebrow">
+      <div className="flex flex-wrap items-center justify-between gap-4 max-[900px]:flex-col max-[900px]:items-start">
+        <div className="min-w-0 flex-1">
+          <div className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold tracking-[1.2px] text-[#8baeff]">
             <Sparkles size={14} />
             INTELLIGENCE
           </div>
-          <h2>Model Routing</h2>
-          <p>Configure how Aera thinks across different response modes.</p>
+          <h2 className="m-0 text-[22px] tracking-[-0.6px]">Model Routing</h2>
+          <p className="mt-[7px] mb-0 text-[13px] text-[#8998b2]">
+            Configure how Aera thinks across different response modes.
+          </p>
         </div>
 
-        <div className="routing-provider">
-          <div className="routing-provider-icon">
+        <div className="flex min-w-[190px] items-center gap-[11px] rounded-[13px] border border-[#26334d] bg-[#121a2b] px-[15px] py-3 max-[900px]:w-full">
+          <div className="grid h-9 w-9 place-items-center rounded-[10px] bg-[rgba(90,135,255,0.13)] text-[#9bb9ff]">
             <ShieldCheck size={19} />
           </div>
           <div>
-            <strong>TokenMurah</strong>
-            <span>{hasTokenMurahKey ? "API key secured" : "API key not configured"}</span>
+            <strong className="block text-[12px]">TokenMurah</strong>
+            <span className="mt-1 block text-[10px] text-[#8998b2]">
+              {hasTokenMurahKey ? "API key secured" : "API key not configured"}
+            </span>
           </div>
-          <span className={`routing-status-dot ${hasTokenMurahKey ? "active" : ""}`} />
+          <span
+            className={`ml-auto h-[7px] w-[7px] rounded-full ${
+              hasTokenMurahKey
+                ? "bg-[#62c99a] shadow-[0_0_9px_rgba(98,201,154,0.4)]"
+                : "bg-[#e5a45f]"
+            }`}
+          />
         </div>
       </div>
 
       {/* Model catalog controls */}
-      <div className="routing-catalog">
-        <div>
-          <strong>Available models</strong>
-          <span>
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[13px] border border-[#26334d] bg-white/[0.025] px-[18px] py-4">
+        <div className="min-w-0">
+          <strong className="block text-[13px]">Available models</strong>
+          <span className="mt-[5px] block text-[11px] text-[#8998b2]">
             {models.length > 0
               ? `${models.length} models in catalog`
               : "Load the catalog to choose your models"}
@@ -240,40 +254,55 @@ export default function RoutingSettings() {
         </div>
 
         <button
-          className="routing-refresh"
+          className="flex cursor-pointer items-center gap-2 rounded-[9px] border border-[#34425e] bg-white/[0.045] px-3 py-[9px] text-[11px] font-semibold text-[#e8edf8] hover:enabled:border-[rgba(110,151,255,0.4)] hover:enabled:bg-[rgba(110,151,255,0.12)] disabled:cursor-not-allowed disabled:opacity-45"
           onClick={handleLoadModels}
           disabled={!hasTokenMurahKey || loadingModels}
         >
-          <RefreshCw size={15} className={loadingModels ? "spin" : ""} />
+          <RefreshCw
+            size={15}
+            className={loadingModels ? "animate-routing-spin" : ""}
+          />
           {loadingModels ? "Loading..." : "Refresh models"}
         </button>
       </div>
 
       {/* Kartu konfigurasi untuk setiap mode AI */}
-      <div className="routing-mode-list">
+      <div className="grid gap-[14px]">
         {modes.map((mode) => {
           const Icon = mode.icon;
           const route = config[mode.id];
 
           return (
-            <article className="routing-mode-card" key={mode.id}>
-              <div className="routing-mode-heading">
-                <div className="routing-mode-icon">
+            <article
+              className="relative rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-[19px] backdrop-blur-md transition-[border-color,background-color] duration-150 focus-within:z-20 hover:border-[rgba(120,157,255,0.35)] hover:bg-[rgba(24,37,61,0.95)]"
+              key={mode.id}
+            >
+              <div className="mb-[18px] flex flex-wrap items-center gap-3">
+                <div className="grid h-[39px] w-[39px] shrink-0 place-items-center rounded-[11px] bg-[rgba(100,143,255,0.13)] text-[#a5beff]">
                   <Icon size={19} />
                 </div>
 
-                <div className="routing-mode-title">
-                  <h3>{mode.name}</h3>
-                  <p>{mode.description}</p>
+                <div className="min-w-0">
+                  <h3 className="m-0 text-[14px] font-[650]">{mode.name}</h3>
+                  <p className="mt-[5px] mb-0 text-[11px] text-[#8998b2]">
+                    {mode.description}
+                  </p>
                 </div>
 
-                <span className="routing-mode-badge">{mode.badge}</span>
+                <span className="ml-auto rounded-[20px] border border-[rgba(120,157,255,0.18)] bg-[rgba(100,143,255,0.08)] px-[9px] py-1.5 text-[10px] whitespace-nowrap text-[#a9c0ff] max-[900px]:hidden">
+                  {mode.badge}
+                </span>
               </div>
 
               {/* Pemilihan model utama */}
-              <div className="routing-fields">
-                <div className="routing-field">
-                  <label htmlFor={`model-${mode.id}`}>Primary model</label>
+              <div className="grid grid-cols-2 gap-[14px] max-[860px]:grid-cols-1">
+                <div className="min-w-0">
+                  <label
+                    htmlFor={`model-${mode.id}`}
+                    className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+                  >
+                    Primary model
+                  </label>
                   <SolidSelect
                     id={`model-${mode.id}`}
                     value={route.model}
@@ -286,9 +315,15 @@ export default function RoutingSettings() {
                 </div>
 
                 {/* Pemilihan model cadangan */}
-                <div className="routing-field">
-                  <label htmlFor={`fallback-${mode.id}`}>
-                    Fallback model <span>Optional</span>
+                <div className="min-w-0">
+                  <label
+                    htmlFor={`fallback-${mode.id}`}
+                    className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+                  >
+                    Fallback model{" "}
+                    <span className="text-[10px] font-normal text-[#7f8da7]">
+                      Optional
+                    </span>
                   </label>
 
                   <SolidSelect
@@ -310,8 +345,8 @@ export default function RoutingSettings() {
               </div>
 
               {/* Penjelasan fungsi fallback */}
-              <div className="routing-fallback-hint">
-                <ShieldCheck size={14} />
+              <div className="mt-[15px] flex items-center gap-[7px] text-[10px] leading-[1.5] text-[#8292ae]">
+                <ShieldCheck size={14} className="shrink-0 text-[#91a9e6]" />
                 Automatically used when the primary model encounters a retryable technical error.
               </div>
             </article>
@@ -320,14 +355,14 @@ export default function RoutingSettings() {
       </div>
 
       {/* Bagian penyimpanan dan status konfigurasi */}
-      <div className="routing-footer">
-        <div className="routing-save-info">
-          <ShieldCheck size={16} />
+      <div className="flex flex-wrap items-center justify-between gap-[14px] pt-1 max-[650px]:flex-col max-[650px]:items-stretch">
+        <div className="flex items-center gap-2 text-[11px] text-[#8998b2]">
+          <ShieldCheck size={16} className="text-[#7ea5ff]" />
           Configuration is stored locally on your device.
         </div>
 
         <button
-          className="routing-save"
+          className="flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-[17px] py-[11px] text-[12px] font-[650] text-white transition-[transform,filter] duration-150 hover:enabled:-translate-y-[1px] hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
           onClick={handleSave}
           disabled={saving}
         >

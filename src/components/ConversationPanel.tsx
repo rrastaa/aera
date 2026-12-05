@@ -152,14 +152,22 @@ export default function ConversationPanel({
       ? archivedConversations
       : conversations;
 
+  const headerBtnClasses =
+    "flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-[7px] border-none bg-transparent text-text-secondary transition-all duration-200 hover:bg-white/[0.08] hover:text-text";
+
   return (
-    <aside className="chat-conversations-panel" aria-label="Conversations">
-      <div className="chat-conversations-header">
-        <span className="chat-conversations-title">Conversations</span>
-        <div className="chat-conversations-header-actions">
+    <aside
+      className="flex w-[272px] min-w-[272px] flex-col overflow-hidden rounded-2xl border border-[rgba(155,190,255,0.14)] bg-[rgba(16,25,45,0.85)] px-3 py-[14px] shadow-[0_16px_36px_rgba(3,7,18,0.35)]"
+      aria-label="Conversations"
+    >
+      <div className="flex items-center justify-between px-1 pb-2.5">
+        <span className="text-[12px] font-bold tracking-[0.06em] text-text-secondary uppercase">
+          Conversations
+        </span>
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            className="sidebar-add-button"
+            className={headerBtnClasses}
             onClick={() => {
               setConversationView("active");
               setSearchQuery("");
@@ -172,7 +180,7 @@ export default function ConversationPanel({
           </button>
           <button
             type="button"
-            className="sidebar-add-button"
+            className={headerBtnClasses}
             onClick={onClose}
             title="Hide conversations"
             aria-label="Hide conversations"
@@ -182,11 +190,15 @@ export default function ConversationPanel({
         </div>
       </div>
 
-      <div className="sidebar-search">
-        <Search size={13} className="sidebar-search-icon" aria-hidden="true" />
+      <div className="relative mb-2 flex items-center">
+        <Search
+          size={13}
+          className="pointer-events-none absolute left-[9px] text-text-secondary"
+          aria-hidden="true"
+        />
         <input
           type="text"
-          className="sidebar-search-input"
+          className="w-full rounded-lg border border-white/[0.08] bg-white/[0.04] py-1.5 pr-[26px] pl-7 font-inherit text-[12px] text-text transition-[border-color,background-color] duration-200 outline-none placeholder:text-text-secondary placeholder:opacity-70 focus:border-[rgba(110,160,255,0.65)] focus:bg-white/[0.06]"
           value={searchQuery}
           onChange={(event) => setSearchQuery(event.target.value)}
           placeholder="Search conversations..."
@@ -199,7 +211,7 @@ export default function ConversationPanel({
         {searchQuery && (
           <button
             type="button"
-            className="sidebar-search-clear"
+            className="absolute right-1.5 flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded border-none bg-white/[0.08] text-text-secondary hover:bg-white/[0.14] hover:text-text"
             onClick={() => setSearchQuery("")}
             title="Clear search"
             aria-label="Clear search"
@@ -210,12 +222,20 @@ export default function ConversationPanel({
       </div>
 
       {!isSearchActive && (
-        <div className="sidebar-view-tabs" role="tablist" aria-label="Conversation views">
+        <div
+          className="mb-2 grid grid-cols-2 gap-1 rounded-lg border border-white/[0.06] bg-white/[0.03] p-[3px]"
+          role="tablist"
+          aria-label="Conversation views"
+        >
           <button
             type="button"
             role="tab"
             aria-selected={conversationView === "active"}
-            className={`sidebar-view-tab ${conversationView === "active" ? "active" : ""}`}
+            className={`flex cursor-pointer items-center justify-center gap-[5px] rounded-[6px] border-none px-2 py-1 text-[11px] font-medium transition-all duration-200 ${
+              conversationView === "active"
+                ? "bg-[rgba(110,160,255,0.16)] text-text"
+                : "bg-transparent text-text-secondary"
+            }`}
             onClick={() => setConversationView("active")}
           >
             Active
@@ -224,32 +244,48 @@ export default function ConversationPanel({
             type="button"
             role="tab"
             aria-selected={conversationView === "archived"}
-            className={`sidebar-view-tab ${conversationView === "archived" ? "active" : ""}`}
+            className={`flex cursor-pointer items-center justify-center gap-[5px] rounded-[6px] border-none px-2 py-1 text-[11px] font-medium transition-all duration-200 ${
+              conversationView === "archived"
+                ? "bg-[rgba(110,160,255,0.16)] text-text"
+                : "bg-transparent text-text-secondary"
+            }`}
             onClick={() => setConversationView("archived")}
           >
             Archived
             {archivedConversations.length > 0 && (
-              <span className="sidebar-view-count">{archivedConversations.length}</span>
+              <span className="rounded-full bg-white/10 px-[5px] text-[10px]">
+                {archivedConversations.length}
+              </span>
             )}
           </button>
         </div>
       )}
 
-      <div className="chat-conversation-panel-list">
+      <div className="scrollbar-transparent flex min-h-0 flex-1 flex-col gap-[3px] overflow-y-auto">
         {isSearchActive && isSearching && searchResults.length === 0 ? (
-          <div className="sidebar-conversation-empty">Searching...</div>
+          <div className="px-2.5 py-3 text-center text-[12px] text-text-secondary opacity-80">
+            Searching...
+          </div>
         ) : isSearchActive && searchError ? (
-          <div className="sidebar-conversation-empty error">{searchError}</div>
+          <div className="px-2.5 py-3 text-center text-[12px] text-[#ff8a8a] opacity-100">
+            {searchError}
+          </div>
         ) : isSearchActive && searchResults.length === 0 ? (
-          <div className="sidebar-conversation-empty">No matching conversations.</div>
+          <div className="px-2.5 py-3 text-center text-[12px] text-text-secondary opacity-80">
+            No matching conversations.
+          </div>
         ) : !isSearchActive &&
           conversationView === "archived" &&
           archivedConversations.length === 0 ? (
-          <div className="sidebar-conversation-empty">No archived conversations.</div>
+          <div className="px-2.5 py-3 text-center text-[12px] text-text-secondary opacity-80">
+            No archived conversations.
+          </div>
         ) : !isSearchActive &&
           conversationView === "active" &&
           conversations.length === 0 ? (
-          <div className="sidebar-conversation-empty">No conversations yet.</div>
+          <div className="px-2.5 py-3 text-center text-[12px] text-text-secondary opacity-80">
+            No conversations yet.
+          </div>
         ) : (
           displayedList.map((conversation) => {
             const isEditing = editingId === conversation.id;
@@ -262,16 +298,20 @@ export default function ConversationPanel({
             return (
               <div
                 key={conversation.id}
-                className={`sidebar-conversation-item ${
-                  activeConversationId === conversation.id ? "active" : ""
-                } ${isEditing ? "editing" : ""}`}
+                className={`group flex w-full min-w-0 items-center rounded-lg transition-colors duration-200 ${
+                  isEditing
+                    ? "bg-[rgba(110,160,255,0.08)] px-2 py-1.5"
+                    : activeConversationId === conversation.id
+                      ? "bg-[rgba(110,160,255,0.12)] text-text"
+                      : "bg-transparent text-text-secondary hover:bg-white/[0.05]"
+                }`}
               >
                 {isEditing ? (
-                  <div className="sidebar-conversation-rename-wrapper">
-                    <div className="sidebar-conversation-rename-row">
+                  <div className="flex w-full min-w-0 flex-col gap-1">
+                    <div className="flex w-full min-w-0 items-center gap-1">
                       <input
                         ref={renameInputRef}
-                        className="sidebar-conversation-rename-input"
+                        className="min-w-0 flex-1 rounded-[6px] border border-[rgba(110,160,255,0.35)] bg-[rgba(10,15,28,0.72)] px-2 py-[5px] font-inherit text-[12px] text-text transition-[border-color,box-shadow] duration-200 outline-none focus:border-[rgba(110,160,255,0.75)] focus:shadow-[0_0_0_2px_rgba(110,160,255,0.15)]"
                         type="text"
                         value={editingTitle}
                         maxLength={60}
@@ -298,7 +338,7 @@ export default function ConversationPanel({
 
                       <button
                         type="button"
-                        className="sidebar-conversation-rename-btn save"
+                        className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-none bg-white/[0.06] text-text-secondary transition-all duration-200 hover:bg-[rgba(110,160,255,0.22)] hover:text-[#9ec2ff] disabled:cursor-not-allowed disabled:opacity-50"
                         onClick={() => void saveRename(conversation)}
                         disabled={isRenaming}
                         title="Save title"
@@ -309,7 +349,7 @@ export default function ConversationPanel({
 
                       <button
                         type="button"
-                        className="sidebar-conversation-rename-btn cancel"
+                        className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border-none bg-white/[0.06] text-text-secondary transition-all duration-200 hover:bg-[rgba(255,90,90,0.15)] hover:text-[#ff8a8a] disabled:cursor-not-allowed disabled:opacity-50"
                         onClick={cancelRename}
                         disabled={isRenaming}
                         title="Cancel rename"
@@ -320,7 +360,10 @@ export default function ConversationPanel({
                     </div>
 
                     {renameError && (
-                      <span className="sidebar-conversation-rename-error" role="alert">
+                      <span
+                        className="pl-0.5 text-[11px] text-[#ff8a8a]"
+                        role="alert"
+                      >
                         {renameError}
                       </span>
                     )}
@@ -329,32 +372,34 @@ export default function ConversationPanel({
                   <>
                     <button
                       type="button"
-                      className="sidebar-conversation-select"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-[9px] border-none bg-transparent px-2.5 py-2 text-left text-inherit"
                       onClick={() => onSelectConversation(conversation.id)}
                       title={conversation.title}
                     >
-                      <MessageSquare size={14} className="sidebar-conversation-icon" />
-                      <div className="sidebar-conversation-meta">
-                        <div className="sidebar-conversation-title-row">
-                          <span className="sidebar-conversation-title">
+                      <MessageSquare size={14} className="shrink-0" />
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-[12px]">
                             {conversation.title}
                           </span>
                           {isSearchActive && isArchived && (
-                            <span className="sidebar-conversation-badge">Archived</span>
+                            <span className="shrink-0 rounded-full bg-[rgba(110,160,255,0.16)] px-1.5 py-[1px] text-[10px] font-medium text-[#9ec2ff]">
+                              Archived
+                            </span>
                           )}
                         </div>
                         {searchItem?.match_source === "message" && searchItem.snippet && (
-                          <span className="sidebar-conversation-snippet">
+                          <span className="truncate text-[11px] text-text-secondary opacity-78">
                             {searchItem.snippet}
                           </span>
                         )}
                       </div>
                     </button>
 
-                    <div className="sidebar-conversation-actions">
+                    <div className="mr-[5px] hidden shrink-0 items-center gap-0.5 group-focus-within:flex group-hover:flex">
                       <button
                         type="button"
-                        className="sidebar-conversation-edit"
+                        className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent text-text-secondary transition-all duration-200 hover:bg-[rgba(110,160,255,0.16)] hover:text-[#8ab4ff]"
                         onClick={() => startRename(conversation)}
                         title="Rename conversation"
                         aria-label={`Rename ${conversation.title}`}
@@ -365,7 +410,7 @@ export default function ConversationPanel({
                       {isArchived ? (
                         <button
                           type="button"
-                          className="sidebar-conversation-restore"
+                          className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent text-text-secondary transition-all duration-200 hover:bg-[rgba(110,160,255,0.16)] hover:text-[#8ab4ff]"
                           onClick={() => void onRestoreConversation(conversation.id)}
                           title="Restore conversation"
                           aria-label={`Restore ${conversation.title}`}
@@ -375,7 +420,7 @@ export default function ConversationPanel({
                       ) : (
                         <button
                           type="button"
-                          className="sidebar-conversation-archive"
+                          className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent text-text-secondary transition-all duration-200 hover:bg-[rgba(110,160,255,0.16)] hover:text-[#8ab4ff]"
                           onClick={() => void onArchiveConversation(conversation.id)}
                           title="Archive conversation"
                           aria-label={`Archive ${conversation.title}`}
@@ -386,7 +431,7 @@ export default function ConversationPanel({
 
                       <button
                         type="button"
-                        className="sidebar-conversation-delete"
+                        className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-none bg-transparent text-text-secondary transition-all duration-200 hover:bg-[rgba(255,90,90,0.12)] hover:text-[#ff7777]"
                         onClick={() =>
                           onDeleteConversation({
                             id: conversation.id,

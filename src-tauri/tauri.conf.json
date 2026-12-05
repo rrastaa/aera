@@ -10,14 +10,19 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
+        "label": "main",
         "title": "Aera",
         "width": 1100,
         "height": 750,
         "minWidth": 760,
         "minHeight": 580,
         "resizable": true,
+        "acceptFirstMouse": true,
+        "transparent": false,
+        "shadow": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": {

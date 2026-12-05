@@ -1,9 +1,12 @@
 import { useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import rehypeHighlight from "rehype-highlight";
+import rehypeKatex from "rehype-katex";
 import { Check, Copy, Send } from "lucide-react";
 import "highlight.js/styles/github-dark.css";
+import "katex/dist/katex.min.css";
 
 interface MarkdownMessageProps {
   content: string;
@@ -100,7 +103,7 @@ function OptionBubblesBlock({
 
   if (!groups) {
     return (
-      <div className="markdown-options-loading">
+      <div className="mt-2 text-[12px] italic text-text-muted">
         Preparing interactive options...
       </div>
     );
@@ -142,20 +145,26 @@ function OptionBubblesBlock({
   }
 
   return (
-    <div className="markdown-options-container">
+    <div className="mt-3 flex flex-col gap-3 rounded-xl border border-[rgba(120,157,255,0.2)] bg-[rgba(10,17,32,0.72)] px-[14px] py-3">
       {groups.map((group, groupIdx) => (
-        <div key={groupIdx} className="markdown-options-group">
+        <div key={groupIdx} className="flex flex-col gap-[7px]">
           {group.question && (
-            <div className="markdown-options-question">{group.question}</div>
+            <div className="text-[12.5px] font-semibold text-text">
+              {group.question}
+            </div>
           )}
-          <div className="markdown-options-chips">
+          <div className="flex flex-wrap gap-[7px]">
             {group.choices.map((choice) => {
               const isSelected = selectedByGroup[groupIdx] === choice;
               return (
                 <button
                   key={choice}
                   type="button"
-                  className={`markdown-option-chip ${isSelected ? "selected" : ""}`}
+                  className={`cursor-pointer rounded-full border px-3 py-1.5 text-[12px] transition-all duration-150 ${
+                    isSelected
+                      ? "border-[#79aaff] bg-[#3978e8] text-white"
+                      : "border-[rgba(120,157,255,0.28)] bg-[rgba(24,38,66,0.85)] text-[#cfe0ff] hover:border-[#7298ff] hover:bg-[rgba(71,127,245,0.22)] hover:text-white"
+                  }`}
                   onClick={() => handleChoiceClick(groupIdx, choice)}
                 >
                   {choice}
@@ -169,7 +178,7 @@ function OptionBubblesBlock({
       {groups.length > 1 && selectedCount > 0 && onSelectOptions && (
         <button
           type="button"
-          className="markdown-options-send"
+          className="inline-flex cursor-pointer items-center gap-1.5 self-start rounded-lg border border-[rgba(130,163,255,0.4)] bg-[#477ff5] px-3 py-1.5 text-[12px] font-semibold text-white hover:brightness-[1.08]"
           onClick={handleSendSelected}
         >
           <Send size={12} />
@@ -237,8 +246,8 @@ export default function MarkdownMessage({
   return (
     <div className="markdown-body">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHighlight]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeHighlight, [rehypeKatex, { output: "html" }]]}
         urlTransform={(url) => sanitizeHref(url)}
         components={{
           a({ href, children, ...props }) {

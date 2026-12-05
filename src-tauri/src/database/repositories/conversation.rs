@@ -117,6 +117,34 @@ pub fn update_title(
     Ok(())
 }
 
+// Memperbarui judul percakapan lama tanpa mengubah updated_at agar urutan riwayat tetap terjaga
+pub fn update_title_preserving_timestamp(
+    database: &Database,
+    conversation_id: &str,
+    title: String,
+) -> Result<(), String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Conversation title cannot be empty".to_string());
+    }
+
+    let title: String = title.chars().take(60).collect();
+    let connection = database.connection()?;
+
+    let rows_affected = connection
+        .execute(
+            "UPDATE conversations SET title = ?1 WHERE id = ?2",
+            rusqlite::params![title, conversation_id],
+        )
+        .map_err(|error| error.to_string())?;
+
+    if rows_affected == 0 {
+        return Err("Conversation not found".to_string());
+    }
+
+    Ok(())
+}
+
 // Menghapus percakapan berdasarkan ID
 pub fn delete(database: &Database, conversation_id: String) -> Result<(), String> {
     // Mengakses koneksi SQLite

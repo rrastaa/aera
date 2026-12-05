@@ -62,19 +62,40 @@ fn is_transient_or_ambiguous(sentence: &str) -> bool {
 
     let lower = trimmed.to_lowercase();
 
-    // Izinkan perintah eksplisit untuk mengingat meskipun diawali "tolong" atau "please"
+    // Izinkan perintah eksplisit untuk mengingat meskipun diawali "tolong", "coba", "bisa", atau "please"
     let explicit_remember = [
         "tolong ingat ",
+        "tolong diingat ",
+        "tolong catat ",
+        "tolong simpan ",
+        "coba ingat ",
+        "bisa ingat ",
+        "bisa tolong ingat ",
         "please remember ",
         "jangan lupa ",
         "don't forget ",
         "ingat bahwa ",
         "ingat ya ",
+        "ingat ini ",
         "ingatlah ",
-        "catat bahwa ",
+        "inget ",
+        "catat ",
+        "simpan ke memory ",
+        "simpan ke memori ",
+        "masukkan ke memory ",
+        "masukin ke memory ",
         "remember that ",
+        "remember this",
+        "remember:",
     ];
-    if explicit_remember.iter().any(|p| lower.starts_with(p)) {
+    if explicit_remember.iter().any(|p| {
+        let base = p.trim_end();
+        lower.starts_with(base)
+            && lower[base.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric())
+    }) {
         return false;
     }
 
@@ -106,7 +127,7 @@ fn is_transient_or_ambiguous(sentence: &str) -> bool {
 fn clean_extracted_clause(raw: &str) -> String {
     let mut cleaned = raw
         .trim()
-        .trim_matches(|c: char| c == '.' || c == ',' || c == '!' || c == '"' || c == '\'')
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | ':' | '-' | '"' | '\''))
         .trim()
         .to_string();
 
@@ -178,7 +199,135 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
             None,
         ),
         (
+            "tolong ingat ini ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong ingat ya ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
             "tolong ingat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong diingat bahwa ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong diingat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong catat bahwa ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong catat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong simpan ke memory ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "tolong simpan ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "bisa tolong ingat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "bisa ingat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "coba ingat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "simpan ke memory bahwa ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "simpan ke memory ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "simpan ke memori ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "masukkan ke memory ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "masukin ke memory ",
             "Remembered: ",
             MemoryCategory::General,
             4,
@@ -210,6 +359,14 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
             None,
         ),
         (
+            "jangan lupa kalau ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
             "jangan lupa ",
             "Remembered: ",
             MemoryCategory::General,
@@ -234,7 +391,39 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
             None,
         ),
         (
+            "ingat ini ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
             "ingatlah ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "inget ya ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "inget bahwa ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "inget ",
             "Remembered: ",
             MemoryCategory::General,
             4,
@@ -250,6 +439,30 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
             None,
         ),
         (
+            "catat ya ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "catat ini ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "catat ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
             "remember that ",
             "Remembered: ",
             MemoryCategory::General,
@@ -258,7 +471,31 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
             None,
         ),
         (
+            "remember this: ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "remember: ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
             "don't forget that ",
+            "Remembered: ",
+            MemoryCategory::General,
+            4,
+            0.9,
+            None,
+        ),
+        (
+            "don't forget ",
             "Remembered: ",
             MemoryCategory::General,
             4,
@@ -731,10 +968,9 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
 
         let lower = sentence.to_lowercase();
         for (trigger, out_prefix, category, importance, confidence, conflict_prefix) in rules {
-            if let Some(idx) = lower.find(trigger) {
-                let after = &sentence[idx + trigger.len()..];
+            if let Some(after) = find_trigger_remainder(sentence, &lower, trigger) {
                 let clause = clean_extracted_clause(after);
-                if clause.chars().count() < 2 || clause.chars().count() > 160 {
+                if clause.chars().count() < 2 || clause.chars().count() > 400 {
                     continue;
                 }
 
@@ -755,6 +991,37 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
     }
 
     candidates
+}
+
+// Mencocokkan trigger dengan batas kata dan mengizinkan spasi, koma, titik dua, atau strip setelahnya
+fn find_trigger_remainder<'a>(sentence: &'a str, lower: &str, trigger: &str) -> Option<&'a str> {
+    let base = trigger.trim_end();
+    if base.is_empty() {
+        return None;
+    }
+
+    let mut start = 0;
+    while let Some(rel_idx) = lower[start..].find(base) {
+        let idx = start + rel_idx;
+        let end = idx + base.len();
+
+        let valid_before = idx == 0
+            || lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric());
+
+        let next_char = lower[end..].chars().next();
+        let valid_after = next_char.is_some_and(|c| matches!(c, ' ' | ',' | ':' | '-'));
+
+        if valid_before && valid_after {
+            return sentence.get(end..);
+        }
+
+        start = end;
+    }
+
+    None
 }
 
 // Mengekstrak, mendeteksi konflik/duplikat, dan menyimpan memori dari pesan user
@@ -1276,5 +1543,18 @@ mod tests {
         assert_eq!(extracted[0].category, MemoryCategory::Projects);
         assert_eq!(extracted[1].content, "User uses Rust dan Tauri");
         assert_eq!(extracted[1].category, MemoryCategory::Projects);
+    }
+
+    #[test]
+    fn extracts_remember_phrase_with_comma_or_colon() {
+        let extracted =
+            extract_candidates_from_user_message("ingat ini, kita mengobrol dengan pakai lu gue");
+
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(
+            extracted[0].content,
+            "Remembered: kita mengobrol dengan pakai lu gue"
+        );
+        assert_eq!(extracted[0].category, MemoryCategory::General);
     }
 }

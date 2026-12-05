@@ -129,6 +129,20 @@ export async function restoreConversation(
   });
 }
 
+// Menghasilkan judul ringkas otomatis (2–5 kata) untuk percakapan menggunakan AI
+export async function generateConversationTitle(
+  conversationId: string
+): Promise<string> {
+  return await invoke("generate_conversation_title", {
+    conversationId,
+  });
+}
+
+// Merapikan judul percakapan lama yang masih berupa kalimat mentah di background
+export async function summarizeExistingConversationTitles(): Promise<number> {
+  return await invoke("summarize_existing_conversation_titles");
+}
+
 // Mengambil daftar percakapan yang diarsipkan
 export function listArchivedConversations() {
   return invoke<Conversation[]>("list_archived_conversations");
