@@ -49,6 +49,8 @@ mod macos_hover {
     use std::time::Duration;
     use tauri::{AppHandle, Emitter, Manager};
 
+    static SIDEBAR_HOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static CUSTOM_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
     static POINTING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
@@ -86,8 +88,13 @@ mod macos_hover {
     }
 
     pub fn apply_cursor_kind(kind: &str) {
-        let pointing = kind == "pointer";
-        POINTING_ACTIVE.store(pointing, Ordering::Relaxed);
+        // Jangan pernah menimpa kursor main window ketika pointer sudah berada di luar sidebar
+        if !SIDEBAR_HOVER_ACTIVE.load(Ordering::Relaxed) && kind != "force-reset" {
+            return;
+        }
+        let is_custom = matches!(kind, "pointer" | "ew-resize" | "ns-resize");
+        POINTING_ACTIVE.store(kind == "pointer", Ordering::Relaxed);
+        CUSTOM_CURSOR_ACTIVE.store(is_custom, Ordering::Relaxed);
         unsafe {
             let cursor: *mut AnyObject = match kind {
                 "pointer" => msg_send![class!(NSCursor), pointingHandCursor],
@@ -97,6 +104,17 @@ mod macos_hover {
             };
             if !cursor.is_null() {
                 let _: () = msg_send![cursor, set];
+            }
+        }
+    }
+
+    pub fn enable_main_window_mouse_tracking(main_win: &tauri::WebviewWindow) {
+        unsafe {
+            if let Ok(ns_ptr) = main_win.ns_window() {
+                let ns_win = ns_ptr as *mut AnyObject;
+                if !ns_win.is_null() {
+                    let _: () = msg_send![ns_win, setAcceptsMouseMovedEvents: true];
+                }
             }
         }
     }
@@ -174,8 +192,11 @@ mod macos_hover {
                             }
                         };
 
-                        if result.is_none() && POINTING_ACTIVE.swap(false, Ordering::Relaxed) {
-                            apply_cursor(false);
+                        let inside = result.is_some();
+                        SIDEBAR_HOVER_ACTIVE.store(inside, Ordering::Relaxed);
+                        if !inside && CUSTOM_CURSOR_ACTIVE.swap(false, Ordering::Relaxed) {
+                            POINTING_ACTIVE.store(false, Ordering::Relaxed);
+                            apply_cursor_kind("force-reset");
                         }
                         let _ = tx.send(result);
                     })
@@ -193,8 +214,10 @@ mod macos_hover {
                             let _ = sidebar_win
                                 .emit("aera:sidebar-cursor", SidebarCursorPayload { x, y });
                         }
-                        // Jaga kursor pointer tetap aktif selama berada di atas item sidebar
-                        if POINTING_ACTIVE.load(Ordering::Relaxed) {
+                        // Jaga kursor pointer tetap aktif HANYA selama pointer masih benar-benar di atas sidebar
+                        if SIDEBAR_HOVER_ACTIVE.load(Ordering::Relaxed)
+                            && POINTING_ACTIVE.load(Ordering::Relaxed)
+                        {
                             let _ = app_handle.run_on_main_thread(|| apply_cursor(true));
                         }
                     }
@@ -292,6 +315,18 @@ fn set_main_window_bounds(
     Ok(())
 }
 
+#[tauri::command]
+fn set_window_zoom(zoom: f64, app: tauri::AppHandle) -> Result<f64, String> {
+    let clamped = zoom.clamp(0.75, 1.5);
+    let main_win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    main_win
+        .set_zoom(clamped)
+        .map_err(|e| format!("Failed to set window zoom: {e}"))?;
+    Ok(clamped)
+}
+
 // Menyelaraskan posisi, ukuran, dan visibilitas floating sidebar terhadap main window
 fn sync_sidebar_to_main(app_handle: &tauri::AppHandle) {
     let Some(main_win) = app_handle.get_webview_window("main") else {
@@ -384,6 +419,9 @@ pub fn run() {
 
             // Buat floating sidebar window yang menonjol keluar di kiri dan terikat ke main window
             if let Some(main_win) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                macos_hover::enable_main_window_mouse_tracking(&main_win);
+
                 let scale = main_win.scale_factor().unwrap_or(1.0);
                 let (sb_x, sb_y, sb_h) = match (main_win.outer_position(), main_win.inner_size()) {
                     (Ok(pos), Ok(size)) => {
@@ -456,6 +494,7 @@ pub fn run() {
             set_sidebar_cursor_kind,
             get_main_window_bounds,
             set_main_window_bounds,
+            set_window_zoom,
             commands::database::get_database_status,
             commands::conversation::create_conversation,
             commands::conversation::list_conversations,
@@ -564,6 +603,7 @@ pub fn run() {
             commands::productivity::list_conversation_pending_proposals,
             commands::productivity::approve_chat_tool_proposal,
             commands::files::upload_file_attachment,
+            commands::files::upload_file_from_path,
             commands::files::link_files_to_message,
             commands::files::list_files,
             commands::files::list_conversation_files,
@@ -574,6 +614,7 @@ pub fn run() {
             commands::files::open_stored_file,
             commands::files::list_file_tools,
             commands::files::execute_file_tool_command,
+            commands::files::generate_image_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aera");

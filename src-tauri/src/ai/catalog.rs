@@ -152,13 +152,21 @@ pub fn split_model_reference(raw: &str) -> (Option<&str>, &str) {
 pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderCapabilities {
     let id = api_model_id.trim().to_lowercase();
 
-    // Model embedding / audio / moderation tidak mendukung text generation / vision
+    let is_dedicated_image_gen = id.contains("dall-e")
+        || id.contains("imagen")
+        || id.contains("gpt-image")
+        || id.contains("flux")
+        || id.contains("stable-diffusion")
+        || id.contains("sdxl")
+        || id.contains("image-generation")
+        || id.contains("-image-preview");
+
+    // Model embedding / audio / moderation / dedicated image-gen tidak mendukung text chat generatif
     if id.contains("embedding")
         || id.contains("whisper")
         || id.contains("tts")
         || id.contains("moderation")
-        || id.contains("dall-e")
-        || id.contains("imagen")
+        || (is_dedicated_image_gen && !id.contains("gemini-2") && !id.contains("gemini-3"))
     {
         return ProviderCapabilities {
             text_generation: false,
@@ -173,6 +181,7 @@ pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderC
             structured_output: false,
             tool_calling: false,
             long_context: false,
+            image_generation: is_dedicated_image_gen,
         };
     }
 
@@ -192,6 +201,7 @@ pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderC
             structured_output: true,
             tool_calling: true,
             long_context: !is_legacy_text_only,
+            image_generation: id.contains("image"),
         };
     }
 
@@ -215,6 +225,7 @@ pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderC
             structured_output: true,
             tool_calling: is_claude_3_plus,
             long_context: is_claude_3_plus,
+            image_generation: false,
         };
     }
 
@@ -259,6 +270,7 @@ pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderC
             structured_output: !text_only_openai,
             tool_calling: !text_only_openai,
             long_context: is_multimodal_openai,
+            image_generation: false,
         };
     }
 
@@ -281,6 +293,7 @@ pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderC
                 || id.contains("max")
                 || id.contains("plus")
                 || is_qwen_vl,
+            image_generation: id.contains("image") || id.contains("wanx"),
         };
     }
 
@@ -319,6 +332,7 @@ pub fn infer_model_capabilities(provider: &str, api_model_id: &str) -> ProviderC
         structured_output: true,
         tool_calling: !id.contains("deepseek-r1"),
         long_context: is_long_context,
+        image_generation: false,
     }
 }
 

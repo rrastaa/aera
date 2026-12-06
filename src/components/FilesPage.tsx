@@ -11,18 +11,21 @@ import {
   Pencil,
   Presentation,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
 import ConfirmDialog from "./ConfirmDialog";
 import FilePreviewModal from "./FilePreviewModal";
+import SolidSelect from "./SolidSelect";
 import { emitToast } from "./ToastNotice";
 import {
   ACCEPTED_FILE_EXTENSIONS,
   deleteStoredFile,
   exportStoredFile,
   formatFileSize,
+  generateImageFile,
   listFiles,
   openStoredFile,
   renameStoredFile,
@@ -112,6 +115,13 @@ export default function FilesPage() {
   const [deleteTarget, setDeleteTarget] = useState<FileRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  // Direct AI Image Generation form
+  const [showImageGenForm, setShowImageGenForm] = useState(false);
+  const [imgPrompt, setImgPrompt] = useState("");
+  const [imgAspect, setImgAspect] = useState<"1:1" | "16:9" | "9:16" | "4:3" | "3:4">("1:1");
+  const [imgStyle, setImgStyle] = useState("");
+  const [generatingImg, setGeneratingImg] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadFiles = useCallback(async () => {
@@ -197,6 +207,33 @@ export default function FilesPage() {
     }
   }
 
+  async function handleGenerateImage(e: React.FormEvent) {
+    e.preventDefault();
+    const prompt = imgPrompt.trim();
+    if (!prompt || generatingImg) return;
+    setGeneratingImg(true);
+    try {
+      const outcome = await generateImageFile({
+        prompt,
+        aspect_ratio: imgAspect,
+        style: imgStyle.trim() || undefined,
+      });
+      setImgPrompt("");
+      setImgStyle("");
+      setShowImageGenForm(false);
+      await loadFiles();
+      setPreviewFileId(outcome.file.id);
+      emitToast(
+        `Generated "${outcome.file.display_name}" via ${outcome.provider_used} (${outcome.model_used}).`,
+        "success",
+      );
+    } catch (err) {
+      emitToast(`Image generation failed: ${String(err)}`, "error");
+    } finally {
+      setGeneratingImg(false);
+    }
+  }
+
   return (
     <div className="flex max-w-[1040px] flex-col gap-4 [[data-fullscreen=true]_&]:max-w-none">
       {/* Toolbar */}
@@ -239,16 +276,112 @@ export default function FilesPage() {
             e.target.value = "";
           }}
         />
-        <button
-          type="button"
-          disabled={uploading}
-          onClick={() => fileInputRef.current?.click()}
-          className="flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-[17px] py-[10px] text-[12px] font-[650] text-white transition-[transform,filter] duration-150 hover:enabled:-translate-y-[1px] hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <Upload size={14} />
-          {uploading ? "Uploading..." : "Upload files"}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowImageGenForm((prev) => !prev)}
+            className="inline-flex min-h-10 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border border-border-strong bg-elevated px-[14px] text-[12px] font-semibold text-text hover:bg-[#293b55]"
+          >
+            <Sparkles size={14} className="text-accent" />
+            Generate Image
+          </button>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-[17px] py-[10px] text-[12px] font-[650] text-white transition-[transform,filter] duration-150 hover:enabled:-translate-y-[1px] hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <Upload size={14} />
+            {uploading ? "Uploading..." : "Upload files"}
+          </button>
+        </div>
       </div>
+
+      {/* Collapsible AI Image Generation Form */}
+      {showImageGenForm && (
+        <form
+          onSubmit={(e) => void handleGenerateImage(e)}
+          className="flex flex-col gap-3 rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-[19px]"
+        >
+          <div>
+            <label
+              htmlFor="img-gen-prompt"
+              className="mb-1.5 block text-[11px] font-semibold text-[#a1aec4]"
+            >
+              Image prompt
+            </label>
+            <textarea
+              id="img-gen-prompt"
+              rows={2}
+              required
+              value={imgPrompt}
+              onChange={(e) => setImgPrompt(e.target.value)}
+              placeholder='e.g., "Minimalist Apple-inspired dark blue mountain landscape under starry sky, ultra sharp"'
+              className="w-full resize-y rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 py-2 text-[13px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 max-[680px]:grid-cols-1">
+            <div>
+              <label className="mb-1.5 block text-[11px] font-semibold text-[#a1aec4]">
+                Aspect Ratio
+              </label>
+              <SolidSelect
+                id="img-gen-aspect"
+                value={imgAspect}
+                options={[
+                  { value: "1:1", label: "Square (1:1)" },
+                  { value: "16:9", label: "Landscape (16:9)" },
+                  { value: "9:16", label: "Portrait (9:16)" },
+                  { value: "4:3", label: "Classic (4:3)" },
+                  { value: "3:4", label: "Vertical (3:4)" },
+                ]}
+                onChange={(v) => setImgAspect(v as typeof imgAspect)}
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="img-gen-style"
+                className="mb-1.5 block text-[11px] font-semibold text-[#a1aec4]"
+              >
+                Style (optional)
+              </label>
+              <input
+                id="img-gen-style"
+                type="text"
+                value={imgStyle}
+                onChange={(e) => setImgStyle(e.target.value)}
+                placeholder="e.g., Photorealistic, Isometric 3D, Watercolor"
+                className="h-10 w-full rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[13px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-text-muted">
+              Uses your active OpenAI, Google Gemini, or TokenMurah image generation model automatically.
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setShowImageGenForm(false)}
+                className="inline-flex min-h-9 cursor-pointer items-center justify-center rounded-lg border border-border-strong bg-elevated px-[14px] text-[11.5px] font-semibold text-text hover:bg-[#293b55]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={generatingImg || !imgPrompt.trim()}
+                className="flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-[17px] py-[9px] text-[12px] font-[650] text-white disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Sparkles size={14} />
+                {generatingImg ? "Generating..." : "Generate Image"}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
 
       {/* Filter pills */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">

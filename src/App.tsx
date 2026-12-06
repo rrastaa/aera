@@ -29,6 +29,13 @@ import InsightsPage from "./components/InsightsPage";
 import ConfirmDialog from "./components/ConfirmDialog";
 
 import ToastNotice, { emitToast } from "./components/ToastNotice";
+import {
+  applyAppearanceToDocument,
+  clampZoom,
+  loadAppearancePreferences,
+  saveAndApplyAppearance,
+  ZOOM_STEP,
+} from "./services/appearance";
 import { getProductivityInsights, type ProductivityInsights } from "./services/productivity";
 import { subscribeProductivityUpdated } from "./services/productivityEvents";
 import { usePersistentState } from "./services/uiPreferences";
@@ -371,6 +378,76 @@ useEffect(() => {
     };
   }, []);
 
+  // Terapkan tampilan tersimpan saat aplikasi dibuka + pasang shortcut zoom window (Cmd+/Cmd-/Cmd0)
+  useEffect(() => {
+    const initialAppearance = loadAppearancePreferences();
+    applyAppearanceToDocument(initialAppearance, {
+      applyNativeZoom: true,
+      broadcast: true,
+    });
+
+    const applyZoomAction = (action: "in" | "out" | "reset") => {
+      const current = loadAppearancePreferences();
+      const targetZoom =
+        action === "reset"
+          ? 1.0
+          : clampZoom(
+              current.zoom + (action === "in" ? ZOOM_STEP : -ZOOM_STEP),
+            );
+      if (targetZoom === current.zoom && action !== "reset") {
+        emitToast(`Zoom: ${Math.round(targetZoom * 100)}%`, "info");
+        return;
+      }
+      const next = saveAndApplyAppearance({ ...current, zoom: targetZoom }, true);
+      emitToast(`Zoom: ${Math.round(next.zoom * 100)}%`, "info");
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+
+      if (
+        event.key === "=" ||
+        event.key === "+" ||
+        event.code === "Equal" ||
+        event.code === "NumpadAdd"
+      ) {
+        event.preventDefault();
+        applyZoomAction("in");
+      } else if (
+        event.key === "-" ||
+        event.key === "_" ||
+        event.code === "Minus" ||
+        event.code === "NumpadSubtract"
+      ) {
+        event.preventDefault();
+        applyZoomAction("out");
+      } else if (
+        event.key === "0" ||
+        event.code === "Digit0" ||
+        event.code === "Numpad0"
+      ) {
+        event.preventDefault();
+        applyZoomAction("reset");
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+
+    let unlistenZoomAction: (() => void) | undefined;
+    void listen<"in" | "out" | "reset">("aera:zoom-action", (event) => {
+      if (event.payload) {
+        applyZoomAction(event.payload);
+      }
+    }).then((unlisten) => {
+      unlistenZoomAction = unlisten;
+    });
+
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      if (unlistenZoomAction) unlistenZoomAction();
+    };
+  }, []);
+
   // Reusable page heading
   const currentPage = pageInfo[activePage];
 
@@ -414,7 +491,32 @@ useEffect(() => {
       return;
     }
 
-    void getCurrentWindow().startDragging().catch(() => {});
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragStarted = false;
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      if (dragStarted) return;
+      if ((moveEvent.buttons & 1) === 0) {
+        cleanup();
+        return;
+      }
+      if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) >= 4) {
+        dragStarted = true;
+        cleanup();
+        void getCurrentWindow().startDragging().catch(() => {});
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
   }
 
   return (
@@ -424,11 +526,12 @@ useEffect(() => {
       style={
         {
           "--sidebar-offset": isFullscreen ? "260px" : "230px",
+          paddingLeft: "calc(var(--sidebar-offset) / var(--aera-zoom, 1))",
+          backgroundImage:
+            "radial-gradient(circle at 78% 12%, rgba(var(--aera-accent-rgb), 0.16), transparent 52%), radial-gradient(circle at 22% 88%, rgba(var(--aera-accent-rgb), 0.12), transparent 48%), linear-gradient(160deg, #0a101d 0%, #0f182b 55%, #0c1424 100%)",
         } as React.CSSProperties
       }
-      className={`flex h-screen w-full overflow-hidden bg-[radial-gradient(circle_at_78%_12%,rgba(72,125,245,0.16),transparent_52%),radial-gradient(circle_at_22%_88%,rgba(57,100,210,0.12),transparent_48%),linear-gradient(160deg,#0a101d_0%,#0f182b_55%,#0c1424_100%)] ${
-        isFullscreen ? "pl-[260px]" : "pl-[230px]"
-      }`}
+      className="flex h-screen w-full overflow-hidden"
     >
       {/* Main content area (floating sidebar berada di window terpisah yang menonjol 18px di kiri) */}
       <section className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">
@@ -484,13 +587,23 @@ useEffect(() => {
           {/* Dashboard */}
           {activePage === "dashboard" && (
             <div className="animate-page-enter max-w-[1050px] [[data-fullscreen=true]_&]:max-w-none">
-              <section className="relative mb-[42px] flex min-h-[210px] items-center gap-6 overflow-hidden rounded-[18px] border border-[rgba(107,156,255,0.17)] bg-[radial-gradient(circle_at_85%_20%,rgba(80,130,220,0.18),transparent_42%),linear-gradient(135deg,#172943,#131f32)] p-[34px]">
-                <div className="grid h-[58px] w-[58px] shrink-0 place-items-center rounded-[17px] border border-[rgba(145,185,255,0.25)] bg-accent-soft text-[30px] text-[#a7c6ff]">
+              <section
+                className="relative mb-[42px] flex min-h-[210px] items-center gap-6 overflow-hidden rounded-[18px] border p-[34px]"
+                style={{
+                  borderColor: "rgba(var(--aera-accent-rgb), 0.22)",
+                  backgroundImage:
+                    "radial-gradient(circle at 85% 20%, rgba(var(--aera-accent-rgb), 0.2), transparent 44%), linear-gradient(135deg, #172943, #131f32)",
+                }}
+              >
+                <div
+                  className="grid h-[58px] w-[58px] shrink-0 place-items-center rounded-[17px] border bg-accent-soft text-[30px] text-accent"
+                  style={{ borderColor: "rgba(var(--aera-accent-rgb), 0.3)" }}
+                >
                   <span>✦</span>
                 </div>
 
                 <div>
-                  <span className="text-[10px] font-bold tracking-[0.14em] text-[#83aaff]">
+                  <span className="text-[10px] font-bold tracking-[0.14em] text-accent">
                     YOUR PERSONAL AI ASSISTANT
                   </span>
                   <h2 className="mt-2.5 mb-1.5 text-[30px]">Just ask Aera.</h2>
@@ -614,7 +727,7 @@ useEffect(() => {
               <SettingsSectionCard
                 storageKey="personalization"
                 title="Personalization & Preferences"
-                description="Customize AERA's language, tone, response detail, and communication style."
+                description="Customize AERA's response style, on-demand web access, text size, window zoom, interface density, and identity accent color."
                 icon={SlidersHorizontal}
               >
                 <PreferencesSettings />
@@ -637,6 +750,7 @@ useEffect(() => {
               style={{ display: activePage === "chat" ? "flex" : "none" }}
             >
               <Chat
+                isActive={activePage === "chat"}
                 conversationId={activeConversationId}
                 conversations={conversations}
                 archivedConversations={archivedConversations}

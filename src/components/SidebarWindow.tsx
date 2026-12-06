@@ -2,6 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import Sidebar, { type Page } from "./Sidebar";
+import {
+  applyAppearanceToDocument,
+  loadAppearancePreferences,
+  type AppearancePreferences,
+} from "../services/appearance";
 
 interface SidebarCursorPayload {
   x: number;
@@ -28,9 +33,46 @@ export default function SidebarWindow() {
   const lastCursorKindRef = useRef<string>("default");
 
   useEffect(() => {
+    // Sinkronkan warna identitas & ukuran teks di sidebar window
+    applyAppearanceToDocument(loadAppearancePreferences(), {
+      applyNativeZoom: false,
+      broadcast: false,
+    });
+
     let unlistenPage: (() => void) | undefined;
     let unlistenCursor: (() => void) | undefined;
     let unlistenFullscreen: (() => void) | undefined;
+    let unlistenAppearance: (() => void) | undefined;
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      if (
+        event.key === "=" ||
+        event.key === "+" ||
+        event.code === "Equal" ||
+        event.code === "NumpadAdd"
+      ) {
+        event.preventDefault();
+        void emit("aera:zoom-action", "in");
+      } else if (
+        event.key === "-" ||
+        event.key === "_" ||
+        event.code === "Minus" ||
+        event.code === "NumpadSubtract"
+      ) {
+        event.preventDefault();
+        void emit("aera:zoom-action", "out");
+      } else if (
+        event.key === "0" ||
+        event.code === "Digit0" ||
+        event.code === "Numpad0"
+      ) {
+        event.preventDefault();
+        void emit("aera:zoom-action", "reset");
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
 
     function updateCursorKind(kind: "default" | "pointer" | "ew-resize") {
       if (lastCursorKindRef.current !== kind) {
@@ -56,6 +98,18 @@ export default function SidebarWindow() {
       unlistenFullscreen = await listen<boolean>("aera:fullscreen-changed", (event) => {
         setIsFullscreen(Boolean(event.payload));
       });
+
+      unlistenAppearance = await listen<AppearancePreferences>(
+        "aera:appearance-changed",
+        (event) => {
+          if (event.payload) {
+            applyAppearanceToDocument(event.payload, {
+              applyNativeZoom: false,
+              broadcast: false,
+            });
+          }
+        },
+      );
 
       unlistenCursor = await listen<SidebarCursorPayload>(
         "aera:sidebar-cursor",
@@ -88,9 +142,11 @@ export default function SidebarWindow() {
     void setupListeners();
 
     return () => {
+      window.removeEventListener("keydown", handleKeyDown);
       if (unlistenPage) unlistenPage();
       if (unlistenCursor) unlistenCursor();
       if (unlistenFullscreen) unlistenFullscreen();
+      if (unlistenAppearance) unlistenAppearance();
       if (lastCursorKindRef.current !== "default") {
         void invoke("set_sidebar_cursor_kind", { kind: "default" });
       }

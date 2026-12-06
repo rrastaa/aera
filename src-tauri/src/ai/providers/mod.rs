@@ -423,6 +423,8 @@ pub struct ProviderCapabilities {
     pub tool_calling: bool,
     #[serde(default)]
     pub long_context: bool,
+    #[serde(default)]
+    pub image_generation: bool,
 }
 
 impl ProviderCapabilities {
@@ -440,6 +442,7 @@ impl ProviderCapabilities {
             structured_output: true,
             tool_calling: true,
             long_context: true,
+            image_generation: false,
         }
     }
 
@@ -458,6 +461,7 @@ impl ProviderCapabilities {
             structured_output: true,
             tool_calling: true,
             long_context: false,
+            image_generation: false,
         }
     }
 
@@ -476,6 +480,7 @@ impl ProviderCapabilities {
             structured_output: false,
             tool_calling: false,
             long_context: false,
+            image_generation: false,
         }
     }
 
@@ -493,6 +498,7 @@ impl ProviderCapabilities {
             ProviderCapability::StructuredOutput => self.structured_output,
             ProviderCapability::ToolCalling => self.tool_calling,
             ProviderCapability::LongContext => self.long_context,
+            ProviderCapability::ImageGeneration => self.image_generation,
         }
     }
 }
@@ -512,6 +518,7 @@ pub enum ProviderCapability {
     StructuredOutput,
     ToolCalling,
     LongContext,
+    ImageGeneration,
 }
 
 impl ProviderCapability {
@@ -529,6 +536,7 @@ impl ProviderCapability {
             Self::StructuredOutput => "Structured Output",
             Self::ToolCalling => "Tool Calling",
             Self::LongContext => "Long Context",
+            Self::ImageGeneration => "Image Generation",
         }
     }
 }

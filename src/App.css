@@ -108,6 +108,17 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     color-scheme: dark;
+    --aera-accent-rgb: 107, 156, 255;
+    --aera-zoom: 1;
+    --aera-font-scale: 1;
+  }
+
+  :root[data-density="compact"] {
+    line-height: 1.4;
+  }
+
+  :root[data-density="spacious"] {
+    line-height: 1.65;
   }
 
   * {
@@ -176,17 +187,17 @@
   }
 
   h1 {
-    font-size: 28px;
+    font-size: calc(28px * var(--aera-font-scale, 1));
     line-height: 1.25;
   }
 
   h2 {
-    font-size: 21px;
+    font-size: calc(21px * var(--aera-font-scale, 1));
     line-height: 1.35;
   }
 
   h3 {
-    font-size: 16px;
+    font-size: calc(16px * var(--aera-font-scale, 1));
     line-height: 1.4;
   }
 
@@ -308,7 +319,7 @@
   50% {
     opacity: 1;
     transform: scale(1.02);
-    box-shadow: 0 0 10px 0 rgba(107, 156, 255, 0.18);
+    box-shadow: 0 0 10px 0 rgba(var(--aera-accent-rgb), 0.22);
   }
 }
 
@@ -362,7 +373,7 @@
 @layer components {
   .markdown-body {
     white-space: normal;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--aera-font-scale, 1));
     line-height: 1.72;
     color: #e8edf8;
   }
@@ -399,15 +410,15 @@
   }
 
   .markdown-body h1 {
-    font-size: 17.5px;
+    font-size: calc(17.5px * var(--aera-font-scale, 1));
   }
 
   .markdown-body h2 {
-    font-size: 15.5px;
+    font-size: calc(15.5px * var(--aera-font-scale, 1));
   }
 
   .markdown-body h3 {
-    font-size: 14px;
+    font-size: calc(14px * var(--aera-font-scale, 1));
   }
 
   .markdown-body p {
@@ -431,20 +442,20 @@
   }
 
   .markdown-body a {
-    color: #8ab4ff;
+    color: var(--color-accent);
     text-decoration: underline;
     text-underline-offset: 2px;
   }
 
   .markdown-body a:hover {
-    color: #b4ceff;
+    color: var(--color-accent-hover);
   }
 
   .markdown-body blockquote {
     margin: 16px 0;
     padding: 8px 14px;
-    border-left: 3px solid rgba(114, 152, 255, 0.5);
-    background: rgba(114, 152, 255, 0.07);
+    border-left: 3px solid rgba(var(--aera-accent-rgb), 0.55);
+    background: rgba(var(--aera-accent-rgb), 0.08);
     border-radius: 0 8px 8px 0;
     color: #b5c2dc;
   }

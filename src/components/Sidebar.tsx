@@ -81,8 +81,8 @@ function NavigationItem({
       className={`group relative flex w-full cursor-pointer items-center gap-3 overflow-hidden rounded-[9px] bg-transparent px-3 py-2.5 text-left text-[13px] font-medium transition-colors duration-200 outline-none focus-visible:outline-none ${
         active
           ? hovered
-            ? "text-[#cfe2ff]"
-            : "text-[#b8d3ff]"
+            ? "text-accent-hover"
+            : "text-accent"
           : hovered
             ? "text-text"
             : "text-text-secondary hover:text-text"
@@ -92,13 +92,14 @@ function NavigationItem({
       {/* Lapisan gradasi cahaya kiri -> kanan (tetap menyala saat active maupun saat di-hover) */}
       <span
         aria-hidden="true"
-        className={`pointer-events-none absolute inset-0 origin-left rounded-[9px] transition-[transform,opacity] duration-250 ease-out ${
-          active
+        style={{
+          backgroundImage: active
             ? hovered
-              ? "bg-gradient-to-r from-[rgba(160,202,255,0.34)] via-[rgba(115,165,255,0.14)] to-transparent"
-              : "bg-gradient-to-r from-[rgba(145,190,255,0.26)] via-[rgba(107,156,255,0.10)] to-transparent"
-            : "bg-gradient-to-r from-[rgba(130,178,255,0.24)] via-[rgba(107,156,255,0.09)] to-transparent"
-        } ${
+              ? "linear-gradient(to right, rgba(var(--aera-accent-rgb), 0.34), rgba(var(--aera-accent-rgb), 0.14), transparent)"
+              : "linear-gradient(to right, rgba(var(--aera-accent-rgb), 0.25), rgba(var(--aera-accent-rgb), 0.09), transparent)"
+            : "linear-gradient(to right, rgba(var(--aera-accent-rgb), 0.22), rgba(var(--aera-accent-rgb), 0.08), transparent)",
+        }}
+        className={`pointer-events-none absolute inset-0 origin-left rounded-[9px] transition-[transform,opacity] duration-250 ease-out ${
           active || hovered
             ? "scale-x-100 opacity-100"
             : "scale-x-0 opacity-0 group-hover:scale-x-100 group-hover:opacity-100"
@@ -111,11 +112,11 @@ function NavigationItem({
         className={`relative z-10 transition-colors duration-200 ${
           active
             ? hovered
-              ? "text-[#cfe2ff]"
-              : "text-[#b8d3ff]"
+              ? "text-accent-hover"
+              : "text-accent"
             : hovered
-              ? "text-[#b8d3ff]"
-              : "group-hover:text-[#9ec2ff]"
+              ? "text-accent"
+              : "group-hover:text-accent"
         }`}
       />
       <span className="relative z-10">{item.label}</span>
@@ -130,10 +131,22 @@ export default function Sidebar({
   onNavigate,
 }: SidebarProps) {
   return (
-    <aside className="scrollbar-transparent flex h-full w-full flex-col overflow-x-hidden overflow-y-auto rounded-[18px] border border-[rgba(155,190,255,0.2)] bg-gradient-to-b from-[rgba(22,36,64,0.95)] to-[rgba(13,22,40,0.94)] px-[14px] pt-[18px] pb-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-[28px] backdrop-saturate-[140%]">
+    <aside
+      style={{
+        borderColor: "rgba(var(--aera-accent-rgb), 0.22)",
+      }}
+      className="scrollbar-transparent flex h-full w-full flex-col overflow-x-hidden overflow-y-auto rounded-[18px] border bg-gradient-to-b from-[rgba(22,36,64,0.95)] to-[rgba(13,22,40,0.94)] px-[14px] pt-[18px] pb-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-[28px] backdrop-saturate-[140%]"
+    >
       {/* Brand identity (area drag window macOS) */}
       <div className="mb-[22px] flex shrink-0 select-none items-center gap-3 px-2.5 py-1">
-        <div className="flex h-[34px] w-[34px] items-center justify-center rounded-[11px] bg-gradient-to-br from-[#79aaff] to-[#3978e8] text-white shadow-[0_4px_16px_rgba(57,120,232,0.25)]">
+        <div
+          style={{
+            backgroundImage:
+              "linear-gradient(135deg, var(--color-accent-hover), rgba(var(--aera-accent-rgb), 0.72))",
+            boxShadow: "0 4px 16px rgba(var(--aera-accent-rgb), 0.3)",
+          }}
+          className="flex h-[34px] w-[34px] items-center justify-center rounded-[11px] text-white"
+        >
           <Sparkles size={20} />
         </div>
 

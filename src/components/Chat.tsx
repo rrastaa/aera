@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Send,
   Sparkles,
@@ -16,6 +17,7 @@ import {
   Plus,
   CheckSquare,
   Paperclip,
+  UploadCloud,
   FileText,
   FileSpreadsheet,
   Presentation,
@@ -38,13 +40,16 @@ import {
   ACCEPTED_FILE_EXTENSIONS,
   exportStoredFile,
   formatFileSize,
+  getFilePreview,
   linkFilesToMessage,
   listConversationFiles,
   openStoredFile,
   uploadBrowserFile,
+  uploadFileFromPath,
   type FileRecord,
 } from "../services/files";
 import FilePreviewModal from "./FilePreviewModal";
+import GeneratedImageCard from "./GeneratedImageCard";
 
 import {
   createMessage,
@@ -121,6 +126,7 @@ function FileCategoryIcon({ category, size = 14 }: { category: string; size?: nu
 }
 
 interface ChatProps {
+  isActive?: boolean;
   conversationId: string | null;
   conversations: Conversation[];
   archivedConversations: Conversation[];
@@ -157,6 +163,7 @@ function isValidMode(value: string | null | undefined): value is AIResponseMode 
 }
 
 export default function Chat({
+  isActive = true,
   conversationId,
   conversations,
   archivedConversations,
@@ -190,6 +197,7 @@ export default function Chat({
   // Attachment upload, drag-and-drop & preview state
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([]);
   const [isDragActive, setIsDragActive] = useState(false);
+  const [draggedFileNames, setDraggedFileNames] = useState<string[]>([]);
   const [previewFileId, setPreviewFileId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -430,10 +438,123 @@ export default function Chat({
     }
   }
 
+  const handleDroppedPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const targetConvId = activeConversationRef.current;
+
+      for (const rawPath of paths) {
+        const localId = crypto.randomUUID();
+        const filename = rawPath.split(/[/\\]/).pop() || rawPath;
+
+        setPendingAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            filename,
+            sizeBytes: 0,
+            status: "uploading",
+          },
+        ]);
+
+        try {
+          const res = await uploadFileFromPath(rawPath, targetConvId, null);
+          let previewUrl: string | undefined;
+          if (res.file.category === "image") {
+            try {
+              const prev = await getFilePreview(res.file.id);
+              if (prev.data_url) previewUrl = prev.data_url;
+            } catch {
+              // ignore thumbnail preview error
+            }
+          }
+
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "ready",
+                    filename: res.file.display_name,
+                    file: res.file,
+                    sizeBytes: res.file.size_bytes,
+                    previewUrl,
+                  }
+                : item,
+            ),
+          );
+          window.dispatchEvent(new CustomEvent("files-updated"));
+        } catch (err) {
+          const errMsg = String(err);
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "error", error: errMsg }
+                : item,
+            ),
+          );
+          emitToast(`Could not attach "${filename}": ${errMsg}`, "error");
+        }
+      }
+    },
+    [],
+  );
+
+  // Native Tauri 2 OS file drag-and-drop listener (handles Finder drags on macOS)
+  useEffect(() => {
+    if (!isActive) {
+      setIsDragActive(false);
+      setDraggedFileNames([]);
+      return;
+    }
+
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    async function bindNativeDragDrop() {
+      try {
+        const stop = await getCurrentWebview().onDragDropEvent((event) => {
+          if (cancelled) return;
+          const payload = event.payload;
+          if (payload.type === "enter") {
+            const names = payload.paths.map((p) => p.split(/[/\\]/).pop() || p);
+            setDraggedFileNames(names);
+            setIsDragActive(true);
+          } else if (payload.type === "over") {
+            setIsDragActive(true);
+          } else if (payload.type === "leave") {
+            setIsDragActive(false);
+            setDraggedFileNames([]);
+          } else if (payload.type === "drop") {
+            setIsDragActive(false);
+            setDraggedFileNames([]);
+            if (payload.paths.length > 0) {
+              void handleDroppedPaths(payload.paths);
+            }
+          }
+        });
+        if (cancelled) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      } catch {
+        // Outside Tauri runtime: HTML5 drag-and-drop handlers remain active
+      }
+    }
+
+    void bindNativeDragDrop();
+
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [isActive, handleDroppedPaths]);
+
   function removePendingAttachment(localId: string) {
     setPendingAttachments((prev) => {
       const target = prev.find((p) => p.localId === localId);
-      if (target?.previewUrl) {
+      if (target?.previewUrl?.startsWith("blob:")) {
         URL.revokeObjectURL(target.previewUrl);
       }
       return prev.filter((p) => p.localId !== localId);
@@ -738,7 +859,7 @@ export default function Chat({
     const isFirstMessage = messages.length === 0;
     const attachmentIds = readyAttachments.map((f) => f.id);
     pendingAttachments.forEach((item) => {
-      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      if (item.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(item.previewUrl);
     });
     setPendingAttachments([]);
     setInput("");
@@ -1021,16 +1142,53 @@ export default function Chat({
       >
         {/* Drag-and-drop overlay */}
         {isDragActive && (
-          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#6b9cff] bg-[#0b1324]/85 backdrop-blur-xs">
-            <div className="flex flex-col items-center gap-2 text-center">
-              <div className="grid h-12 w-12 place-items-center rounded-2xl border border-[#6b9cff]/40 bg-[#477ff5]/20 text-[#9fc0ff]">
-                <Paperclip size={22} />
+          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#6b9cff]/85 bg-[radial-gradient(circle_at_50%_42%,rgba(71,127,245,0.22),rgba(9,15,29,0.92)_72%)] p-6 backdrop-blur-md transition-opacity duration-150">
+            <div className="animate-page-enter flex w-full max-w-[440px] flex-col items-center gap-3.5 rounded-2xl border border-[#4f7ce8]/40 bg-[#0d172b]/95 px-7 py-7 text-center shadow-[0_24px_70px_rgba(0,0,0,0.6)]">
+              <div className="grid h-14 w-14 place-items-center rounded-2xl border border-[#729dff]/40 bg-gradient-to-br from-[#477ff5]/30 to-[#5d8df2]/15 text-[#a9c8ff] shadow-[0_0_28px_rgba(82,135,245,0.28)]">
+                <UploadCloud size={26} />
               </div>
-              <div className="text-[14px] font-semibold text-white">
-                Drop files to attach to AERA
+
+              <div>
+                <div className="text-[15.5px] font-semibold tracking-[-0.01em] text-white">
+                  {draggedFileNames.length > 1
+                    ? `Drop ${draggedFileNames.length} files to attach to AERA`
+                    : draggedFileNames.length === 1
+                      ? "Drop file to attach to AERA"
+                      : "Drop files to attach to AERA"}
+                </div>
+                <p className="mt-1 mb-0 text-[12px] text-[#96a7c4]">
+                  AERA will automatically choose the best multimodal model for your files.
+                </p>
               </div>
-              <div className="text-[11.5px] text-text-secondary">
-                PDF, DOCX, XLSX, CSV, PPTX, Images, Markdown, RTF, or Code
+
+              {draggedFileNames.length > 0 && (
+                <div className="flex max-w-full flex-wrap justify-center gap-1.5">
+                  {draggedFileNames.slice(0, 4).map((name, idx) => (
+                    <span
+                      key={`${name}-${idx}`}
+                      className="inline-flex max-w-[200px] items-center gap-1.5 rounded-lg border border-[#324a78] bg-[#13223d] px-2.5 py-1 text-[11px] font-medium text-[#dce8ff]"
+                    >
+                      <Paperclip size={11} className="shrink-0 text-[#7ea6ff]" />
+                      <span className="truncate">{name}</span>
+                    </span>
+                  ))}
+                  {draggedFileNames.length > 4 && (
+                    <span className="rounded-lg border border-[#324a78] bg-[#13223d] px-2.5 py-1 text-[11px] font-medium text-[#9ec0ff]">
+                      +{draggedFileNames.length - 4} more
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-center gap-1.5 pt-1 text-[10px] font-semibold tracking-[0.04em] text-[#8396b8] uppercase">
+                {["PDF", "DOCX", "XLSX", "CSV", "PPTX", "Images", "Code"].map((fmt) => (
+                  <span
+                    key={fmt}
+                    className="rounded-full border border-border bg-white/[0.04] px-2 py-0.5"
+                  >
+                    {fmt}
+                  </span>
+                ))}
               </div>
             </div>
           </div>
@@ -1298,69 +1456,77 @@ export default function Chat({
                     {/* Generated file cards (assistant messages) */}
                     {message.generatedFiles && message.generatedFiles.length > 0 && (
                       <div className="mt-1.5 flex w-full flex-col gap-2">
-                        {message.generatedFiles.map((file) => (
-                          <div
-                            key={file.id}
-                            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2b426b] bg-[#0e192e] px-3.5 py-2.5"
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-elevated">
-                                <FileCategoryIcon category={file.category} size={15} />
-                              </div>
-                              <div className="min-w-0">
-                                <div className="truncate text-[12.5px] font-semibold text-text">
-                                  {file.display_name}
+                        {message.generatedFiles.map((file) =>
+                          file.category === "image" ? (
+                            <GeneratedImageCard
+                              key={file.id}
+                              file={file}
+                              onPreview={(id) => setPreviewFileId(id)}
+                            />
+                          ) : (
+                            <div
+                              key={file.id}
+                              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2b426b] bg-[#0e192e] px-3.5 py-2.5"
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-elevated">
+                                  <FileCategoryIcon category={file.category} size={15} />
                                 </div>
-                                <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-text-muted">
-                                  <span className="rounded bg-[#1a2945] px-1.5 py-0.5 font-semibold text-[#9ec0ff] uppercase">
-                                    {file.extension}
-                                  </span>
-                                  <span>{formatFileSize(file.size_bytes)}</span>
-                                  <span className="text-success">· Ready</span>
+                                <div className="min-w-0">
+                                  <div className="truncate text-[12.5px] font-semibold text-text">
+                                    {file.display_name}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-text-muted">
+                                    <span className="rounded bg-[#1a2945] px-1.5 py-0.5 font-semibold text-[#9ec0ff] uppercase">
+                                      {file.extension}
+                                    </span>
+                                    <span>{formatFileSize(file.size_bytes)}</span>
+                                    <span className="text-success">· Ready</span>
+                                  </div>
                                 </div>
                               </div>
-                            </div>
 
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setPreviewFileId(file.id)}
-                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text"
-                              >
-                                <Eye size={12} />
-                                Preview
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void openStoredFile(file.id).catch((e) =>
-                                    emitToast(`Open failed: ${String(e)}`, "error"),
-                                  )
-                                }
-                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text"
-                              >
-                                <ExternalLink size={12} />
-                                Open
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void exportStoredFile(file.id)
-                                    .then((savedPath) =>
-                                      emitToast(`Saved to ${savedPath}`, "success"),
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewFileId(file.id)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text"
+                                >
+                                  <Eye size={12} />
+                                  Preview
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openStoredFile(file.id).catch((e) =>
+                                      emitToast(`Open failed: ${String(e)}`, "error"),
                                     )
-                                    .catch((e) =>
-                                      emitToast(`Save failed: ${String(e)}`, "error"),
-                                    )
-                                }
-                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[rgba(130,163,255,0.35)] bg-[#477ff5]/20 px-2.5 py-1 text-[11px] font-semibold text-[#cfe0ff] hover:bg-[#477ff5]/30"
-                              >
-                                <Download size={12} />
-                                Save
-                              </button>
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text"
+                                >
+                                  <ExternalLink size={12} />
+                                  Open
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void exportStoredFile(file.id)
+                                      .then((savedPath) =>
+                                        emitToast(`Saved to ${savedPath}`, "success"),
+                                      )
+                                      .catch((e) =>
+                                        emitToast(`Save failed: ${String(e)}`, "error"),
+                                      )
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[rgba(130,163,255,0.35)] bg-[#477ff5]/20 px-2.5 py-1 text-[11px] font-semibold text-[#cfe0ff] hover:bg-[#477ff5]/30"
+                                >
+                                  <Download size={12} />
+                                  Save
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          ),
+                        )}
                       </div>
                     )}
 

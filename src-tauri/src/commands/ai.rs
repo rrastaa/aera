@@ -18,7 +18,7 @@ use crate::ai::{
         provider_display_name,
     },
     routing::RoutingConfig,
-    title as ai_title,
+    title as ai_title, web_tools,
 };
 
 use crate::database::{
@@ -32,8 +32,8 @@ use crate::database::{
     },
 };
 use crate::files::{
-    adapters as file_adapters, security::wrap_untrusted_file_content, storage as file_storage,
-    tools as file_tools,
+    adapters as file_adapters, image_gen as file_image_gen, security::wrap_untrusted_file_content,
+    storage as file_storage, tools as file_tools,
 };
 use crate::security::{CredentialStore, EncryptedVaultStore};
 use crate::state::AppState;
@@ -401,6 +401,7 @@ async fn execute_ai_file_tool_loop(
     database: &Database,
     app_data_dir: Option<&Path>,
     gateway: &AIGateway,
+    credentials: &dyn CredentialStore,
     primary_bound: &VariantBoundProvider,
     model_id: &str,
     provider_id: &str,
@@ -408,13 +409,10 @@ async fn execute_ai_file_tool_loop(
     base_messages: &[AIMessage],
     initial_response: AIResponse,
 ) -> AIResponse {
-    let Some(dir) = app_data_dir else {
-        return initial_response;
-    };
-
     let mut response = initial_response;
     let mut generated_files: Vec<FileRecord> = Vec::new();
     let mut messages = base_messages.to_vec();
+    let web_enabled = web_tools::is_web_access_enabled(database);
 
     let mut step = 0usize;
     while step < file_tools::MAX_FILE_TOOL_STEPS {
@@ -434,7 +432,69 @@ async fn execute_ai_file_tool_loop(
         };
 
         for call in calls.into_iter().take(file_tools::MAX_FILE_TOOL_STEPS) {
+            if web_tools::is_web_tool_name(&call.tool_name) {
+                if !web_enabled {
+                    tool_summaries.push(format!(
+                        "Tool `{}` (ok=false): On-demand web access is disabled in Settings.",
+                        call.tool_name
+                    ));
+                    had_read_tool = true;
+                    continue;
+                }
+                let res = web_tools::execute_web_tool(gateway.http_client(), &call).await;
+                had_read_tool = true;
+                let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
+                let bounded_payload: String = payload_str.chars().take(18_000).collect();
+                tool_summaries.push(format!(
+                    "Tool `{}` (ok={}): {}\nData: {}",
+                    res.tool_name, res.ok, res.summary, bounded_payload
+                ));
+                continue;
+            }
+
             if !file_tools::is_file_tool_name(&call.tool_name) {
+                continue;
+            }
+            let Some(dir) = app_data_dir else {
+                continue;
+            };
+            if call.tool_name == "generate_image" {
+                match serde_json::from_value::<file_image_gen::ImageGenerationSpec>(
+                    call.arguments.clone(),
+                ) {
+                    Ok(img_spec) => {
+                        match file_image_gen::generate_and_store_image(
+                            database,
+                            dir,
+                            gateway.http_client(),
+                            credentials,
+                            &img_spec,
+                            Some(conversation_id),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                tool_summaries.push(format!(
+                                    "Tool `generate_image` (ok=true): Generated '{}' via {} ({})",
+                                    outcome.file.display_name,
+                                    outcome.provider_used,
+                                    outcome.model_used
+                                ));
+                                generated_files.push(outcome.file);
+                            }
+                            Err(err) => {
+                                tool_summaries
+                                    .push(format!("Tool `generate_image` (ok=false): {}", err));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tool_summaries.push(format!(
+                            "Tool `generate_image` (ok=false): Invalid image prompt arguments: {err}"
+                        ));
+                    }
+                }
                 continue;
             }
             let (res, maybe_file) = file_tools::execute_file_tool(database, dir, &call, &ctx);
@@ -577,6 +637,13 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
         }
     }
 
+    if let Some(sys_msg) = messages.first_mut().filter(|m| m.role == "system") {
+        let web_prompt =
+            web_tools::build_web_tools_system_prompt(web_tools::is_web_access_enabled(database));
+        sys_msg.content.push_str("\n\n");
+        sys_msg.content.push_str(&web_prompt);
+    }
+
     let variants = provider_variant::list(database)?;
     let registry = gateway::build_centralized_registry_with_variants(
         gateway.http_client(),
@@ -689,6 +756,7 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
                 database,
                 app_data_dir,
                 gateway,
+                credentials,
                 &primary_bound,
                 &primary_model_for_tools,
                 &resolved.primary_provider,
@@ -968,6 +1036,13 @@ where
         }
     }
 
+    if let Some(sys_msg) = messages.first_mut().filter(|m| m.role == "system") {
+        let web_prompt =
+            web_tools::build_web_tools_system_prompt(web_tools::is_web_access_enabled(database));
+        sys_msg.content.push_str("\n\n");
+        sys_msg.content.push_str(&web_prompt);
+    }
+
     let variants = match provider_variant::list(database) {
         Ok(v) => v,
         Err(err) => {
@@ -1138,6 +1213,7 @@ where
                 database,
                 app_data_dir,
                 gateway,
+                credentials,
                 &primary_bound,
                 &primary_model_for_tools,
                 &resolved.primary_provider,

@@ -101,6 +101,18 @@ export async function uploadBrowserFile(
   });
 }
 
+export async function uploadFileFromPath(
+  filePath: string,
+  conversationId?: string | null,
+  messageId?: string | null,
+): Promise<UploadFileResponse> {
+  return await invoke<UploadFileResponse>("upload_file_from_path", {
+    filePath,
+    conversationId: conversationId ?? null,
+    messageId: messageId ?? null,
+  });
+}
+
 export async function linkFilesToMessage(
   fileIds: string[],
   conversationId: string,
@@ -157,6 +169,35 @@ export async function exportStoredFile(
     fileId,
     destinationDir: destinationDir ?? null,
     customFilename: customFilename ?? null,
+  });
+}
+
+export interface ImageGenerationSpec {
+  prompt: string;
+  aspect_ratio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+  style?: string;
+  filename?: string;
+  provider?: "openai" | "gemini" | "tokenmurah";
+  model?: string;
+}
+
+export interface ImageGenerationOutcome {
+  file: FileRecord;
+  job_id: string;
+  provider_used: string;
+  model_used: string;
+  revised_prompt?: string | null;
+}
+
+export async function generateImageFile(
+  spec: ImageGenerationSpec,
+  conversationId?: string | null,
+  messageId?: string | null,
+): Promise<ImageGenerationOutcome> {
+  return await invoke<ImageGenerationOutcome>("generate_image_file", {
+    spec,
+    conversationId: conversationId ?? null,
+    messageId: messageId ?? null,
   });
 }
 

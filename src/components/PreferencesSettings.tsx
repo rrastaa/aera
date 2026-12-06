@@ -1,8 +1,36 @@
 import { useEffect, useState } from "react";
-import { Save, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import {
+  Check,
+  Globe,
+  Minus,
+  Palette,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  SlidersHorizontal,
+  Type,
+  ZoomIn,
+} from "lucide-react";
 
 import SolidSelect from "./SolidSelect";
 import { emitToast } from "./ToastNotice";
+import {
+  ACCENT_PRESETS,
+  DEFAULT_APPEARANCE,
+  FONT_SIZE_PX,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  ZOOM_STEP,
+  clampZoom,
+  loadAppearancePreferences,
+  resolveAccentColors,
+  saveAndApplyAppearance,
+  type AccentPresetId,
+  type AppearancePreferences,
+  type DensityPreset,
+  type FontSizePreset,
+} from "../services/appearance";
 import {
   defaultUserPreferences,
   getUserPreferences,
@@ -13,23 +41,67 @@ import {
   type ResponseDetail,
   type UserPreferences,
 } from "../services/preferences";
+import { getAppSetting, setAppSetting } from "../services/settings";
+
+const WEB_ACCESS_SETTING_KEY = "ai.web_access_enabled";
+
+const FONT_SIZE_OPTIONS: {
+  id: FontSizePreset;
+  label: string;
+  sublabel: string;
+}[] = [
+  { id: "small", label: "Small", sublabel: `${FONT_SIZE_PX.small}px` },
+  { id: "default", label: "Default", sublabel: `${FONT_SIZE_PX.default}px` },
+  { id: "large", label: "Large", sublabel: `${FONT_SIZE_PX.large}px` },
+  { id: "xlarge", label: "Extra Large", sublabel: `${FONT_SIZE_PX.xlarge}px` },
+];
+
+const DENSITY_OPTIONS: {
+  id: DensityPreset;
+  label: string;
+  description: string;
+}[] = [
+  { id: "compact", label: "Compact", description: "Tighter line spacing" },
+  {
+    id: "comfortable",
+    label: "Comfortable",
+    description: "Balanced default spacing",
+  },
+  { id: "spacious", label: "Spacious", description: "Extra breathing room" },
+];
 
 export default function PreferencesSettings() {
   const [preferences, setPreferences] = useState<UserPreferences>(
     defaultUserPreferences,
   );
+  const [webAccessEnabled, setWebAccessEnabled] = useState(true);
+  const [savingWebAccess, setSavingWebAccess] = useState(false);
+  const [appearance, setAppearance] = useState<AppearancePreferences>(() =>
+    loadAppearancePreferences(),
+  );
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  // Muat preferensi tersimpan dari SQLite saat Settings dibuka
+  // Muat preferensi tersimpan & toggle web access dari SQLite saat Settings dibuka
   useEffect(() => {
     let cancelled = false;
 
     async function load() {
       try {
-        const saved = await getUserPreferences();
+        const [saved, webSetting] = await Promise.all([
+          getUserPreferences(),
+          getAppSetting(WEB_ACCESS_SETTING_KEY).catch(() => null),
+        ]);
         if (!cancelled) {
           setPreferences(saved);
+          if (webSetting !== null) {
+            const normalized = webSetting.trim().toLowerCase();
+            setWebAccessEnabled(
+              normalized !== "false" && normalized !== "0" && normalized !== "off",
+            );
+          } else {
+            setWebAccessEnabled(true);
+          }
         }
       } catch (error) {
         if (!cancelled) {
@@ -47,6 +119,56 @@ export default function PreferencesSettings() {
       cancelled = true;
     };
   }, []);
+
+  // Sinkronkan zoom & tampilan secara live (misal saat pengguna menekan Cmd+/Cmd-/Cmd0)
+  useEffect(() => {
+    const handleAppearanceChanged = (event: Event) => {
+      const customEvent = event as CustomEvent<AppearancePreferences>;
+      if (customEvent.detail) {
+        setAppearance(customEvent.detail);
+      } else {
+        setAppearance(loadAppearancePreferences());
+      }
+    };
+
+    window.addEventListener("aera-appearance-changed", handleAppearanceChanged);
+    return () => {
+      window.removeEventListener(
+        "aera-appearance-changed",
+        handleAppearanceChanged,
+      );
+    };
+  }, []);
+
+  function updateAppearance(patch: Partial<AppearancePreferences>) {
+    const next = saveAndApplyAppearance({ ...appearance, ...patch }, true);
+    setAppearance(next);
+  }
+
+  function handleResetAppearance() {
+    const reset = saveAndApplyAppearance(DEFAULT_APPEARANCE, true);
+    setAppearance(reset);
+    emitToast("Appearance reset to AERA default.", "info");
+  }
+
+  async function handleToggleWebAccess(enabled: boolean) {
+    setWebAccessEnabled(enabled);
+    setSavingWebAccess(true);
+    try {
+      await setAppSetting(WEB_ACCESS_SETTING_KEY, enabled ? "true" : "false");
+      emitToast(
+        enabled
+          ? "On-demand internet access enabled for AI Chat."
+          : "On-demand internet access disabled.",
+        "success",
+      );
+    } catch (error) {
+      setWebAccessEnabled(!enabled);
+      emitToast(`Failed to update web access setting: ${String(error)}`, "error");
+    } finally {
+      setSavingWebAccess(false);
+    }
+  }
 
   async function handleSave() {
     if (saving) return;
@@ -71,171 +193,496 @@ export default function PreferencesSettings() {
     );
   }
 
+  const activeAccent = resolveAccentColors(appearance);
+  const zoomPercent = Math.round(appearance.zoom * 100);
+
   return (
-    <section className="flex flex-col gap-[18px]">
-      <div className="flex flex-wrap items-center justify-between gap-4 max-[900px]:flex-col max-[900px]:items-start">
-        <div className="min-w-0 flex-1">
-          <div className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold tracking-[1.2px] text-[#8baeff]">
-            <SlidersHorizontal size={14} />
-            PERSONALIZATION
+    <section className="flex flex-col gap-6">
+      {/* ========================================
+          APPEARANCE, DISPLAY & IDENTITY COLOR
+         ======================================== */}
+      <div className="flex flex-col gap-[16px]">
+        <div className="flex flex-wrap items-center justify-between gap-4 max-[900px]:flex-col max-[900px]:items-start">
+          <div className="min-w-0 flex-1">
+            <div className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold tracking-[1.2px] text-accent">
+              <Palette size={14} />
+              APPEARANCE &amp; DISPLAY
+            </div>
+            <h2 className="m-0 text-[22px] tracking-[-0.6px]">
+              Interface &amp; Brand Identity
+            </h2>
+            <p className="mt-[7px] mb-0 text-[13px] text-[#8998b2]">
+              Adjust text size, window zoom, spacing density, and AERA&apos;s
+              identity accent color. Changes apply instantly.
+            </p>
           </div>
-          <h2 className="m-0 text-[22px] tracking-[-0.6px]">
-            Response Preferences
-          </h2>
-          <p className="mt-[7px] mb-0 text-[13px] text-[#8998b2]">
-            Tailor Aera&apos;s language, tone, depth, and explanation style
-            across every conversation.
-          </p>
+
+          <button
+            type="button"
+            onClick={handleResetAppearance}
+            className="flex cursor-pointer items-center gap-1.5 rounded-[9px] border border-white/[0.1] bg-white/[0.04] px-3 py-2 text-[11.5px] font-medium text-text-secondary transition-colors hover:border-white/[0.2] hover:bg-white/[0.08] hover:text-text"
+          >
+            <RotateCcw size={13} />
+            Reset default
+          </button>
         </div>
+
+        <article className="relative flex flex-col gap-5 rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-[19px] backdrop-blur-md transition-[border-color,background-color] duration-150 hover:border-[rgba(var(--aera-accent-rgb),0.32)] hover:bg-[rgba(24,37,61,0.92)]">
+          {/* Text Size */}
+          <div>
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 text-[12px] font-semibold text-text">
+                <Type size={14} className="text-accent" />
+                Text size
+              </span>
+              <span className="text-[11px] text-text-muted">
+                Base {FONT_SIZE_PX[appearance.fontSize]}px
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-2 max-[680px]:grid-cols-2">
+              {FONT_SIZE_OPTIONS.map((option) => {
+                const selected = appearance.fontSize === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => updateAppearance({ fontSize: option.id })}
+                    style={
+                      selected
+                        ? {
+                            borderColor: "rgba(var(--aera-accent-rgb), 0.65)",
+                            backgroundColor:
+                              "rgba(var(--aera-accent-rgb), 0.16)",
+                          }
+                        : undefined
+                    }
+                    className={`flex cursor-pointer flex-col items-start rounded-[10px] border px-3 py-2.5 text-left transition-all ${
+                      selected
+                        ? "text-text"
+                        : "border-white/[0.08] bg-white/[0.03] text-text-secondary hover:border-white/[0.18] hover:bg-white/[0.06] hover:text-text"
+                    }`}
+                  >
+                    <span className="text-[12.5px] font-semibold">
+                      {option.label}
+                    </span>
+                    <span className="text-[10.5px] text-text-muted">
+                      {option.sublabel}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Window Zoom */}
+          <div className="border-t border-white/[0.07] pt-4">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-2 text-[12px] font-semibold text-text">
+                <ZoomIn size={14} className="text-accent" />
+                Window zoom
+              </span>
+              <span className="rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10.5px] font-medium text-text-secondary">
+                Shortcuts: ⌘+ / ⌘- / ⌘0
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Zoom out"
+                  disabled={appearance.zoom <= MIN_ZOOM}
+                  onClick={() =>
+                    updateAppearance({
+                      zoom: clampZoom(appearance.zoom - ZOOM_STEP),
+                    })
+                  }
+                  className="grid h-8 w-8 cursor-pointer place-items-center rounded-[8px] border border-white/[0.1] bg-white/[0.04] text-text-secondary transition-colors hover:border-white/[0.2] hover:bg-white/[0.08] hover:text-text disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Minus size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateAppearance({ zoom: 1.0 })}
+                  title="Reset zoom to 100%"
+                  className="h-8 min-w-[62px] cursor-pointer rounded-[8px] border border-white/[0.1] bg-white/[0.04] px-2.5 text-[12px] font-semibold text-text tabular-nums transition-colors hover:border-white/[0.2] hover:bg-white/[0.08]"
+                >
+                  {zoomPercent}%
+                </button>
+                <button
+                  type="button"
+                  aria-label="Zoom in"
+                  disabled={appearance.zoom >= MAX_ZOOM}
+                  onClick={() =>
+                    updateAppearance({
+                      zoom: clampZoom(appearance.zoom + ZOOM_STEP),
+                    })
+                  }
+                  className="grid h-8 w-8 cursor-pointer place-items-center rounded-[8px] border border-white/[0.1] bg-white/[0.04] text-text-secondary transition-colors hover:border-white/[0.2] hover:bg-white/[0.08] hover:text-text disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+
+              <input
+                type="range"
+                aria-label="Window zoom level"
+                min={Math.round(MIN_ZOOM * 100)}
+                max={Math.round(MAX_ZOOM * 100)}
+                step={5}
+                value={zoomPercent}
+                onChange={(e) =>
+                  updateAppearance({ zoom: clampZoom(Number(e.target.value) / 100) })
+                }
+                style={{ accentColor: activeAccent.hex }}
+                className="h-1.5 min-w-[160px] flex-1 cursor-pointer rounded-lg bg-white/[0.12]"
+              />
+            </div>
+          </div>
+
+          {/* Interface Density */}
+          <div className="border-t border-white/[0.07] pt-4">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-text">
+                Interface density
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2 max-[680px]:grid-cols-1">
+              {DENSITY_OPTIONS.map((option) => {
+                const selected = appearance.density === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => updateAppearance({ density: option.id })}
+                    style={
+                      selected
+                        ? {
+                            borderColor: "rgba(var(--aera-accent-rgb), 0.65)",
+                            backgroundColor:
+                              "rgba(var(--aera-accent-rgb), 0.16)",
+                          }
+                        : undefined
+                    }
+                    className={`flex cursor-pointer flex-col items-start rounded-[10px] border px-3 py-2.5 text-left transition-all ${
+                      selected
+                        ? "text-text"
+                        : "border-white/[0.08] bg-white/[0.03] text-text-secondary hover:border-white/[0.18] hover:bg-white/[0.06] hover:text-text"
+                    }`}
+                  >
+                    <span className="text-[12.5px] font-semibold">
+                      {option.label}
+                    </span>
+                    <span className="text-[10.5px] text-text-muted">
+                      {option.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Identity Accent Color */}
+          <div className="border-t border-white/[0.07] pt-4">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-text">
+                Identity accent color
+              </span>
+              <span className="font-mono text-[11px] uppercase text-text-muted">
+                {activeAccent.hex}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {ACCENT_PRESETS.map((preset) => {
+                const selected = appearance.accentId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      updateAppearance({
+                        accentId: preset.id as AccentPresetId,
+                      })
+                    }
+                    title={preset.name}
+                    style={
+                      selected
+                        ? {
+                            borderColor: preset.hex,
+                            backgroundColor: "rgba(255,255,255,0.08)",
+                          }
+                        : undefined
+                    }
+                    className={`flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-[11.5px] font-medium transition-all ${
+                      selected
+                        ? "text-text"
+                        : "border-white/[0.08] bg-white/[0.03] text-text-secondary hover:border-white/[0.18] hover:text-text"
+                    }`}
+                  >
+                    <span
+                      className="grid h-4 w-4 place-items-center rounded-full shadow-sm"
+                      style={{ backgroundColor: preset.hex }}
+                    >
+                      {selected && (
+                        <Check size={10} strokeWidth={3} className="text-[#0a101d]" />
+                      )}
+                    </span>
+                    {preset.name}
+                  </button>
+                );
+              })}
+
+              {/* Custom color picker */}
+              <label
+                style={
+                  appearance.accentId === "custom"
+                    ? {
+                        borderColor: activeAccent.hex,
+                        backgroundColor: "rgba(255,255,255,0.08)",
+                      }
+                    : undefined
+                }
+                className={`relative flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-[11.5px] font-medium transition-all ${
+                  appearance.accentId === "custom"
+                    ? "text-text"
+                    : "border-white/[0.08] bg-white/[0.03] text-text-secondary hover:border-white/[0.18] hover:text-text"
+                }`}
+              >
+                <span
+                  className="grid h-4 w-4 place-items-center rounded-full border border-white/25"
+                  style={{ backgroundColor: appearance.customAccentHex }}
+                >
+                  {appearance.accentId === "custom" && (
+                    <Check size={10} strokeWidth={3} className="text-[#0a101d]" />
+                  )}
+                </span>
+                Custom
+                <input
+                  type="color"
+                  aria-label="Pick custom identity accent color"
+                  value={appearance.customAccentHex}
+                  onChange={(e) =>
+                    updateAppearance({
+                      accentId: "custom",
+                      customAccentHex: e.target.value,
+                    })
+                  }
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                />
+              </label>
+            </div>
+          </div>
+        </article>
       </div>
 
-      <article className="relative rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-[19px] backdrop-blur-md transition-[border-color,background-color] duration-150 focus-within:z-20 hover:border-[rgba(120,157,255,0.35)] hover:bg-[rgba(24,37,61,0.95)]">
-        <div className="grid grid-cols-2 gap-[14px] max-[860px]:grid-cols-1">
-          <div className="min-w-0">
-            <label
-              htmlFor="pref-language"
-              className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
-            >
-              Preferred language
-            </label>
-            <SolidSelect
-              id="pref-language"
-              value={preferences.language}
-              options={[
-                { value: "auto", label: "Auto (match conversation)" },
-                { value: "id", label: "Indonesian" },
-                { value: "en", label: "English" },
-              ]}
-              onChange={(val) =>
-                setPreferences((prev) => ({
-                  ...prev,
-                  language: val as PreferredLanguage,
-                }))
-              }
-            />
-          </div>
-
-          <div className="min-w-0">
-            <label
-              htmlFor="pref-style"
-              className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
-            >
-              Communication style
-            </label>
-            <SolidSelect
-              id="pref-style"
-              value={preferences.communication_style}
-              options={[
-                { value: "casual", label: "Casual" },
-                { value: "balanced", label: "Balanced" },
-                { value: "professional", label: "Professional" },
-              ]}
-              onChange={(val) =>
-                setPreferences((prev) => ({
-                  ...prev,
-                  communication_style: val as CommunicationStyle,
-                }))
-              }
-            />
-          </div>
-
-          <div className="min-w-0">
-            <label
-              htmlFor="pref-detail"
-              className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
-            >
-              Response detail
-            </label>
-            <SolidSelect
-              id="pref-detail"
-              value={preferences.response_detail}
-              options={[
-                { value: "concise", label: "Concise" },
-                { value: "balanced", label: "Balanced" },
-                { value: "detailed", label: "Detailed" },
-              ]}
-              onChange={(val) =>
-                setPreferences((prev) => ({
-                  ...prev,
-                  response_detail: val as ResponseDetail,
-                }))
-              }
-            />
-          </div>
-
-          <div className="min-w-0">
-            <label
-              htmlFor="pref-level"
-              className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
-            >
-              Learning level
-            </label>
-            <SolidSelect
-              id="pref-level"
-              value={preferences.learning_level}
-              options={[
-                { value: "beginner", label: "Beginner" },
-                { value: "intermediate", label: "Intermediate" },
-                { value: "advanced", label: "Advanced" },
-              ]}
-              onChange={(val) =>
-                setPreferences((prev) => ({
-                  ...prev,
-                  learning_level: val as LearningLevel,
-                }))
-              }
-            />
+      {/* ========================================
+          RESPONSE PREFERENCES & ON-DEMAND WEB ACCESS
+         ======================================== */}
+      <div className="flex flex-col gap-[16px] border-t border-white/[0.08] pt-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 max-[900px]:flex-col max-[900px]:items-start">
+          <div className="min-w-0 flex-1">
+            <div className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold tracking-[1.2px] text-accent">
+              <SlidersHorizontal size={14} />
+              PERSONALIZATION &amp; AI CAPABILITIES
+            </div>
+            <h2 className="m-0 text-[22px] tracking-[-0.6px]">
+              Response Preferences
+            </h2>
+            <p className="mt-[7px] mb-0 text-[13px] text-[#8998b2]">
+              Tailor Aera&apos;s language, tone, depth, explanation style, and
+              live internet access across every conversation.
+            </p>
           </div>
         </div>
 
-        <label
-          className="mt-4 flex cursor-pointer items-center justify-between gap-4 rounded-[10px] border border-white/[0.07] bg-white/[0.03] px-[14px] py-[13px] transition-[border-color,background-color] duration-150 hover:border-[rgba(120,157,255,0.28)] hover:bg-white/[0.045]"
-          htmlFor="pref-step-by-step"
-        >
-          <div className="min-w-0">
-            <strong className="block text-[13px] font-medium text-text">
-              Step-by-step explanations
-            </strong>
-            <span className="mt-0.5 block text-[12px] text-text-secondary">
-              Break complex topics and instructions into clear sequential steps.
+        <article className="relative rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-[19px] backdrop-blur-md transition-[border-color,background-color] duration-150 focus-within:z-20 hover:border-[rgba(var(--aera-accent-rgb),0.32)] hover:bg-[rgba(24,37,61,0.95)]">
+          <div className="grid grid-cols-2 gap-[14px] max-[860px]:grid-cols-1">
+            <div className="min-w-0">
+              <label
+                htmlFor="pref-language"
+                className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+              >
+                Preferred language
+              </label>
+              <SolidSelect
+                id="pref-language"
+                value={preferences.language}
+                options={[
+                  { value: "auto", label: "Auto (match conversation)" },
+                  { value: "id", label: "Indonesian" },
+                  { value: "en", label: "English" },
+                ]}
+                onChange={(val) =>
+                  setPreferences((prev) => ({
+                    ...prev,
+                    language: val as PreferredLanguage,
+                  }))
+                }
+              />
+            </div>
+
+            <div className="min-w-0">
+              <label
+                htmlFor="pref-style"
+                className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+              >
+                Communication style
+              </label>
+              <SolidSelect
+                id="pref-style"
+                value={preferences.communication_style}
+                options={[
+                  { value: "casual", label: "Casual" },
+                  { value: "balanced", label: "Balanced" },
+                  { value: "professional", label: "Professional" },
+                ]}
+                onChange={(val) =>
+                  setPreferences((prev) => ({
+                    ...prev,
+                    communication_style: val as CommunicationStyle,
+                  }))
+                }
+              />
+            </div>
+
+            <div className="min-w-0">
+              <label
+                htmlFor="pref-detail"
+                className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+              >
+                Response detail
+              </label>
+              <SolidSelect
+                id="pref-detail"
+                value={preferences.response_detail}
+                options={[
+                  { value: "concise", label: "Concise" },
+                  { value: "balanced", label: "Balanced" },
+                  { value: "detailed", label: "Detailed" },
+                ]}
+                onChange={(val) =>
+                  setPreferences((prev) => ({
+                    ...prev,
+                    response_detail: val as ResponseDetail,
+                  }))
+                }
+              />
+            </div>
+
+            <div className="min-w-0">
+              <label
+                htmlFor="pref-level"
+                className="mb-2 flex items-center gap-[7px] text-[11px] font-semibold text-[#a1aec4]"
+              >
+                Learning level
+              </label>
+              <SolidSelect
+                id="pref-level"
+                value={preferences.learning_level}
+                options={[
+                  { value: "beginner", label: "Beginner" },
+                  { value: "intermediate", label: "Intermediate" },
+                  { value: "advanced", label: "Advanced" },
+                ]}
+                onChange={(val) =>
+                  setPreferences((prev) => ({
+                    ...prev,
+                    learning_level: val as LearningLevel,
+                  }))
+                }
+              />
+            </div>
+          </div>
+
+          <label
+            className="mt-4 flex cursor-pointer items-center justify-between gap-4 rounded-[10px] border border-white/[0.07] bg-white/[0.03] px-[14px] py-[13px] transition-[border-color,background-color] duration-150 hover:border-[rgba(var(--aera-accent-rgb),0.28)] hover:bg-white/[0.045]"
+            htmlFor="pref-step-by-step"
+          >
+            <div className="min-w-0">
+              <strong className="block text-[13px] font-medium text-text">
+                Step-by-step explanations
+              </strong>
+              <span className="mt-0.5 block text-[12px] text-text-secondary">
+                Break complex topics and instructions into clear sequential
+                steps.
+              </span>
+            </div>
+            <span className="relative inline-flex h-[22px] w-10 shrink-0 items-center">
+              <input
+                id="pref-step-by-step"
+                type="checkbox"
+                className="peer absolute inset-0 z-[1] m-0 cursor-pointer opacity-0"
+                checked={preferences.step_by_step}
+                onChange={(event) =>
+                  setPreferences((prev) => ({
+                    ...prev,
+                    step_by_step: event.target.checked,
+                  }))
+                }
+              />
+              <span
+                className="relative h-[22px] w-10 rounded-full border border-white/12 bg-white/[0.14] transition-[background-color,border-color] duration-150 after:absolute after:top-[2px] after:left-[2px] after:h-4 after:w-4 after:rounded-full after:bg-[#e8edf8] after:shadow-[0_1px_4px_rgba(0,0,0,0.35)] after:transition-transform after:duration-150 peer-checked:border-[rgba(var(--aera-accent-rgb),0.65)] peer-checked:bg-accent peer-checked:after:translate-x-[18px] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
+                aria-hidden="true"
+              />
             </span>
+          </label>
+
+          {/* On-Demand Internet Access Toggle */}
+          <label
+            className="mt-3 flex cursor-pointer items-center justify-between gap-4 rounded-[10px] border border-white/[0.07] bg-white/[0.03] px-[14px] py-[13px] transition-[border-color,background-color] duration-150 hover:border-[rgba(var(--aera-accent-rgb),0.28)] hover:bg-white/[0.045]"
+            htmlFor="pref-web-access"
+          >
+            <div className="min-w-0">
+              <strong className="flex items-center gap-2 text-[13px] font-medium text-text">
+                <Globe size={14} className="text-accent" />
+                On-demand internet access
+              </strong>
+              <span className="mt-0.5 block text-[12px] text-text-secondary">
+                Allow AI Chat to search the web and open public URLs when you
+                ask for live information, datasets, or link verification.
+              </span>
+            </div>
+            <span className="relative inline-flex h-[22px] w-10 shrink-0 items-center">
+              <input
+                id="pref-web-access"
+                type="checkbox"
+                disabled={savingWebAccess}
+                className="peer absolute inset-0 z-[1] m-0 cursor-pointer opacity-0"
+                checked={webAccessEnabled}
+                onChange={(event) =>
+                  void handleToggleWebAccess(event.target.checked)
+                }
+              />
+              <span
+                className="relative h-[22px] w-10 rounded-full border border-white/12 bg-white/[0.14] transition-[background-color,border-color] duration-150 after:absolute after:top-[2px] after:left-[2px] after:h-4 after:w-4 after:rounded-full after:bg-[#e8edf8] after:shadow-[0_1px_4px_rgba(0,0,0,0.35)] after:transition-transform after:duration-150 peer-checked:border-[rgba(var(--aera-accent-rgb),0.65)] peer-checked:bg-accent peer-checked:after:translate-x-[18px] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
+                aria-hidden="true"
+              />
+            </span>
+          </label>
+        </article>
+
+        <div className="flex flex-wrap items-center justify-between gap-[14px] pt-1 max-[650px]:flex-col max-[650px]:items-stretch">
+          <div className="flex items-center gap-2 text-[11px] text-[#8998b2]">
+            <ShieldCheck size={16} className="text-accent" />
+            Preferences are stored locally in SQLite and applied to all modes.
           </div>
-          <span className="relative inline-flex h-[22px] w-10 shrink-0 items-center">
-            <input
-              id="pref-step-by-step"
-              type="checkbox"
-              className="peer absolute inset-0 z-[1] m-0 cursor-pointer opacity-0"
-              checked={preferences.step_by_step}
-              onChange={(event) =>
-                setPreferences((prev) => ({
-                  ...prev,
-                  step_by_step: event.target.checked,
-                }))
-              }
-            />
-            <span
-              className="relative h-[22px] w-10 rounded-full border border-white/12 bg-white/[0.14] transition-[background-color,border-color] duration-150 after:absolute after:top-[2px] after:left-[2px] after:h-4 after:w-4 after:rounded-full after:bg-[#e8edf8] after:shadow-[0_1px_4px_rgba(0,0,0,0.35)] after:transition-transform after:duration-150 peer-checked:border-[rgba(130,163,255,0.6)] peer-checked:bg-[#477ff5] peer-checked:after:translate-x-[18px] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
-              aria-hidden="true"
-            />
-          </span>
-        </label>
-      </article>
 
-      <div className="flex flex-wrap items-center justify-between gap-[14px] pt-1 max-[650px]:flex-col max-[650px]:items-stretch">
-        <div className="flex items-center gap-2 text-[11px] text-[#8998b2]">
-          <ShieldCheck size={16} className="text-[#7ea5ff]" />
-          Preferences are stored locally in SQLite and applied to all modes.
+          <button
+            type="button"
+            style={{
+              borderColor: "rgba(var(--aera-accent-rgb), 0.45)",
+              backgroundImage:
+                "linear-gradient(135deg, var(--color-accent), var(--color-accent-hover))",
+            }}
+            className="flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border px-[17px] py-[11px] text-[12px] font-[650] text-[#0b1322] transition-[transform,filter] duration-150 hover:enabled:-translate-y-[1px] hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
+            onClick={() => void handleSave()}
+            disabled={saving}
+          >
+            <Save size={16} />
+            {saving ? "Saving..." : "Save preferences"}
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="flex cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-[17px] py-[11px] text-[12px] font-[650] text-white transition-[transform,filter] duration-150 hover:enabled:-translate-y-[1px] hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
-          onClick={() => void handleSave()}
-          disabled={saving}
-        >
-          <Save size={16} />
-          {saving ? "Saving..." : "Save preferences"}
-        </button>
       </div>
     </section>
   );

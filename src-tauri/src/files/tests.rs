@@ -619,3 +619,110 @@ fn multimodal_provider_transport_sends_native_image_and_pdf_payloads() {
     assert!(gm_raw.contains("\"mimeType\":\"image/png\""));
     assert!(gm_raw.contains("\"mimeType\":\"application/pdf\""));
 }
+
+#[test]
+fn image_generation_apis_parse_openai_gemini_and_imagen_and_persist_valid_png() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use crate::files::image_gen;
+
+    fn spawn_json_server(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = vec![0u8; 32768];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    let png_b64 = adapters::encode_base64(&minimal_png_bytes());
+    let client = reqwest::Client::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. OpenAI-compatible /images/generations (b64_json)
+    let oa_url = spawn_json_server(format!(
+        r#"{{"data":[{{"b64_json":"{png_b64}","revised_prompt":"A sleek mountain at night"}}]}}"#
+    ));
+    let oa_img = rt
+        .block_on(image_gen::call_openai_compatible_image_api(
+            &client,
+            &oa_url,
+            "sk-test",
+            "gpt-image-1",
+            "mountain at night",
+            Some("16:9"),
+        ))
+        .unwrap();
+    assert_eq!(oa_img.extension, "png");
+    assert_eq!(oa_img.bytes, minimal_png_bytes());
+    assert_eq!(
+        oa_img.revised_prompt.as_deref(),
+        Some("A sleek mountain at night")
+    );
+
+    // 2. Gemini native image generation (generateContent inlineData)
+    let gm_url = spawn_json_server(format!(
+        r#"{{"candidates":[{{"content":{{"parts":[{{"inlineData":{{"mimeType":"image/png","data":"{png_b64}"}}}}]}}}}]}}"#
+    ));
+    let gm_img = rt
+        .block_on(image_gen::call_gemini_image_api(
+            &client,
+            &gm_url,
+            "AIza-test",
+            "gemini-2.0-flash-exp-image-generation",
+            "neon skyline",
+            Some("1:1"),
+        ))
+        .unwrap();
+    assert_eq!(gm_img.extension, "png");
+    assert_eq!(gm_img.bytes, minimal_png_bytes());
+
+    // 3. Gemini Imagen (:predict)
+    let im_url = spawn_json_server(format!(
+        r#"{{"predictions":[{{"bytesBase64Encoded":"{png_b64}","mimeType":"image/png"}}]}}"#
+    ));
+    let im_img = rt
+        .block_on(image_gen::call_gemini_image_api(
+            &client,
+            &im_url,
+            "AIza-test",
+            "imagen-3.0-generate-002",
+            "futuristic logo",
+            Some("16:9"),
+        ))
+        .unwrap();
+    assert_eq!(im_img.extension, "png");
+
+    // 4. Persisting generated PNG validates signature & records dimensions
+    let dir = temp_test_dir("imggen");
+    let db = Database::new(&dir.join("test.db")).unwrap();
+    let stored = storage::store_generated_file(
+        &db,
+        &dir,
+        "mountain-night.png",
+        &oa_img.extension,
+        &oa_img.bytes,
+        None,
+        None,
+        Some("Generated via openai (gpt-image-1)".to_string()),
+    )
+    .unwrap();
+    assert_eq!(stored.category, "image");
+    assert_eq!(stored.extension, "png");
+    assert_eq!(stored.image_width, Some(1));
+    assert_eq!(stored.image_height, Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}

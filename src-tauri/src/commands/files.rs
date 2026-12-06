@@ -1,13 +1,21 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::State;
 
+use crate::ai::gateway::AIGateway;
 use crate::database::repositories::files::{
     self as repo, ConversationFileEntry, FileFilter, FileRecord,
 };
-use crate::files::{adapters, storage, tools};
+use crate::files::{
+    adapters,
+    image_gen::{self, ImageGenerationOutcome, ImageGenerationSpec},
+    security::MAX_UPLOAD_BYTES,
+    storage, tools,
+};
 use crate::productivity::tools::{ToolCallRequest, ToolDefinition, ToolExecutionResult};
+use crate::security::EncryptedVaultStore;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +61,60 @@ pub fn upload_file_attachment(
         &bytes,
         payload.conversation_id.as_deref(),
         payload.message_id.as_deref(),
+    )?;
+
+    Ok(UploadFileResponse {
+        file: stored.record,
+        deduplicated: stored.deduplicated,
+    })
+}
+
+#[tauri::command]
+pub fn upload_file_from_path(
+    file_path: String,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<UploadFileResponse, String> {
+    let path = PathBuf::from(file_path.trim());
+    if path.as_os_str().is_empty() {
+        return Err("File path cannot be empty.".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Invalid file path containing parent traversal.".to_string());
+    }
+    let metadata = std::fs::metadata(&path)
+        .map_err(|e| format!("Cannot access file '{}': {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(
+            "Folders cannot be attached directly. Please drop individual files.".to_string(),
+        );
+    }
+    if metadata.len() as usize > MAX_UPLOAD_BYTES {
+        let max_mb = MAX_UPLOAD_BYTES / (1024 * 1024);
+        return Err(format!(
+            "File exceeds the maximum allowed size of {max_mb} MB."
+        ));
+    }
+
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid file name.".to_string())?;
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("Failed reading file '{filename}': {e}"))?;
+
+    let stored = storage::store_uploaded_file(
+        &state.database,
+        &state.app_data_dir,
+        filename,
+        None,
+        &bytes,
+        conversation_id.as_deref(),
+        message_id.as_deref(),
     )?;
 
     Ok(UploadFileResponse {
@@ -222,4 +284,25 @@ pub fn execute_file_tool_command(
     };
     let (res, _) = tools::execute_file_tool(&state.database, &state.app_data_dir, &request, &ctx);
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn generate_image_file(
+    spec: ImageGenerationSpec,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    state: State<'_, AppState>,
+    gateway: State<'_, Arc<AIGateway>>,
+) -> Result<ImageGenerationOutcome, String> {
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    image_gen::generate_and_store_image(
+        &state.database,
+        &state.app_data_dir,
+        gateway.http_client(),
+        &store,
+        &spec,
+        conversation_id.as_deref(),
+        message_id.as_deref(),
+    )
+    .await
 }
