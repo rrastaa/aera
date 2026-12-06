@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Brain,
   Check,
   Globe,
   KeyRound,
@@ -53,6 +54,7 @@ import {
 } from "../services/settings";
 
 const WEB_ACCESS_SETTING_KEY = "ai.web_access_enabled";
+const ALWAYS_RECALL_MEMORY_KEY = "ai.always_recall_memory";
 
 const FONT_SIZE_OPTIONS: {
   id: FontSizePreset;
@@ -85,6 +87,8 @@ export default function PreferencesSettings() {
   );
   const [webAccessEnabled, setWebAccessEnabled] = useState(true);
   const [savingWebAccess, setSavingWebAccess] = useState(false);
+  const [alwaysRecallMemory, setAlwaysRecallMemory] = useState(true);
+  const [savingAlwaysRecall, setSavingAlwaysRecall] = useState(false);
   const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfigStatus>({
     provider: "auto",
     has_tavily_key: false,
@@ -105,15 +109,26 @@ export default function PreferencesSettings() {
 
     async function load() {
       try {
-        const [saved, webSetting, searchCfg] = await Promise.all([
+        const [saved, webSetting, memoryRecallSetting, searchCfg] = await Promise.all([
           getUserPreferences(),
           getAppSetting(WEB_ACCESS_SETTING_KEY).catch(() => null),
+          getAppSetting(ALWAYS_RECALL_MEMORY_KEY).catch(() => null),
           getWebSearchConfig().catch(() => null),
         ]);
         if (!cancelled) {
           setPreferences(saved);
           if (searchCfg) {
             setWebSearchConfig(searchCfg);
+          }
+          if (memoryRecallSetting !== null) {
+            const normalizedMem = memoryRecallSetting.trim().toLowerCase();
+            setAlwaysRecallMemory(
+              normalizedMem !== "false" &&
+                normalizedMem !== "0" &&
+                normalizedMem !== "off",
+            );
+          } else {
+            setAlwaysRecallMemory(true);
           }
           if (webSetting !== null) {
             const normalized = webSetting.trim().toLowerCase();
@@ -170,6 +185,25 @@ export default function PreferencesSettings() {
     const reset = saveAndApplyAppearance(DEFAULT_APPEARANCE, true);
     setAppearance(reset);
     emitToast("Appearance reset to AERA default.", "info");
+  }
+
+  async function handleToggleAlwaysRecallMemory(enabled: boolean) {
+    setAlwaysRecallMemory(enabled);
+    setSavingAlwaysRecall(true);
+    try {
+      await setAppSetting(ALWAYS_RECALL_MEMORY_KEY, enabled ? "true" : "false");
+      emitToast(
+        enabled
+          ? "Always-on memory recall enabled for every AI response."
+          : "Switched to keyword-relevant memory recall only.",
+        "success",
+      );
+    } catch (error) {
+      setAlwaysRecallMemory(!enabled);
+      emitToast(`Failed to update memory recall setting: ${String(error)}`, "error");
+    } finally {
+      setSavingAlwaysRecall(false);
+    }
   }
 
   async function handleToggleWebAccess(enabled: boolean) {
@@ -670,6 +704,40 @@ export default function PreferencesSettings() {
                     ...prev,
                     step_by_step: event.target.checked,
                   }))
+                }
+              />
+              <span
+                className="relative h-[22px] w-10 rounded-full border border-white/12 bg-white/[0.14] transition-[background-color,border-color] duration-150 after:absolute after:top-[2px] after:left-[2px] after:h-4 after:w-4 after:rounded-full after:bg-[#e8edf8] after:shadow-[0_1px_4px_rgba(0,0,0,0.35)] after:transition-transform after:duration-150 peer-checked:border-[rgba(var(--aera-accent-rgb),0.65)] peer-checked:bg-accent peer-checked:after:translate-x-[18px] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
+                aria-hidden="true"
+              />
+            </span>
+          </label>
+
+          {/* Always Recall Memory on Every Response Toggle */}
+          <label
+            className="mt-3 flex cursor-pointer items-center justify-between gap-4 rounded-[10px] border border-white/[0.07] bg-white/[0.03] px-[14px] py-[13px] transition-[border-color,background-color] duration-150 hover:border-[rgba(var(--aera-accent-rgb),0.28)] hover:bg-white/[0.045]"
+            htmlFor="pref-always-recall-memory"
+          >
+            <div className="min-w-0">
+              <strong className="flex items-center gap-2 text-[13px] font-medium text-text">
+                <Brain size={14} className="text-accent" />
+                Always recall memories on every response
+              </strong>
+              <span className="mt-0.5 block text-[12px] text-text-secondary">
+                Pass every AI reply through your saved Memory first (prioritizing
+                the most relevant items, then your core personal memories) so
+                AERA consistently remembers your context.
+              </span>
+            </div>
+            <span className="relative inline-flex h-[22px] w-10 shrink-0 items-center">
+              <input
+                id="pref-always-recall-memory"
+                type="checkbox"
+                disabled={savingAlwaysRecall}
+                className="peer absolute inset-0 z-[1] m-0 cursor-pointer opacity-0"
+                checked={alwaysRecallMemory}
+                onChange={(event) =>
+                  void handleToggleAlwaysRecallMemory(event.target.checked)
                 }
               />
               <span

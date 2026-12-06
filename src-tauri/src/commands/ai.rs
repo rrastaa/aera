@@ -139,18 +139,9 @@ fn build_request_messages(
         .map(|msg| msg.content.as_str())
         .unwrap_or("");
 
-    let mut relevant_memories =
-        ai_memory::retrieve_relevant_memories(database, latest_user_query, 5)?;
-
-    // Sertakan nama user terkonfirmasi (jika ada) agar AERA selalu dapat menyapa user secara natural
-    if let Some(name_memory) = ai_memory::retrieve_confirmed_user_name(database)? {
-        if !relevant_memories.iter().any(|m| m.id == name_memory.id) {
-            if relevant_memories.len() >= 5 {
-                relevant_memories.pop();
-            }
-            relevant_memories.insert(0, name_memory);
-        }
-    }
+    let always_recall = ai_memory::is_always_recall_memory_enabled(database);
+    let relevant_memories =
+        ai_memory::retrieve_memories_for_turn(database, latest_user_query, always_recall)?;
 
     let mut built =
         identity::with_system_context(history.clone(), &user_preferences, &relevant_memories);
@@ -2238,6 +2229,32 @@ mod tests {
         )
         .unwrap();
 
+        // Default mode (always_recall = true): semua memori aktif ikut terbawa dengan memori relevan di urutan atas
+        let always_on_messages = build_request_messages(&db, &conv.id).unwrap();
+        assert_eq!(always_on_messages.len(), 2);
+        assert_eq!(always_on_messages[0].role, "system");
+        assert!(
+            always_on_messages[0]
+                .content
+                .contains("Retrieved Personal Memories:")
+        );
+        let rust_pos = always_on_messages[0]
+            .content
+            .find("User is building Aera in Rust")
+            .expect("relevant memory included");
+        let espresso_pos = always_on_messages[0]
+            .content
+            .find("User likes espresso in the morning")
+            .expect("core memory also recalled when always_recall is enabled");
+        assert!(rust_pos < espresso_pos);
+
+        // Saat always_recall dinonaktifkan, hanya memori yang relevan secara kata kunci yang disertakan
+        crate::database::repositories::settings::set(
+            &db,
+            ai_memory::ALWAYS_RECALL_MEMORY_SETTING_KEY,
+            "false",
+        )
+        .unwrap();
         let messages = build_request_messages(&db, &conv.id).unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, "system");

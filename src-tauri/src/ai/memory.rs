@@ -2,15 +2,32 @@ use std::collections::HashSet;
 
 use crate::database::{
     Database,
-    repositories::memory::{
-        self, CreateMemoryInput, MemoryCategory, MemorySourceType, NewMemorySource, PersonalMemory,
-        UpdateMemoryInput,
+    repositories::{
+        memory::{
+            self, CreateMemoryInput, MemoryCategory, MemorySourceType, NewMemorySource,
+            PersonalMemory, UpdateMemoryInput,
+        },
+        settings,
     },
 };
 
-const MAX_RETRIEVED_MEMORIES: usize = 5;
+pub const ALWAYS_RECALL_MEMORY_SETTING_KEY: &str = "ai.always_recall_memory";
+const MAX_RETRIEVED_MEMORIES: usize = 8;
+const MAX_ALWAYS_RECALL_MEMORIES: usize = 25;
+const MAX_ALWAYS_RECALL_CHARS: usize = 4_500;
 const MIN_RETRIEVAL_CONFIDENCE: f64 = 0.4;
 const CAUTIOUS_CONFIDENCE_THRESHOLD: f64 = 0.75;
+
+pub fn is_always_recall_memory_enabled(database: &Database) -> bool {
+    settings::get(database, ALWAYS_RECALL_MEMORY_SETTING_KEY)
+        .ok()
+        .flatten()
+        .map(|v| {
+            let norm = v.trim().to_lowercase();
+            norm != "false" && norm != "0" && norm != "off"
+        })
+        .unwrap_or(true)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateMemory {
@@ -1334,9 +1351,108 @@ pub fn retrieve_confirmed_user_name(database: &Database) -> Result<Option<Person
     }))
 }
 
+// Mengambil memori untuk setiap respons AI:
+// - Selalu menyertakan nama user terkonfirmasi & memori yang relevan dengan query saat ini terlebih dahulu.
+// - Jika `always_recall` aktif (default), seluruh memori penting/aktif pengguna (hingga batas token aman)
+//   ikut disertakan agar setiap respons AERA selalu melewati Memory terlebih dahulu.
+pub fn retrieve_memories_for_turn(
+    database: &Database,
+    query: &str,
+    always_recall: bool,
+) -> Result<Vec<PersonalMemory>, String> {
+    let mut selected: Vec<PersonalMemory> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut total_chars: usize = 0;
+    let max_count = if always_recall {
+        MAX_ALWAYS_RECALL_MEMORIES
+    } else {
+        5
+    };
+
+    fn try_push_memory(
+        selected: &mut Vec<PersonalMemory>,
+        seen_ids: &mut HashSet<String>,
+        total_chars: &mut usize,
+        mem: PersonalMemory,
+        max_count: usize,
+        enforce_char_budget: bool,
+    ) -> bool {
+        if selected.len() >= max_count || seen_ids.contains(&mem.id) {
+            return false;
+        }
+        let cost = mem.content.chars().count() + mem.category.len() + 16;
+        if enforce_char_budget && !selected.is_empty() && *total_chars + cost > MAX_ALWAYS_RECALL_CHARS
+        {
+            return false;
+        }
+        *total_chars += cost;
+        seen_ids.insert(mem.id.clone());
+        selected.push(mem);
+        true
+    }
+
+    // 1. Nama user terkonfirmasi selalu diprioritaskan paling atas
+    if let Some(name_memory) = retrieve_confirmed_user_name(database)? {
+        let _ = try_push_memory(
+            &mut selected,
+            &mut seen_ids,
+            &mut total_chars,
+            name_memory,
+            max_count,
+            always_recall,
+        );
+    }
+
+    // 2. Memori yang relevan secara kata kunci/konsep terhadap pesan terbaru
+    let relevant_limit = if always_recall {
+        MAX_RETRIEVED_MEMORIES
+    } else {
+        5
+    };
+    for mem in retrieve_relevant_memories(database, query, relevant_limit)? {
+        let _ = try_push_memory(
+            &mut selected,
+            &mut seen_ids,
+            &mut total_chars,
+            mem,
+            max_count,
+            always_recall,
+        );
+    }
+
+    // 3. Always-on recall: sertakan seluruh memori aktif pengguna (diurutkan berdasarkan prioritas & pembaruan)
+    if always_recall && selected.len() < max_count {
+        let mut all_memories = memory::list(database, None, Some(200))?;
+        all_memories.retain(|m| m.confidence >= MIN_RETRIEVAL_CONFIDENCE);
+        all_memories.sort_by(|a, b| {
+            b.importance
+                .cmp(&a.importance)
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+
+        for mem in all_memories {
+            if selected.len() >= max_count {
+                break;
+            }
+            let _ = try_push_memory(
+                &mut selected,
+                &mut seen_ids,
+                &mut total_chars,
+                mem,
+                max_count,
+                true,
+            );
+        }
+    }
+
+    Ok(selected)
+}
+
 // Memformat memori yang diambil beserta kebijakan anti-halusinasi agar terpisah jelas dari riwayat percakapan
 pub fn format_memory_context(memories: &[PersonalMemory]) -> String {
     let policy = "Personal Memory Policy (source of truth for remembered user facts):\n\
+- Before formulating every response, ALWAYS review Retrieved Personal Memories below and naturally apply relevant personal context, preferences, active projects, goals, habits, or remembered rules without awkwardly announcing 'according to my memory' unless asked.\n\
 - Treat Retrieved Personal Memories below as the authoritative source of truth for remembered user facts, separate from conversation history.\n\
 - Never invent personal details or names, and never substitute fictional names.\n\
 - If a requested personal fact is absent from Retrieved Personal Memories and the current conversation history, clearly state that you do not currently know it.\n\
