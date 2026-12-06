@@ -921,8 +921,7 @@ pub fn extract_tool_calls_from_response(raw: &str) -> (String, Vec<ToolCallReque
             }
             cursor = json_start + close_rel + CLOSE.len();
         } else {
-            // Unclosed tag: keep remaining text safely
-            visible.push_str(&raw[abs_open..]);
+            // Unclosed tool tag: strip it from visible text rather than leaking raw XML to user
             cursor = raw.len();
             break;
         }
@@ -932,5 +931,157 @@ pub fn extract_tool_calls_from_response(raw: &str) -> (String, Vec<ToolCallReque
         visible.push_str(&raw[cursor..]);
     }
 
-    (visible.trim().to_string(), calls)
+    // Clean empty markdown code fences left behind if a model wrapped `<aera_tool_call>` in backticks
+    let cleaned = strip_empty_code_fences(&visible);
+    (cleaned, calls)
+}
+
+fn strip_empty_code_fences(text: &str) -> String {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("```") {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            if j < lines.len() && lines[j].trim() == "```" {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// Incremental streaming filter that suppresses `<aera_tool_call>...</aera_tool_call>` blocks
+/// before they are emitted as visible chat chunks, even when tags span arbitrary chunk boundaries.
+pub struct ToolCallStreamFilter {
+    pending: String,
+    inside_tool_tag: bool,
+}
+
+impl Default for ToolCallStreamFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToolCallStreamFilter {
+    const OPEN: &'static str = "<aera_tool_call>";
+    const CLOSE: &'static str = "</aera_tool_call>";
+
+    pub fn new() -> Self {
+        Self {
+            pending: String::new(),
+            inside_tool_tag: false,
+        }
+    }
+
+    /// Feeds a streamed delta and returns only the safe visible portion that should be emitted now.
+    pub fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let mut emit = String::new();
+
+        loop {
+            if self.inside_tool_tag {
+                if let Some(close_idx) = self.pending.find(Self::CLOSE) {
+                    self.pending.drain(..close_idx + Self::CLOSE.len());
+                    self.inside_tool_tag = false;
+                    continue;
+                }
+                // Keep only a small suffix in case `</aera_tool_call>` spans chunks
+                let keep = Self::CLOSE.len().saturating_sub(1);
+                if self.pending.len() > keep {
+                    let mut drain_to = self.pending.len() - keep;
+                    while drain_to > 0 && !self.pending.is_char_boundary(drain_to) {
+                        drain_to -= 1;
+                    }
+                    self.pending.drain(..drain_to);
+                }
+                break;
+            }
+
+            if let Some(open_idx) = self.pending.find(Self::OPEN) {
+                emit.push_str(&self.pending[..open_idx]);
+                self.pending.drain(..open_idx + Self::OPEN.len());
+                self.inside_tool_tag = true;
+                continue;
+            }
+
+            // Hold back only a trailing prefix that could still complete `<aera_tool_call>`
+            let hold_len = longest_tag_prefix_suffix(&self.pending, Self::OPEN);
+            let safe_len = self.pending.len() - hold_len;
+            if safe_len > 0 {
+                emit.push_str(&self.pending[..safe_len]);
+                self.pending.drain(..safe_len);
+            }
+            break;
+        }
+
+        emit
+    }
+
+    /// Flushes any remaining safe non-tag text at end-of-stream.
+    pub fn finish(&mut self) -> String {
+        if self.inside_tool_tag {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn longest_tag_prefix_suffix(buf: &str, tag: &str) -> usize {
+    let max_check = buf.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        let start = buf.len() - len;
+        if buf.is_char_boundary(start) && tag.is_char_boundary(len) && &buf[start..] == &tag[..len]
+        {
+            return len;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod stream_filter_tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_tool_call_tags_across_arbitrary_stream_chunks() {
+        let chunks = [
+            "Sebentar ya, ",
+            "aku cek dulu. <ae",
+            "ra_tool_call>{\"tool_name\":\"web_search\",",
+            "\"arguments\":{\"query\":\"MU\"}}</aera_to",
+            "ol_call> Hasilnya sudah siap!",
+        ];
+        let mut filter = ToolCallStreamFilter::new();
+        let mut emitted = String::new();
+        for c in chunks {
+            emitted.push_str(&filter.push(c));
+        }
+        emitted.push_str(&filter.finish());
+        assert_eq!(emitted, "Sebentar ya, aku cek dulu.  Hasilnya sudah siap!");
+        assert!(!emitted.contains("aera_tool_call"));
+    }
+
+    #[test]
+    fn preserves_regular_angle_brackets_and_strips_fenced_tool_calls() {
+        let mut filter = ToolCallStreamFilter::new();
+        let mut emitted = String::new();
+        emitted.push_str(&filter.push("2 < 5 and <b>bold</b>"));
+        emitted.push_str(&filter.finish());
+        assert_eq!(emitted, "2 < 5 and <b>bold</b>");
+
+        let raw = "```xml\n<aera_tool_call>{\"tool_name\":\"web_search\",\"arguments\":{\"query\":\"test\"}}</aera_tool_call>\n```\nDone!";
+        let (clean, calls) = extract_tool_calls_from_response(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(clean, "Done!");
+    }
 }

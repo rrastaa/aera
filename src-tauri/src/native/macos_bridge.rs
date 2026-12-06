@@ -70,6 +70,16 @@ mod ffi {
         fn aera_un_request_auth() -> *mut c_char;
         fn aera_un_schedule_notification(payload: *const c_char) -> *mut c_char;
         fn aera_un_cancel_notification(id: *const c_char) -> *mut c_char;
+        fn aera_ek_start_change_observer() -> bool;
+        fn aera_ek_change_generation() -> u64;
+    }
+
+    pub fn ek_start_change_observer() -> bool {
+        unsafe { aera_ek_start_change_observer() }
+    }
+
+    pub fn ek_change_generation() -> u64 {
+        unsafe { aera_ek_change_generation() }
     }
 
     fn take_json(ptr: *mut c_char) -> Result<serde_json::Value, String> {
@@ -458,5 +468,27 @@ pub fn cancel_native_notification(identifier: &str) -> Result<(), String> {
     {
         let _ = identifier;
         Ok(())
+    }
+}
+
+pub fn start_eventkit_change_observer() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::ek_start_change_observer()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn eventkit_change_generation() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::ek_change_generation()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
     }
 }

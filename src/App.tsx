@@ -36,8 +36,16 @@ import {
   saveAndApplyAppearance,
   ZOOM_STEP,
 } from "./services/appearance";
-import { getProductivityInsights, type ProductivityInsights } from "./services/productivity";
-import { subscribeProductivityUpdated } from "./services/productivityEvents";
+import {
+  getProductivityInsights,
+  syncAllConnectedProviders,
+  type AutoSyncSummary,
+  type ProductivityInsights,
+} from "./services/productivity";
+import {
+  emitProductivityUpdated,
+  subscribeProductivityUpdated,
+} from "./services/productivityEvents";
 import { usePersistentState } from "./services/uiPreferences";
 
 // Service untuk mengelola percakapan
@@ -343,6 +351,18 @@ useEffect(() => {
     let unlistenNavigate: (() => void) | undefined;
     let unlistenRequest: (() => void) | undefined;
     let unlistenFullscreen: (() => void) | undefined;
+    let unlistenProductivitySynced: (() => void) | undefined;
+
+    const handleWindowFocus = () => {
+      void syncAllConnectedProviders("focus", false).catch(() => {});
+    };
+
+    const handleWindowOnline = () => {
+      void syncAllConnectedProviders("online", false).catch(() => {});
+    };
+
+    window.addEventListener("focus", handleWindowFocus);
+    window.addEventListener("online", handleWindowOnline);
 
     async function setupSync() {
       try {
@@ -367,14 +387,28 @@ useEffect(() => {
           setIsFullscreen(Boolean(event.payload));
         },
       );
+
+      unlistenProductivitySynced = await listen<AutoSyncSummary>(
+        "aera:productivity-synced",
+        (event) => {
+          const domains =
+            event.payload?.domains && event.payload.domains.length > 0
+              ? event.payload.domains
+              : ["tasks", "calendar", "insights"];
+          emitProductivityUpdated(domains);
+        },
+      );
     }
 
     void setupSync();
 
     return () => {
+      window.removeEventListener("focus", handleWindowFocus);
+      window.removeEventListener("online", handleWindowOnline);
       if (unlistenNavigate) unlistenNavigate();
       if (unlistenRequest) unlistenRequest();
       if (unlistenFullscreen) unlistenFullscreen();
+      if (unlistenProductivitySynced) unlistenProductivitySynced();
     };
   }, []);
 

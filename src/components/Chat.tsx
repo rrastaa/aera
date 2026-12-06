@@ -83,6 +83,16 @@ const responseModes = [
   { id: "deep", label: "Deep", icon: Brain },
 ] as const;
 
+// Hapus tag internal <aera_tool_call>...</aera_tool_call> (termasuk tag parsial saat streaming)
+function stripToolCallTags(text: string): string {
+  if (!text || !text.includes("<aera_tool_call")) return text;
+  const cleaned = text
+    .replace(/```[a-zA-Z0-9_-]*\s*<aera_tool_call>[\s\S]*?<\/aera_tool_call>\s*```/g, "")
+    .replace(/<aera_tool_call>[\s\S]*?<\/aera_tool_call>/g, "")
+    .replace(/<aera_tool_call[\s\S]*$/g, "");
+  return cleaned.trim();
+}
+
 // Tipe data untuk setiap pesan di UI
 interface ChatMessage {
   id: string;
@@ -590,9 +600,10 @@ export default function Chat({
 
     const pushDisplayedContent = (visibleText: string) => {
       if (activeConversationRef.current !== targetConversationId) return;
+      const cleanVisible = stripToolCallTags(visibleText);
       setMessages((previous) =>
         previous.map((msg) =>
-          msg.id === placeholderId ? { ...msg, content: visibleText } : msg,
+          msg.id === placeholderId ? { ...msg, content: cleanVisible } : msg,
         ),
       );
     };
@@ -726,13 +737,26 @@ export default function Chat({
 
       if (activeConversationRef.current !== targetConversationId) return;
 
+      const cleanFinalContent = stripToolCallTags(response.content);
+      const cleanAccumulated = stripToolCallTags(accumulatedContent);
+      // Jika AI menjalankan tool (mis. web_search / generate_image), hasil akhir menggantikan teks sementara
+      if (cleanFinalContent && cleanFinalContent !== cleanAccumulated) {
+        accumulatedContent = cleanFinalContent;
+        if (!cleanFinalContent.startsWith(cleanAccumulated.slice(0, revealedLength))) {
+          revealedLength = 0;
+        } else {
+          revealedLength = Math.min(revealedLength, cleanFinalContent.length);
+        }
+        ensureRevealLoop();
+      }
+
       await waitUntilRevealDrained();
       if (activeConversationRef.current !== targetConversationId) return;
 
       const savedAssistantMessage = await createMessage(
         targetConversationId,
         "assistant",
-        response.content,
+        cleanFinalContent,
         response.model,
         targetMode,
       );
@@ -775,12 +799,13 @@ export default function Chat({
       if (activeConversationRef.current !== targetConversationId) return;
 
       // Jika stream dibatalkan setelah menerima sebagian teks, simpan teks parsial sekali saja
-      if (cancelledStreamRef.current && accumulatedContent.trim().length > 0) {
+      const cleanPartial = stripToolCallTags(accumulatedContent);
+      if (cancelledStreamRef.current && cleanPartial.trim().length > 0) {
         try {
           const savedPartial = await createMessage(
             targetConversationId,
             "assistant",
-            accumulatedContent,
+            cleanPartial,
             null,
             targetMode,
           );
@@ -1423,7 +1448,7 @@ export default function Chat({
                       >
                         {message.role === "assistant" ? (
                           <MarkdownMessage
-                            content={message.content}
+                            content={stripToolCallTags(message.content)}
                             onSelectOptions={handleSelectOptions}
                           />
                         ) : (

@@ -323,6 +323,46 @@ pub fn save_apple_reminders_sync_config(
 }
 
 #[tauri::command]
+pub fn get_auto_sync_config(state: State<'_, AppState>) -> sync::AutoSyncConfig {
+    sync::load_auto_sync_config(&state.database)
+}
+
+#[tauri::command]
+pub fn save_auto_sync_config(
+    config: sync::AutoSyncConfig,
+    state: State<'_, AppState>,
+) -> Result<sync::AutoSyncConfig, String> {
+    sync::save_auto_sync_config(&state.database, &config)
+}
+
+#[tauri::command]
+pub async fn sync_all_connected_providers(
+    reason: Option<String>,
+    force: Option<bool>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+    coordinator: State<'_, Arc<sync::AutoSyncCoordinator>>,
+) -> Result<sync::AutoSyncSummary, String> {
+    use tauri::Emitter;
+    let vault = EncryptedVaultStore::new(&state.app_data_dir);
+    let summary = coordinator
+        .sync_all_connected(
+            &state.database,
+            ai_gateway.http_client(),
+            &vault,
+            reason.as_deref().unwrap_or("manual"),
+            force.unwrap_or(false),
+            false,
+        )
+        .await?;
+    if summary.ran && (!summary.domains.is_empty() || force.unwrap_or(false)) {
+        let _ = app.emit("aera:productivity-synced", &summary);
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
 pub fn get_google_oauth_client_status(
     state: State<'_, AppState>,
 ) -> Result<google_calendar::GoogleOAuthClientStatus, String> {

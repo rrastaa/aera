@@ -4,6 +4,37 @@ import UserNotifications
 
 // Shared EventKit store for Calendar and Reminders
 private let sharedEventStore = EKEventStore()
+private let ekChangeLock = NSLock()
+private var ekChangeObserverInstalled = false
+private var ekChangeGeneration: UInt64 = 0
+private var ekChangeObserverToken: NSObjectProtocol?
+
+@_cdecl("aera_ek_start_change_observer")
+public func aera_ek_start_change_observer() -> Bool {
+    ekChangeLock.lock()
+    defer { ekChangeLock.unlock() }
+    if ekChangeObserverInstalled {
+        return true
+    }
+    ekChangeObserverToken = NotificationCenter.default.addObserver(
+        forName: .EKEventStoreChanged,
+        object: sharedEventStore,
+        queue: nil
+    ) { _ in
+        ekChangeLock.lock()
+        ekChangeGeneration &+= 1
+        ekChangeLock.unlock()
+    }
+    ekChangeObserverInstalled = true
+    return true
+}
+
+@_cdecl("aera_ek_change_generation")
+public func aera_ek_change_generation() -> UInt64 {
+    ekChangeLock.lock()
+    defer { ekChangeLock.unlock() }
+    return ekChangeGeneration
+}
 
 private let isoFormatter: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()

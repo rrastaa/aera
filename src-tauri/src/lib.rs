@@ -412,7 +412,102 @@ pub fn run() {
             });
 
             let ai_gateway = Arc::new(AIGateway::new());
-            app.manage(ai_gateway);
+            app.manage(ai_gateway.clone());
+
+            let auto_sync_coordinator = Arc::new(productivity::sync::AutoSyncCoordinator::new());
+            app.manage(auto_sync_coordinator.clone());
+
+            // Aktifkan listener EventKit real-time (macOS) & jalankan background auto-sync worker
+            let _ = native::macos_bridge::start_eventkit_change_observer();
+            let sync_handle = app.handle().clone();
+            let sync_gateway = ai_gateway.clone();
+            let sync_coordinator = auto_sync_coordinator.clone();
+            tauri::async_runtime::spawn(async move {
+                // Tunggu sebentar setelah startup agar window tampil mulus terlebih dahulu
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+                let mut last_ek_gen = native::macos_bridge::eventkit_change_generation();
+                let mut last_periodic_run = std::time::Instant::now();
+
+                // Initial sync saat aplikasi baru dibuka
+                {
+                    let state = sync_handle.state::<AppState>();
+                    let vault = security::EncryptedVaultStore::new(&state.app_data_dir);
+                    if let Ok(summary) = sync_coordinator
+                        .sync_all_connected(
+                            &state.database,
+                            sync_gateway.http_client(),
+                            &vault,
+                            "startup",
+                            false,
+                            false,
+                        )
+                        .await
+                    {
+                        last_ek_gen = native::macos_bridge::eventkit_change_generation();
+                        if summary.ran && !summary.domains.is_empty() {
+                            let _ = sync_handle.emit("aera:productivity-synced", &summary);
+                        }
+                    }
+                }
+
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+                    let state = sync_handle.state::<AppState>();
+                    let cfg = productivity::sync::load_auto_sync_config(&state.database);
+                    if !cfg.enabled {
+                        last_ek_gen = native::macos_bridge::eventkit_change_generation();
+                        continue;
+                    }
+
+                    let current_ek_gen = native::macos_bridge::eventkit_change_generation();
+                    let ek_changed = current_ek_gen != last_ek_gen;
+                    let periodic_due =
+                        last_periodic_run.elapsed().as_secs() >= cfg.interval_seconds;
+
+                    if !ek_changed && !periodic_due {
+                        continue;
+                    }
+
+                    // Debounce singkat saat EventKit berubah (mis. batch iCloud sync dari iPhone)
+                    if ek_changed && !periodic_due {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
+
+                    let vault = security::EncryptedVaultStore::new(&state.app_data_dir);
+                    let only_apple = ek_changed && !periodic_due;
+                    let reason = if periodic_due {
+                        "periodic"
+                    } else {
+                        "eventkit_change"
+                    };
+
+                    if let Ok(summary) = sync_coordinator
+                        .sync_all_connected(
+                            &state.database,
+                            sync_gateway.http_client(),
+                            &vault,
+                            reason,
+                            false,
+                            only_apple,
+                        )
+                        .await
+                    {
+                        if periodic_due {
+                            last_periodic_run = std::time::Instant::now();
+                        }
+                        // Rekam generasi terbaru agar perubahan lokal dari AERA tidak memicu loop ulang
+                        last_ek_gen = native::macos_bridge::eventkit_change_generation();
+
+                        if summary.ran && !summary.domains.is_empty() {
+                            let _ = sync_handle.emit("aera:productivity-synced", &summary);
+                        }
+                    } else if periodic_due {
+                        last_periodic_run = std::time::Instant::now();
+                    }
+                }
+            });
 
             let stream_registry = Arc::new(commands::ai::StreamRegistry::new());
             app.manage(stream_registry);
@@ -534,6 +629,8 @@ pub fn run() {
             commands::ai::list_provider_models,
             commands::ai::list_unified_model_catalog,
             commands::ai::list_tokenmurah_models,
+            commands::ai::get_web_search_config,
+            commands::ai::save_web_search_config,
             commands::settings::set_app_setting,
             commands::settings::get_app_setting,
             commands::settings::get_user_preferences,
@@ -576,6 +673,9 @@ pub fn run() {
             commands::productivity::list_apple_reminder_lists,
             commands::productivity::get_apple_reminders_sync_config,
             commands::productivity::save_apple_reminders_sync_config,
+            commands::productivity::get_auto_sync_config,
+            commands::productivity::save_auto_sync_config,
+            commands::productivity::sync_all_connected_providers,
             commands::productivity::get_google_oauth_client_status,
             commands::productivity::save_google_oauth_client_config,
             commands::productivity::start_google_calendar_oauth,

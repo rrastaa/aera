@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   Check,
   Globe,
+  KeyRound,
   Minus,
   Palette,
   Plus,
@@ -9,6 +10,7 @@ import {
   Save,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   Type,
   ZoomIn,
 } from "lucide-react";
@@ -41,7 +43,14 @@ import {
   type ResponseDetail,
   type UserPreferences,
 } from "../services/preferences";
-import { getAppSetting, setAppSetting } from "../services/settings";
+import {
+  getAppSetting,
+  getWebSearchConfig,
+  saveWebSearchConfig,
+  setAppSetting,
+  type WebSearchConfigStatus,
+  type WebSearchProvider,
+} from "../services/settings";
 
 const WEB_ACCESS_SETTING_KEY = "ai.web_access_enabled";
 
@@ -76,6 +85,14 @@ export default function PreferencesSettings() {
   );
   const [webAccessEnabled, setWebAccessEnabled] = useState(true);
   const [savingWebAccess, setSavingWebAccess] = useState(false);
+  const [webSearchConfig, setWebSearchConfig] = useState<WebSearchConfigStatus>({
+    provider: "auto",
+    has_tavily_key: false,
+    has_serper_key: false,
+    has_brave_key: false,
+  });
+  const [searchApiKeyInput, setSearchApiKeyInput] = useState("");
+  const [savingSearchConfig, setSavingSearchConfig] = useState(false);
   const [appearance, setAppearance] = useState<AppearancePreferences>(() =>
     loadAppearancePreferences(),
   );
@@ -88,12 +105,16 @@ export default function PreferencesSettings() {
 
     async function load() {
       try {
-        const [saved, webSetting] = await Promise.all([
+        const [saved, webSetting, searchCfg] = await Promise.all([
           getUserPreferences(),
           getAppSetting(WEB_ACCESS_SETTING_KEY).catch(() => null),
+          getWebSearchConfig().catch(() => null),
         ]);
         if (!cancelled) {
           setPreferences(saved);
+          if (searchCfg) {
+            setWebSearchConfig(searchCfg);
+          }
           if (webSetting !== null) {
             const normalized = webSetting.trim().toLowerCase();
             setWebAccessEnabled(
@@ -167,6 +188,36 @@ export default function PreferencesSettings() {
       emitToast(`Failed to update web access setting: ${String(error)}`, "error");
     } finally {
       setSavingWebAccess(false);
+    }
+  }
+
+  async function handleSaveSearchConfig(
+    nextProvider: WebSearchProvider,
+    options: { apiKey?: string; clearKey?: boolean } = {},
+  ) {
+    setSavingSearchConfig(true);
+    try {
+      const updated = await saveWebSearchConfig({
+        provider: nextProvider,
+        apiKey: options.apiKey,
+        clearKey: options.clearKey,
+      });
+      setWebSearchConfig(updated);
+      if (options.apiKey || options.clearKey) {
+        setSearchApiKeyInput("");
+      }
+      emitToast(
+        options.clearKey
+          ? "Search API key removed from vault."
+          : options.apiKey
+            ? "Search API key saved to encrypted vault."
+            : "Web search provider updated.",
+        "success",
+      );
+    } catch (error) {
+      emitToast(`Failed to update search provider: ${String(error)}`, "error");
+    } finally {
+      setSavingSearchConfig(false);
     }
   }
 
@@ -660,6 +711,135 @@ export default function PreferencesSettings() {
               />
             </span>
           </label>
+
+          {/* Search Provider & Optional Encrypted API Key */}
+          {webAccessEnabled && (
+            <div className="mt-3 flex flex-col gap-3 rounded-[10px] border border-white/[0.07] bg-white/[0.02] p-3.5">
+              <div className="grid grid-cols-2 gap-3 max-[760px]:grid-cols-1">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="pref-search-provider"
+                    className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[#a1aec4]"
+                  >
+                    <KeyRound size={12} className="text-accent" />
+                    Web search engine
+                  </label>
+                  <SolidSelect
+                    id="pref-search-provider"
+                    value={webSearchConfig.provider}
+                    options={[
+                      {
+                        value: "auto",
+                        label: "Auto (Free Built-in + saved API key)",
+                      },
+                      {
+                        value: "tavily",
+                        label: "Tavily API (Free 1,000/mo, no CAPTCHA)",
+                      },
+                      {
+                        value: "serper",
+                        label: "Serper (Google Search API)",
+                      },
+                      {
+                        value: "brave",
+                        label: "Brave Search API",
+                      },
+                    ]}
+                    onChange={(val) => {
+                      const next = val as WebSearchProvider;
+                      setWebSearchConfig((prev) => ({ ...prev, provider: next }));
+                      void handleSaveSearchConfig(next);
+                    }}
+                  />
+                </div>
+
+                {webSearchConfig.provider !== "auto" && (
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="pref-search-api-key"
+                      className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#a1aec4]"
+                    >
+                      <span>
+                        {webSearchConfig.provider === "tavily"
+                          ? "Tavily API Key"
+                          : webSearchConfig.provider === "serper"
+                            ? "Serper API Key"
+                            : "Brave Search API Key"}
+                      </span>
+                      {((webSearchConfig.provider === "tavily" &&
+                        webSearchConfig.has_tavily_key) ||
+                        (webSearchConfig.provider === "serper" &&
+                          webSearchConfig.has_serper_key) ||
+                        (webSearchConfig.provider === "brave" &&
+                          webSearchConfig.has_brave_key)) && (
+                        <span className="text-[10.5px] font-medium text-success">
+                          Saved in vault
+                        </span>
+                      )}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="pref-search-api-key"
+                        type="password"
+                        value={searchApiKeyInput}
+                        onChange={(e) => setSearchApiKeyInput(e.target.value)}
+                        placeholder={
+                          webSearchConfig.provider === "tavily"
+                            ? "tvly-..."
+                            : "Paste API key..."
+                        }
+                        autoComplete="off"
+                        className="h-10 min-w-0 flex-1 rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[12px] text-[#e8edf8] outline-none focus:border-accent"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          savingSearchConfig || !searchApiKeyInput.trim()
+                        }
+                        onClick={() =>
+                          void handleSaveSearchConfig(webSearchConfig.provider, {
+                            apiKey: searchApiKeyInput.trim(),
+                          })
+                        }
+                        className="h-10 shrink-0 cursor-pointer rounded-[9px] border border-white/[0.12] bg-white/[0.06] px-3 text-[11.5px] font-semibold text-text transition-colors hover:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Save key
+                      </button>
+                      {((webSearchConfig.provider === "tavily" &&
+                        webSearchConfig.has_tavily_key) ||
+                        (webSearchConfig.provider === "serper" &&
+                          webSearchConfig.has_serper_key) ||
+                        (webSearchConfig.provider === "brave" &&
+                          webSearchConfig.has_brave_key)) && (
+                        <button
+                          type="button"
+                          disabled={savingSearchConfig}
+                          title="Remove saved API key"
+                          onClick={() =>
+                            void handleSaveSearchConfig(
+                              webSearchConfig.provider,
+                              { clearKey: true },
+                            )
+                          }
+                          className="grid h-10 w-10 shrink-0 cursor-pointer place-items-center rounded-[9px] border border-[rgba(255,125,141,0.22)] bg-[rgba(255,125,141,0.08)] text-danger transition-colors hover:bg-[rgba(255,125,141,0.16)]"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <p className="m-0 text-[11px] leading-relaxed text-text-muted">
+                Built-in free search uses Google News RSS &amp; Wikipedia (works
+                without VPN or CAPTCHA). Add a free{" "}
+                <strong className="text-text-secondary">Tavily</strong> key
+                (1,000 searches/month, no credit card) for full real-time web
+                tables and deep search results.
+              </p>
+            </div>
+          )}
         </article>
 
         <div className="flex flex-wrap items-center justify-between gap-[14px] pt-1 max-[650px]:flex-col max-[650px]:items-stretch">

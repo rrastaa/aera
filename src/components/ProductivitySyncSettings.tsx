@@ -3,7 +3,7 @@ import { Bell, Link2, RefreshCw, Unlink } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import SolidSelect from "./SolidSelect";
 import { emitToast } from "./ToastNotice";
-import { emitProductivityUpdated } from "../services/productivityEvents";
+import { emitProductivityUpdated, subscribeProductivityUpdated } from "../services/productivityEvents";
 import {
   completeGoogleCalendarOAuth,
   configureExternalCalendarMapping,
@@ -12,6 +12,7 @@ import {
   disconnectExternalConnection,
   dismissAllSyncConflicts,
   getAppleRemindersSyncConfig,
+  getAutoSyncConfig,
   getGoogleOAuthClientStatus,
   getNativePermissionsStatus,
   getWorkingHoursConfig,
@@ -22,11 +23,14 @@ import {
   requestNotificationPermission,
   resolveSyncConflict,
   saveAppleRemindersSyncConfig,
+  saveAutoSyncConfig,
   saveGoogleOAuthClientConfig,
   saveWorkingHoursConfig,
   startGoogleCalendarOAuth,
+  syncAllConnectedProviders,
   triggerExternalSync,
   type AppleRemindersSyncConfig,
+  type AutoSyncConfig,
   type ExternalCalendarMapping,
   type ExternalConnection,
   type GoogleAuthSession,
@@ -60,6 +64,14 @@ const REMINDER_DIRECTION_OPTIONS = [
   { value: "import_only", label: "Import Only (Apple → AERA)" },
 ];
 
+const AUTO_SYNC_INTERVAL_OPTIONS = [
+  { value: "30", label: "Every 30 seconds" },
+  { value: "60", label: "Every 1 minute" },
+  { value: "120", label: "Every 2 minutes (Recommended)" },
+  { value: "300", label: "Every 5 minutes" },
+  { value: "900", label: "Every 15 minutes" },
+];
+
 export default function ProductivitySyncSettings() {
   const [connections, setConnections] = useState<ExternalConnection[]>([]);
   const [mappingsByConn, setMappingsByConn] = useState<Record<string, ExternalCalendarMapping[]>>(
@@ -76,6 +88,12 @@ export default function ProductivitySyncSettings() {
   const [googleSession, setGoogleSession] = useState<GoogleAuthSession | null>(null);
   const [googleAuthCode, setGoogleAuthCode] = useState("");
   const [syncingConnId, setSyncingConnId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [autoSyncConfig, setAutoSyncConfig] = useState<AutoSyncConfig>({
+    enabled: true,
+    interval_seconds: 120,
+    sync_on_focus: true,
+  });
 
   const [reminderLists, setReminderLists] = useState<NativeReminderList[]>([]);
   const [remindersConfig, setRemindersConfig] = useState<AppleRemindersSyncConfig>({
@@ -96,13 +114,14 @@ export default function ProductivitySyncSettings() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [conns, sConfs, perms, gStat, wh, remCfg] = await Promise.all([
+      const [conns, sConfs, perms, gStat, wh, remCfg, autoCfg] = await Promise.all([
         listExternalConnections(),
         listSyncConflicts(true),
         getNativePermissionsStatus(),
         getGoogleOAuthClientStatus(),
         getWorkingHoursConfig(),
         getAppleRemindersSyncConfig(),
+        getAutoSyncConfig().catch(() => null),
       ]);
       setConnections(conns);
       setSyncConflicts(sConfs);
@@ -110,6 +129,7 @@ export default function ProductivitySyncSettings() {
       setGoogleStatus(gStat);
       setWorkingHours(wh);
       setRemindersConfig(remCfg);
+      if (autoCfg) setAutoSyncConfig(autoCfg);
       if (gStat.redirect_uri) setGoogleRedirectUri(gStat.redirect_uri);
 
       if (perms.apple_reminders === "authorized") {
@@ -130,7 +150,46 @@ export default function ProductivitySyncSettings() {
 
   useEffect(() => {
     void loadAll();
+    return subscribeProductivityUpdated(["tasks", "calendar", "all"], () => {
+      void loadAll();
+    });
   }, [loadAll]);
+
+  async function handleUpdateAutoSync(patch: Partial<AutoSyncConfig>) {
+    const next = { ...autoSyncConfig, ...patch };
+    setAutoSyncConfig(next);
+    try {
+      const saved = await saveAutoSyncConfig(next);
+      setAutoSyncConfig(saved);
+      emitToast("Automatic sync settings saved.", "success");
+    } catch (error) {
+      emitToast(`Failed to save auto-sync settings: ${String(error)}`, "error");
+    }
+  }
+
+  async function handleSyncAllNow() {
+    if (syncingAll) return;
+    setSyncingAll(true);
+    try {
+      const summary = await syncAllConnectedProviders("manual", true);
+      await loadAll();
+      if (!summary.ran && summary.skipped_reason === "no_active_connections") {
+        emitToast("No connected calendars or reminders to sync yet.", "info");
+      } else if (!summary.ran && summary.skipped_reason === "already_syncing") {
+        emitToast("A sync is already in progress.", "info");
+      } else {
+        emitProductivityUpdated(["tasks", "calendar", "insights"]);
+        emitToast(
+          `Synced ${summary.connections_synced} source(s): ${summary.imported} imported, ${summary.updated} updated, ${summary.exported} exported.`,
+          summary.errors.length > 0 ? "error" : "success",
+        );
+      }
+    } catch (error) {
+      emitToast(String(error), "error");
+    } finally {
+      setSyncingAll(false);
+    }
+  }
 
   async function handleManualSync(connId: string, exportTasks = false) {
     setSyncingConnId(connId);
@@ -156,6 +215,81 @@ export default function ProductivitySyncSettings() {
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Automatic Background Sync */}
+      <div className="flex flex-col gap-3.5 rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h4 className="m-0 flex items-center gap-2 text-[14px] font-semibold text-[#e8edf8]">
+              Automatic Real-Time Sync
+              {autoSyncConfig.enabled && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-success/30 bg-success/10 px-2 py-0.5 text-[10px] font-semibold text-success">
+                  <span className="h-1.5 w-1.5 rounded-full bg-success" />
+                  Active
+                </span>
+              )}
+            </h4>
+            <p className="m-0 mt-1 text-[11.5px] text-[#8998b2]">
+              Automatically keeps Apple Calendar, Apple Reminders, and Google Calendar in sync at
+              startup, periodically, on window focus, and in real time when macOS EventKit changes.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={syncingAll}
+            onClick={() => void handleSyncAllNow()}
+            className={primaryBtnClasses}
+          >
+            <RefreshCw size={13} className={syncingAll ? "animate-spin" : ""} />
+            {syncingAll ? "Syncing..." : "Sync All Now"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 max-[720px]:grid-cols-1">
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[#25344f] bg-[#0c1424] px-3.5 py-2.5 text-[12px] text-[#c7d4eb]">
+            <div>
+              <strong className="block font-medium text-[#e8edf8]">Background Auto-Sync</strong>
+              <span className="text-[11px] text-[#8998b2]">
+                Periodically pull &amp; push connected calendars and reminders
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoSyncConfig.enabled}
+              onChange={(e) => void handleUpdateAutoSync({ enabled: e.target.checked })}
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[#25344f] bg-[#0c1424] px-3.5 py-2.5 text-[12px] text-[#c7d4eb]">
+            <div>
+              <strong className="block font-medium text-[#e8edf8]">Sync on Window Focus</strong>
+              <span className="text-[11px] text-[#8998b2]">
+                Refresh automatically when returning to AERA
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              disabled={!autoSyncConfig.enabled}
+              checked={autoSyncConfig.sync_on_focus}
+              onChange={(e) => void handleUpdateAutoSync({ sync_on_focus: e.target.checked })}
+            />
+          </label>
+        </div>
+
+        {autoSyncConfig.enabled && (
+          <div className="max-w-[300px]">
+            <label htmlFor="auto-sync-interval" className={labelClasses}>
+              Background Sync Interval
+            </label>
+            <SolidSelect
+              id="auto-sync-interval"
+              value={String(autoSyncConfig.interval_seconds)}
+              options={AUTO_SYNC_INTERVAL_OPTIONS}
+              onChange={(val) => void handleUpdateAutoSync({ interval_seconds: Number(val) })}
+            />
+          </div>
+        )}
+      </div>
+
       {/* macOS Permissions & Notifications */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-4">
         <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#a1aec4]">

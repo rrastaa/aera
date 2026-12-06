@@ -1,3 +1,7 @@
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 use chrono::{Duration, Utc};
 use ring::digest::{SHA256, digest};
 use rusqlite::{OptionalExtension, params};
@@ -15,6 +19,286 @@ use crate::productivity::models::{
 use crate::security::CredentialStore;
 
 pub const APPLE_REMINDERS_CONFIG_KEY: &str = "productivity.apple_reminders_config";
+pub const AUTO_SYNC_CONFIG_KEY: &str = "productivity.auto_sync_config";
+const MIN_AUTO_SYNC_INTERVAL_SECS: u64 = 30;
+const MAX_AUTO_SYNC_INTERVAL_SECS: u64 = 3600;
+const NON_FORCE_COOLDOWN_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoSyncConfig {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub sync_on_focus: bool,
+}
+
+impl Default for AutoSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: 120,
+            sync_on_focus: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoSyncSummary {
+    pub ran: bool,
+    pub reason: String,
+    pub skipped_reason: Option<String>,
+    pub connections_synced: usize,
+    pub imported: usize,
+    pub updated: usize,
+    pub exported: usize,
+    pub conflicts: usize,
+    pub errors: Vec<String>,
+    pub domains: Vec<String>,
+    pub synced_at: String,
+}
+
+pub fn load_auto_sync_config(db: &Database) -> AutoSyncConfig {
+    let mut cfg = settings::get(db, AUTO_SYNC_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<AutoSyncConfig>(&raw).ok())
+        .unwrap_or_default();
+    cfg.interval_seconds = cfg
+        .interval_seconds
+        .clamp(MIN_AUTO_SYNC_INTERVAL_SECS, MAX_AUTO_SYNC_INTERVAL_SECS);
+    cfg
+}
+
+pub fn save_auto_sync_config(
+    db: &Database,
+    cfg: &AutoSyncConfig,
+) -> Result<AutoSyncConfig, String> {
+    let normalized = AutoSyncConfig {
+        enabled: cfg.enabled,
+        interval_seconds: cfg
+            .interval_seconds
+            .clamp(MIN_AUTO_SYNC_INTERVAL_SECS, MAX_AUTO_SYNC_INTERVAL_SECS),
+        sync_on_focus: cfg.sync_on_focus,
+    };
+    let encoded = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+    settings::set(db, AUTO_SYNC_CONFIG_KEY, &encoded)?;
+    Ok(normalized)
+}
+
+/// Guards background, focus-triggered, EventKit-triggered, and manual "Sync All" runs
+/// so concurrent syncs never overlap or spam external APIs.
+pub struct AutoSyncCoordinator {
+    in_flight: AtomicBool,
+    last_completed: Mutex<Option<Instant>>,
+}
+
+impl Default for AutoSyncCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct SyncFlightGuard<'a>(&'a AtomicBool);
+impl Drop for SyncFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+impl AutoSyncCoordinator {
+    pub fn new() -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            last_completed: Mutex::new(None),
+        }
+    }
+
+    pub async fn sync_all_connected(
+        &self,
+        db: &Database,
+        client: &reqwest::Client,
+        store: &dyn CredentialStore,
+        reason: &str,
+        force: bool,
+        only_apple: bool,
+    ) -> Result<AutoSyncSummary, String> {
+        let synced_at = repo::now_utc_rfc3339();
+        let cfg = load_auto_sync_config(db);
+
+        if !force {
+            if !cfg.enabled {
+                return Ok(AutoSyncSummary {
+                    ran: false,
+                    reason: reason.to_string(),
+                    skipped_reason: Some("auto_sync_disabled".to_string()),
+                    connections_synced: 0,
+                    imported: 0,
+                    updated: 0,
+                    exported: 0,
+                    conflicts: 0,
+                    errors: Vec::new(),
+                    domains: Vec::new(),
+                    synced_at,
+                });
+            }
+            if reason == "focus" && !cfg.sync_on_focus {
+                return Ok(AutoSyncSummary {
+                    ran: false,
+                    reason: reason.to_string(),
+                    skipped_reason: Some("sync_on_focus_disabled".to_string()),
+                    connections_synced: 0,
+                    imported: 0,
+                    updated: 0,
+                    exported: 0,
+                    conflicts: 0,
+                    errors: Vec::new(),
+                    domains: Vec::new(),
+                    synced_at,
+                });
+            }
+            // Apply short cooldown on focus events so switching windows rapidly stays lightweight
+            if reason == "focus" {
+                if let Ok(guard) = self.last_completed.lock() {
+                    if let Some(prev) = *guard {
+                        if prev.elapsed().as_secs() < NON_FORCE_COOLDOWN_SECS {
+                            return Ok(AutoSyncSummary {
+                                ran: false,
+                                reason: reason.to_string(),
+                                skipped_reason: Some("cooldown".to_string()),
+                                connections_synced: 0,
+                                imported: 0,
+                                updated: 0,
+                                exported: 0,
+                                conflicts: 0,
+                                errors: Vec::new(),
+                                domains: Vec::new(),
+                                synced_at,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(AutoSyncSummary {
+                ran: false,
+                reason: reason.to_string(),
+                skipped_reason: Some("already_syncing".to_string()),
+                connections_synced: 0,
+                imported: 0,
+                updated: 0,
+                exported: 0,
+                conflicts: 0,
+                errors: Vec::new(),
+                domains: Vec::new(),
+                synced_at,
+            });
+        }
+        let _guard = SyncFlightGuard(&self.in_flight);
+
+        let conns = repo::list_external_connections(db)?;
+        let eligible: Vec<ExternalConnection> = conns
+            .into_iter()
+            .filter(|c| {
+                let status_ok = c.status == "connected" || c.status == "error";
+                let provider_ok = if only_apple {
+                    c.provider == "apple_calendar" || c.provider == "apple_reminders"
+                } else {
+                    matches!(
+                        c.provider.as_str(),
+                        "apple_calendar" | "apple_reminders" | "google_calendar"
+                    )
+                };
+                status_ok && provider_ok
+            })
+            .collect();
+
+        if eligible.is_empty() {
+            return Ok(AutoSyncSummary {
+                ran: false,
+                reason: reason.to_string(),
+                skipped_reason: Some("no_active_connections".to_string()),
+                connections_synced: 0,
+                imported: 0,
+                updated: 0,
+                exported: 0,
+                conflicts: 0,
+                errors: Vec::new(),
+                domains: Vec::new(),
+                synced_at,
+            });
+        }
+
+        let mut summary = AutoSyncSummary {
+            ran: true,
+            reason: reason.to_string(),
+            skipped_reason: None,
+            connections_synced: 0,
+            imported: 0,
+            updated: 0,
+            exported: 0,
+            conflicts: 0,
+            errors: Vec::new(),
+            domains: Vec::new(),
+            synced_at: repo::now_utc_rfc3339(),
+        };
+
+        let mut touched_tasks = false;
+        let mut touched_calendar = false;
+
+        for conn in eligible {
+            let res = match conn.provider.as_str() {
+                "apple_calendar" => sync_apple_calendar(db, &conn.id),
+                "apple_reminders" => sync_apple_reminders(db, &conn.id, false),
+                "google_calendar" => sync_google_calendar(db, client, store, &conn.id).await,
+                _ => continue,
+            };
+
+            summary.connections_synced += 1;
+            match res {
+                Ok(rep) => {
+                    summary.imported += rep.imported;
+                    summary.updated += rep.updated;
+                    summary.exported += rep.exported;
+                    summary.conflicts += rep.conflicts;
+                    summary.errors.extend(rep.errors);
+                    let changed = rep.imported + rep.updated + rep.exported + rep.conflicts > 0;
+                    if changed {
+                        if conn.provider == "apple_reminders" {
+                            touched_tasks = true;
+                        } else {
+                            touched_calendar = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    summary.errors.push(format!("{}: {}", conn.provider, err));
+                }
+            }
+        }
+
+        if touched_tasks {
+            summary.domains.push("tasks".to_string());
+        }
+        if touched_calendar {
+            summary.domains.push("calendar".to_string());
+        }
+        if touched_tasks || touched_calendar {
+            summary.domains.push("insights".to_string());
+        }
+        summary.synced_at = repo::now_utc_rfc3339();
+
+        if let Ok(mut guard) = self.last_completed.lock() {
+            *guard = Some(Instant::now());
+        }
+
+        Ok(summary)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppleRemindersSyncConfig {
@@ -1401,4 +1685,40 @@ pub fn auto_upload_task_to_apple_reminders(db: &Database, task: &Task) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod auto_sync_tests {
+    use super::*;
+
+    #[test]
+    fn auto_sync_config_persists_and_clamps_interval() {
+        let dir = std::env::temp_dir().join(format!("aera_autosync_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = Database::new(&dir.join("aera.db")).expect("test db");
+        let defaults = load_auto_sync_config(&db);
+        assert!(defaults.enabled);
+        assert_eq!(defaults.interval_seconds, 120);
+        assert!(defaults.sync_on_focus);
+
+        let saved = save_auto_sync_config(
+            &db,
+            &AutoSyncConfig {
+                enabled: false,
+                interval_seconds: 5, // below min 30s -> clamped
+                sync_on_focus: false,
+            },
+        )
+        .expect("save auto sync config");
+        assert!(!saved.enabled);
+        assert_eq!(saved.interval_seconds, 30);
+        assert!(!saved.sync_on_focus);
+
+        let reloaded = load_auto_sync_config(&db);
+        assert!(!reloaded.enabled);
+        assert_eq!(reloaded.interval_seconds, 30);
+        assert!(!reloaded.sync_on_focus);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

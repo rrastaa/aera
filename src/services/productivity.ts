@@ -489,6 +489,41 @@ export const getAppleRemindersSyncConfig = () =>
 export const saveAppleRemindersSyncConfig = (config: AppleRemindersSyncConfig) =>
   invoke<AppleRemindersSyncConfig>("save_apple_reminders_sync_config", { config });
 
+export interface AutoSyncConfig {
+  enabled: boolean;
+  interval_seconds: number;
+  sync_on_focus: boolean;
+}
+
+export interface AutoSyncSummary {
+  ran: boolean;
+  reason: string;
+  skipped_reason: string | null;
+  connections_synced: number;
+  imported: number;
+  updated: number;
+  exported: number;
+  conflicts: number;
+  errors: string[];
+  domains: string[];
+  synced_at: string;
+}
+
+export const getAutoSyncConfig = () =>
+  invoke<AutoSyncConfig>("get_auto_sync_config");
+
+export const saveAutoSyncConfig = (config: AutoSyncConfig) =>
+  invoke<AutoSyncConfig>("save_auto_sync_config", { config });
+
+export const syncAllConnectedProviders = (
+  reason: "manual" | "focus" | "online" = "manual",
+  force = false,
+) =>
+  invoke<AutoSyncSummary>("sync_all_connected_providers", {
+    reason,
+    force,
+  });
+
 export const getGoogleOAuthClientStatus = () =>
   invoke<GoogleOAuthClientStatus>("get_google_oauth_client_status");
 

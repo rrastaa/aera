@@ -441,13 +441,23 @@ async fn execute_ai_file_tool_loop(
                     had_read_tool = true;
                     continue;
                 }
-                let res = web_tools::execute_web_tool(gateway.http_client(), &call).await;
+                let res = web_tools::execute_web_tool(
+                    gateway.http_client(),
+                    database,
+                    credentials,
+                    &call,
+                )
+                .await;
                 had_read_tool = true;
                 let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
                 let bounded_payload: String = payload_str.chars().take(18_000).collect();
                 tool_summaries.push(format!(
-                    "Tool `{}` (ok={}): {}\nData: {}",
-                    res.tool_name, res.ok, res.summary, bounded_payload
+                    "Tool `{}` (ok={}): {}\nError: {}\nData: {}",
+                    res.tool_name,
+                    res.ok,
+                    res.summary,
+                    res.error.as_deref().unwrap_or("none"),
+                    bounded_payload
                 ));
                 continue;
             }
@@ -1177,6 +1187,7 @@ where
         _ => None,
     };
 
+    let mut stream_filter = file_tools::ToolCallStreamFilter::new();
     let final_result = gateway::execute_stream_with_fallback(
         &primary_bound,
         fallback_bound
@@ -1185,12 +1196,19 @@ where
         primary_request,
         &cancel_token,
         |delta| {
-            emit_event(StreamEvent::Chunk {
-                delta: delta.to_string(),
-            });
+            let safe_delta = stream_filter.push(delta);
+            if !safe_delta.is_empty() {
+                emit_event(StreamEvent::Chunk { delta: safe_delta });
+            }
         },
     )
     .await;
+    let remaining_safe = stream_filter.finish();
+    if !remaining_safe.is_empty() {
+        emit_event(StreamEvent::Chunk {
+            delta: remaining_safe,
+        });
+    }
 
     match final_result {
         Ok(mut response) => {
@@ -1370,6 +1388,34 @@ where
             Err(msg)
         }
     }
+}
+
+#[tauri::command]
+pub fn get_web_search_config(
+    app_state: State<'_, AppState>,
+) -> Result<web_tools::WebSearchConfigStatus, String> {
+    let store = EncryptedVaultStore::new(&app_state.app_data_dir);
+    Ok(web_tools::get_web_search_config_status(
+        &app_state.database,
+        &store,
+    ))
+}
+
+#[tauri::command]
+pub fn save_web_search_config(
+    provider: String,
+    api_key: Option<String>,
+    clear_key: Option<bool>,
+    app_state: State<'_, AppState>,
+) -> Result<web_tools::WebSearchConfigStatus, String> {
+    let store = EncryptedVaultStore::new(&app_state.app_data_dir);
+    web_tools::save_web_search_config(
+        &app_state.database,
+        &store,
+        &provider,
+        api_key.as_deref(),
+        clear_key.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
