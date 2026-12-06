@@ -1,3 +1,5 @@
+pub mod adaptive_router;
+pub mod catalog;
 pub mod error;
 pub mod gateway;
 pub mod identity;
@@ -6,3 +8,4 @@ pub mod preferences;
 pub mod providers;
 pub mod routing;
 pub mod title;
+pub mod variant_migration;

@@ -1,3 +1,47 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
 fn main() {
-    tauri_build::build()
+    #[cfg(target_os = "macos")]
+    compile_swift_bridge();
+
+    tauri_build::build();
+}
+
+#[cfg(target_os = "macos")]
+fn compile_swift_bridge() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let swift_src = manifest_dir.join("swift").join("AeraNativeBridge.swift");
+    println!("cargo:rerun-if-changed={}", swift_src.display());
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let lib_path = out_dir.join("libaera_native.a");
+
+    let status = Command::new("swiftc")
+        .args([
+            "-emit-library",
+            "-static",
+            "-parse-as-library",
+            "-module-name",
+            "AeraNativeBridge",
+            "-O",
+            "-o",
+        ])
+        .arg(&lib_path)
+        .arg(&swift_src)
+        .status()
+        .expect("Failed to execute swiftc to build AeraNativeBridge.swift");
+
+    if !status.success() {
+        panic!("swiftc failed to compile AeraNativeBridge.swift");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=aera_native");
+    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    println!("cargo:rustc-link-lib=framework=EventKit");
+    println!("cargo:rustc-link-lib=framework=UserNotifications");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }

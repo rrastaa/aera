@@ -2,31 +2,36 @@
 import { useEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { KeyRound } from "lucide-react";
+import { CalendarSync, Cpu, Layers, Route, SlidersHorizontal } from "lucide-react";
 
 import type { Page } from "./components/Sidebar";
 
 import Chat from "./components/Chat";
 
+import ProviderManagementSettings from "./components/ProviderManagementSettings";
+
+import ModelCatalogSettings from "./components/ModelCatalogSettings";
+
 import RoutingSettings from "./components/RoutingSettings";
 
 import PreferencesSettings from "./components/PreferencesSettings";
 
+import ProductivitySyncSettings from "./components/ProductivitySyncSettings";
+
+import SettingsSectionCard from "./components/SettingsSectionCard";
+
 import MemoryPage from "./components/MemoryPage";
+import TasksPage from "./components/TasksPage";
+import SchedulingPage from "./components/SchedulingPage";
+import FilesPage from "./components/FilesPage";
+import InsightsPage from "./components/InsightsPage";
 
 import ConfirmDialog from "./components/ConfirmDialog";
 
 import ToastNotice, { emitToast } from "./components/ToastNotice";
-
-
-import {
-  saveApiKey,
-  hasApiKey,
-  deleteApiKey,
-  type AIProvider,
-} from "./services/secureStorage";
-
-import { listTokenMurahModels } from "./services/ai";
+import { getProductivityInsights, type ProductivityInsights } from "./services/productivity";
+import { subscribeProductivityUpdated } from "./services/productivityEvents";
+import { usePersistentState } from "./services/uiPreferences";
 
 // Service untuk mengelola percakapan
 import {
@@ -41,29 +46,6 @@ import {
   summarizeExistingConversationTitles,
   type Conversation,
 } from "./services/conversation";
-
-// Available AI providers
-const providers: {
-  id: AIProvider;
-  name: string;
-  description: string;
-}[] = [
-    {
-      id: "tokenmurah",
-      name: "TokenMurah",
-      description: "Primary AI provider",
-    },
-    {
-      id: "openai",
-      name: "OpenAI",
-      description: "Direct OpenAI API",
-    },
-    {
-      id: "gemini",
-      name: "Google Gemini",
-      description: "Direct Gemini API",
-    },
-  ];
 
 // Page titles and descriptions
 const pageInfo: Record<Page, { title: string; description: string }> = {
@@ -82,6 +64,10 @@ const pageInfo: Record<Page, { title: string; description: string }> = {
   scheduling: {
     title: "Scheduling",
     description: "Manage your time and upcoming events.",
+  },
+  files: {
+    title: "Files",
+    description: "Manage uploaded attachments and AI-generated documents.",
   },
   flows: {
     title: "Flows",
@@ -109,9 +95,19 @@ const pageInfo: Record<Page, { title: string; description: string }> = {
   },
 };
 
+const VALID_PAGES: ReadonlySet<string> = new Set(Object.keys(pageInfo));
+
+function isValidPage(value: unknown): value is Page {
+  return typeof value === "string" && VALID_PAGES.has(value);
+}
+
 function App() {
-  // Current selected page
-  const [activePage, setActivePage] = useState<Page>("dashboard");
+  // Current selected page (persisted across restarts)
+  const [activePage, setActivePage] = usePersistentState<Page>(
+    "app:activePage",
+    "dashboard",
+    isValidPage,
+  );
 
   // Daftar seluruh percakapan aktif & terarsip
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -122,6 +118,7 @@ function App() {
 
   // Status pemuatan daftar percakapan
   const [loadingConversations, setLoadingConversations] = useState(true);
+  const [dashboardStats, setDashboardStats] = useState<ProductivityInsights | null>(null);
 
   // State dialog konfirmasi hapus percakapan
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -131,59 +128,6 @@ function App() {
   } | null>(null);
   const [isDeletingConversation, setIsDeletingConversation] = useState(false);
   const [deleteError, setDeleteError] = useState("");
-
-  // API provider connection status
-  const [statuses, setStatuses] = useState<Record<AIProvider, boolean>>({
-    tokenmurah: false,
-    openai: false,
-    gemini: false,
-  });
-
-  // Temporary API key input values
-  const [apiKeys, setApiKeys] = useState<Record<AIProvider, string>>({
-    tokenmurah: "",
-    openai: "",
-    gemini: "",
-  });
-
-  // Loading and operation states
-  const [loading, setLoading] = useState(true);
-  const [busyProvider, setBusyProvider] = useState<AIProvider | null>(null);
-  const [loadingModels, setLoadingModels] = useState(false);
-
-  // Model catalog
-  const [models, setModels] = useState<string[]>([]);
-
-  // Check which API keys are already stored in Keychain
-  async function refreshStatuses() {
-    try {
-      const results = await Promise.all(
-        providers.map(async (provider) => ({
-          id: provider.id,
-          saved: await hasApiKey(provider.id),
-        })),
-      );
-
-      setStatuses((previous) => {
-        const updated = { ...previous };
-
-        for (const result of results) {
-          updated[result.id] = result.saved;
-        }
-
-        return updated;
-      });
-    } catch (error) {
-      emitToast(`Failed to check stored credentials: ${String(error)}`, "error");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  // Run the Keychain check when the app starts
-  useEffect(() => {
-    void refreshStatuses();
-  }, []);
 
   // Memuat daftar percakapan aktif dan terarsip dari SQLite
   async function loadConversations(showLoading = false) {
@@ -224,6 +168,10 @@ function App() {
   // Memuat percakapan ketika aplikasi pertama kali dibuka, lalu rapikan judul lama di background
   useEffect(() => {
     void loadConversations(true);
+    void getProductivityInsights().then(setDashboardStats).catch(() => {});
+    const unsubscribe = subscribeProductivityUpdated(["tasks", "calendar", "insights", "all"], () => {
+      void getProductivityInsights().then(setDashboardStats).catch(() => {});
+    });
     void summarizeExistingConversationTitles()
       .then((updatedCount) => {
         if (updatedCount > 0) {
@@ -231,6 +179,7 @@ function App() {
         }
       })
       .catch(() => {});
+    return unsubscribe;
   }, []);
 
   // Memperbarui daftar percakapan tanpa me-unmount komponen Chat
@@ -369,81 +318,18 @@ useEffect(() => {
     window.dispatchEvent(new Event("conversation-updated"));
   }
 
-  // Save an API key securely
-  async function handleSave(provider: AIProvider) {
-    const apiKey = apiKeys[provider].trim();
-
-    if (!apiKey) {
-      emitToast("Please enter an API key first.", "error");
-      return;
-    }
-
-    setBusyProvider(provider);
-
-    try {
-      await saveApiKey(provider, apiKey);
-
-      setApiKeys((previous) => ({
-        ...previous,
-        [provider]: "",
-      }));
-
-      setStatuses((previous) => ({
-        ...previous,
-        [provider]: true,
-      }));
-
-      emitToast(`${provider} API key saved securely.`, "success");
-    } catch (error) {
-      emitToast(`Failed to save API key: ${String(error)}`, "error");
-    } finally {
-      setBusyProvider(null);
-    }
-  }
-
-  // Delete an API key from Keychain
-  async function handleDelete(provider: AIProvider) {
-    setBusyProvider(provider);
-
-    try {
-      await deleteApiKey(provider);
-
-      setStatuses((previous) => ({
-        ...previous,
-        [provider]: false,
-      }));
-
-      emitToast(`${provider} API key deleted.`, "info");
-    } catch (error) {
-      emitToast(`Failed to delete API key: ${String(error)}`, "error");
-    } finally {
-      setBusyProvider(null);
-    }
-  }
-
-  // Retrieve available models from TokenMurah
-  async function handleLoadModels() {
-    setLoadingModels(true);
-
-    try {
-      const result = await listTokenMurahModels();
-      setModels(result);
-      emitToast(`Successfully loaded ${result.length} models.`, "success");
-    } catch (error) {
-      emitToast(`Failed to load models: ${String(error)}`, "error");
-    } finally {
-      setLoadingModels(false);
-    }
-  }
-
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const activePageRef = useRef<Page>(activePage);
   activePageRef.current = activePage;
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
 
-  // Sinkronkan navigasi halaman dengan Floating Sidebar window
+  // Sinkronkan navigasi halaman dengan Floating Sidebar window & reset scroll posisi atas
   useEffect(() => {
     void emit("aera:active-page", activePage);
+    if (contentScrollRef.current) {
+      contentScrollRef.current.scrollTop = 0;
+    }
   }, [activePage]);
 
   useEffect(() => {
@@ -488,8 +374,58 @@ useEffect(() => {
   // Reusable page heading
   const currentPage = pageInfo[activePage];
 
+  // Drag window dari area kosong mana saja saat mode windowed tanpa mengganggu input/tombol/seleksi teks
+  function handleMainMouseDown(e: React.MouseEvent<HTMLElement>) {
+    if (isFullscreen || e.button !== 0 || e.detail > 1) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const interactiveOrText = target.closest(
+      'button, a, input, textarea, select, option, label, summary, pre, code, [role="button"], [role="listbox"], [role="option"], [role="menuitem"], [contenteditable="true"], [data-no-window-drag], .select-text',
+    );
+    if (interactiveOrText) return;
+
+    // Jangan bajak klik pada elemen interaktif non-button (mis. card/row yang bisa diklik) atau teks yang sedang diseleksi
+    const computed = window.getComputedStyle(target);
+    if (
+      computed.cursor === "pointer" ||
+      computed.cursor === "text" ||
+      computed.cursor === "grab" ||
+      computed.cursor === "grabbing" ||
+      computed.cursor.includes("resize")
+    ) {
+      return;
+    }
+
+    const tag = target.tagName;
+    if (
+      (tag === "P" ||
+        tag === "SPAN" ||
+        tag === "LI" ||
+        tag === "TD" ||
+        tag === "TH" ||
+        tag === "H1" ||
+        tag === "H2" ||
+        tag === "H3" ||
+        tag === "H4") &&
+      !target.hasAttribute("data-tauri-drag-region") &&
+      computed.userSelect !== "none"
+    ) {
+      return;
+    }
+
+    void getCurrentWindow().startDragging().catch(() => {});
+  }
+
   return (
     <main
+      data-fullscreen={isFullscreen ? "true" : "false"}
+      onMouseDown={handleMainMouseDown}
+      style={
+        {
+          "--sidebar-offset": isFullscreen ? "260px" : "230px",
+        } as React.CSSProperties
+      }
       className={`flex h-screen w-full overflow-hidden bg-[radial-gradient(circle_at_78%_12%,rgba(72,125,245,0.16),transparent_52%),radial-gradient(circle_at_22%_88%,rgba(57,100,210,0.12),transparent_48%),linear-gradient(160deg,#0a101d_0%,#0f182b_55%,#0c1424_100%)] ${
         isFullscreen ? "pl-[260px]" : "pl-[230px]"
       }`}
@@ -525,6 +461,7 @@ useEffect(() => {
         </header>
 
         <div
+          ref={contentScrollRef}
           className={
             activePage === "chat"
               ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden px-9 pt-2.5 pb-5"
@@ -533,8 +470,11 @@ useEffect(() => {
                 }`
           }
         >
-          {/* Page heading */}
-          <div className={activePage === "chat" ? "mb-3 shrink-0" : "mb-[34px]"}>
+          {/* Page heading (animasi halus saat berpindah tab) */}
+          <div
+            key={`heading-${activePage}`}
+            className={`animate-page-enter ${activePage === "chat" ? "mb-3 shrink-0" : "mb-[34px]"}`}
+          >
             <div>
               <h1 className="mb-[7px]">{currentPage.title}</h1>
               <p className="mb-0 text-[13px]">{currentPage.description}</p>
@@ -543,7 +483,7 @@ useEffect(() => {
 
           {/* Dashboard */}
           {activePage === "dashboard" && (
-            <div className="max-w-[1050px]">
+            <div className="animate-page-enter max-w-[1050px] [[data-fullscreen=true]_&]:max-w-none">
               <section className="relative mb-[42px] flex min-h-[210px] items-center gap-6 overflow-hidden rounded-[18px] border border-[rgba(107,156,255,0.17)] bg-[radial-gradient(circle_at_85%_20%,rgba(80,130,220,0.18),transparent_42%),linear-gradient(135deg,#172943,#131f32)] p-[34px]">
                 <div className="grid h-[58px] w-[58px] shrink-0 place-items-center rounded-[17px] border border-[rgba(145,185,255,0.25)] bg-accent-soft text-[30px] text-[#a7c6ff]">
                   <span>✦</span>
@@ -577,13 +517,17 @@ useEffect(() => {
                   },
                   {
                     title: "Tasks",
-                    description: "Organize your daily activities.",
+                    description: dashboardStats
+                      ? `${dashboardStats.active_tasks} active · ${dashboardStats.completed_tasks} completed`
+                      : "Organize your daily activities.",
                     icon: "✓",
                     page: "tasks" as Page,
                   },
                   {
                     title: "Scheduling",
-                    description: "Keep your schedule organized.",
+                    description: dashboardStats
+                      ? `${dashboardStats.scheduled_sessions_count} focus sessions scheduled`
+                      : "Keep your schedule organized.",
                     icon: "◷",
                     page: "scheduling" as Page,
                   },
@@ -628,139 +572,53 @@ useEffect(() => {
             </div>
           )}
 
-          {/* Settings */}
+          {/* Settings — Expandable solid cards (all collapsed by default, multi-open, persisted) */}
           {activePage === "settings" && (
-            <div className="max-w-[920px]">
-              <div className="mb-[18px] flex flex-wrap items-center justify-between gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold tracking-[1.2px] text-[#8baeff]">
-                    <KeyRound size={14} />
-                    CREDENTIALS
-                  </div>
-                  <h2 className="m-0 text-[22px] tracking-[-0.6px]">
-                    AI Providers
-                  </h2>
-                  <p className="mt-[7px] mb-0 text-[13px] text-[#8998b2]">
-                    Manage the credentials Aera uses to connect to AI services.
-                  </p>
-                </div>
-              </div>
+            <div className="animate-page-enter max-w-[920px] [[data-fullscreen=true]_&]:max-w-none">
+              <SettingsSectionCard
+                storageKey="productivity-sync"
+                title="Tasks, Schedule & Sync"
+                description="Configure Apple Calendar, Google Calendar, Apple Reminders two-way sync, notifications, and working hours."
+                icon={CalendarSync}
+              >
+                <ProductivitySyncSettings />
+              </SettingsSectionCard>
 
-              <div className="grid grid-cols-2 gap-[14px] max-[1050px]:grid-cols-1">
-                {providers.map((provider) => (
-                  <article
-                    className="min-w-0 rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-5 backdrop-blur-md"
-                    key={provider.id}
-                  >
-                    <div className="mb-[18px] flex items-start justify-between gap-2.5">
-                      <div>
-                        <h3 className="mb-1 text-[14px]">{provider.name}</h3>
-                        <p className="m-0 text-[11px] text-text-muted">
-                          {provider.description}
-                        </p>
-                      </div>
+              <SettingsSectionCard
+                storageKey="ai-providers"
+                title="AI Providers & API Keys"
+                description="Manage TokenMurah, OpenAI, and Gemini provider variants and encrypted vault credentials."
+                icon={Cpu}
+              >
+                <ProviderManagementSettings />
+              </SettingsSectionCard>
 
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1.5 text-[10px] ${
-                          statuses[provider.id]
-                            ? "text-success"
-                            : "text-text-muted"
-                        }`}
-                      >
-                        <span
-                          className={`h-[7px] w-[7px] rounded-full ${
-                            statuses[provider.id]
-                              ? "bg-success shadow-[0_0_8px_rgba(101,214,164,0.35)]"
-                              : "bg-[#75839a] shadow-none"
-                          }`}
-                        />
-                        {loading
-                          ? "Checking"
-                          : statuses[provider.id]
-                            ? "Connected"
-                            : "Not configured"}
-                      </span>
-                    </div>
+              <SettingsSectionCard
+                storageKey="model-catalog"
+                title="Model Catalog"
+                description="Browse available models discovered across your configured providers."
+                icon={Layers}
+              >
+                <ModelCatalogSettings />
+              </SettingsSectionCard>
 
-                    <input
-                      className="mb-[11px] h-10 w-full rounded-lg border border-border-strong bg-[rgba(8,15,26,0.65)] px-3 text-[12px] focus:border-accent"
-                      type="password"
-                      value={apiKeys[provider.id]}
-                      onChange={(event) =>
-                        setApiKeys((previous) => ({
-                          ...previous,
-                          [provider.id]: event.target.value,
-                        }))
-                      }
-                      placeholder="Enter API key"
-                      autoComplete="off"
-                      autoCorrect="off"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                    />
+              <SettingsSectionCard
+                storageKey="model-routing"
+                title="Model Routing & Fallback"
+                description="Configure primary and fallback models for Quick, Conversation, and Deep modes."
+                icon={Route}
+              >
+                <RoutingSettings />
+              </SettingsSectionCard>
 
-                    <div className="flex gap-[9px]">
-                      <button
-                        className="min-h-9 flex-1 rounded-lg border border-transparent bg-[#3978e8] px-[14px] text-[11px] font-semibold text-white hover:bg-[#5089ef]"
-                        onClick={() => void handleSave(provider.id)}
-                        disabled={busyProvider !== null || loading}
-                      >
-                        {busyProvider === provider.id ? "Saving..." : "Save Key"}
-                      </button>
-
-                      {statuses[provider.id] && (
-                        <button
-                          className="min-h-9 rounded-lg border border-[rgba(255,125,141,0.2)] bg-[rgba(255,125,141,0.08)] px-[14px] text-[11px] font-semibold text-danger hover:bg-[rgba(255,125,141,0.15)]"
-                          onClick={() => void handleDelete(provider.id)}
-                          disabled={busyProvider !== null}
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </article>
-                ))}
-              </div>
-
-              <section className="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-4 rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-5 backdrop-blur-md">
-                <div>
-                  <h3 className="mb-1 text-[14px]">TokenMurah Model Catalog</h3>
-                  <p className="m-0 text-[11px] text-text-muted">
-                    Retrieve the models available to your TokenMurah API key.
-                  </p>
-                </div>
-
-                <button
-                  className="min-h-9 rounded-lg border border-border-strong bg-elevated px-[14px] text-[11px] font-semibold text-text hover:bg-[#293b55]"
-                  onClick={() => void handleLoadModels()}
-                  disabled={loadingModels || !statuses.tokenmurah}
-                >
-                  {loadingModels ? "Loading models..." : "Load Available Models"}
-                </button>
-
-                {models.length > 0 && (
-                  <div className="flex max-h-[180px] w-full flex-wrap gap-2 overflow-y-auto border-t border-border pt-2.5 pr-1">
-                    {models.map((model) => (
-                      <span
-                        className="rounded-[7px] border border-border bg-elevated px-2.5 py-1.5 text-[10px] text-text-secondary"
-                        key={model}
-                      >
-                        {model}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <RoutingSettings />
-
-              <PreferencesSettings />
-
-              <p className="mt-6 text-[11px] leading-[1.7] text-text-muted">
-                API keys are stored locally in Aera&apos;s restricted credential
-                file (0600), not in Aera&apos;s SQLite database. Keys are never
-                displayed after saving.
-              </p>
+              <SettingsSectionCard
+                storageKey="personalization"
+                title="Personalization & Preferences"
+                description="Customize AERA's language, tone, response detail, and communication style."
+                icon={SlidersHorizontal}
+              >
+                <PreferencesSettings />
+              </SettingsSectionCard>
             </div>
           )}
 
@@ -773,7 +631,9 @@ useEffect(() => {
             )
           ) : (
             <div
-              className="flex min-h-0 flex-1 flex-col overflow-hidden"
+              className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+                activePage === "chat" ? "animate-page-enter" : ""
+              }`}
               style={{ display: activePage === "chat" ? "flex" : "none" }}
             >
               <Chat
@@ -792,11 +652,46 @@ useEffect(() => {
           )}
 
           {/* Memory */}
-          {activePage === "memory" && <MemoryPage />}
+          {activePage === "memory" && (
+            <div className="animate-page-enter">
+              <MemoryPage />
+            </div>
+          )}
+
+          {/* Tasks */}
+          {activePage === "tasks" && (
+            <div className="animate-page-enter">
+              <TasksPage />
+            </div>
+          )}
+
+          {/* Scheduling & Unified Calendar */}
+          {activePage === "scheduling" && (
+            <div className="animate-page-enter">
+              <SchedulingPage />
+            </div>
+          )}
+
+          {/* File Library */}
+          {activePage === "files" && (
+            <div className="animate-page-enter">
+              <FilesPage />
+            </div>
+          )}
+
+          {/* Productivity Insights */}
+          {activePage === "insights" && (
+            <div className="animate-page-enter">
+              <InsightsPage />
+            </div>
+          )}
 
           {/* Placeholder for pages that are not implemented yet */}
-          {!["dashboard", "settings", "chat", "memory"].includes(activePage) && (
-            <section className="mx-auto my-[50px] flex max-w-[580px] flex-col items-center rounded-[18px] border border-border bg-surface px-[35px] py-[65px] text-center">
+          {!["dashboard", "settings", "chat", "memory", "tasks", "scheduling", "files", "insights"].includes(activePage) && (
+            <section
+              key={`placeholder-${activePage}`}
+              className="animate-page-enter mx-auto my-[50px] flex max-w-[580px] flex-col items-center rounded-[18px] border border-border bg-surface px-[35px] py-[65px] text-center"
+            >
               <div className="mb-5 grid h-[52px] w-[52px] place-items-center rounded-[15px] bg-accent-soft text-[25px] text-accent">
                 ✦
               </div>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>AERA accesses your Apple Calendars only when you connect and select calendars to view or synchronize in the Unified Calendar.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>AERA accesses your Apple Calendars only when you connect and select calendars to view or synchronize in the Unified Calendar.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>AERA accesses your Apple Reminders only when you optionally connect Apple Reminders to import or synchronize tasks.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>AERA accesses your Apple Reminders only when you optionally connect Apple Reminders to import or synchronize tasks.</string>
+</dict>
+</plist>

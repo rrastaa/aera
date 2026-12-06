@@ -72,7 +72,7 @@ export default function PreferencesSettings() {
   }
 
   return (
-    <section className="mt-10 flex flex-col gap-[18px] border-t border-border pt-7">
+    <section className="flex flex-col gap-[18px]">
       <div className="flex flex-wrap items-center justify-between gap-4 max-[900px]:flex-col max-[900px]:items-start">
         <div className="min-w-0 flex-1">
           <div className="mb-[9px] flex items-center gap-[7px] text-[11px] font-bold tracking-[1.2px] text-[#8baeff]">

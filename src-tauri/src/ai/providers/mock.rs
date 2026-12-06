@@ -9,6 +9,7 @@ impl MockProvider {
         Self { error: None }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn failure(error: AIError) -> Self {
         Self { error: Some(error) }
     }
@@ -38,11 +39,11 @@ impl AIProvider for MockProvider {
                 .map(|msg| msg.content.as_str())
                 .unwrap_or("");
 
-            Ok(AIResponse {
-                content: format!("Halo! Aku Aera. Aku menerima pesanmu: {}", latest_message),
-                model: request.model,
-                provider: self.name().to_string(),
-            })
+            Ok(AIResponse::new(
+                format!("Halo! Aku Aera. Aku menerima pesanmu: {}", latest_message),
+                request.model,
+                self.name().to_string(),
+            ))
         })
     }
 }
@@ -56,13 +57,13 @@ mod tests {
     fn mock_provider_returns_success() {
         let provider = MockProvider::success();
 
-        let request = AIRequest {
-            messages: vec![AIMessage {
+        let request = AIRequest::new(
+            vec![AIMessage {
                 role: "user".to_string(),
                 content: "Hello Aera".to_string(),
             }],
-            model: "mock-model".to_string(),
-        };
+            "mock-model",
+        );
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -78,13 +79,13 @@ mod tests {
     fn mock_provider_returns_failure() {
         let provider = MockProvider::failure(AIError::Network);
 
-        let request = AIRequest {
-            messages: vec![AIMessage {
+        let request = AIRequest::new(
+            vec![AIMessage {
                 role: "user".to_string(),
                 content: "Hello Aera".to_string(),
             }],
-            model: "mock-model".to_string(),
-        };
+            "mock-model",
+        );
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

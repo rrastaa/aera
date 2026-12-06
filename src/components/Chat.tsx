@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import {
   Send,
   Sparkles,
@@ -14,14 +14,37 @@ import {
   Square,
   PanelLeft,
   Plus,
+  CheckSquare,
+  Paperclip,
+  FileText,
+  FileSpreadsheet,
+  Presentation,
+  Image as ImageIcon,
+  FileCode2,
+  Loader2,
+  Download,
+  ExternalLink,
+  Eye,
+  AlertCircle,
 } from "lucide-react";
 
-import type { AIResponseMode } from "../services/ai";
+import type { AIResponseMode, RoutingDecisionMetadata } from "../services/ai";
 import {
   cancelAIStream,
   generateAIResponse,
   generateAIResponseStream,
 } from "../services/ai";
+import {
+  ACCEPTED_FILE_EXTENSIONS,
+  exportStoredFile,
+  formatFileSize,
+  linkFilesToMessage,
+  listConversationFiles,
+  openStoredFile,
+  uploadBrowserFile,
+  type FileRecord,
+} from "../services/files";
+import FilePreviewModal from "./FilePreviewModal";
 
 import {
   createMessage,
@@ -35,6 +58,18 @@ import {
 } from "../services/conversation";
 import ConversationPanel from "./ConversationPanel";
 import MarkdownMessage from "./MarkdownMessage";
+import ThinkingStatus from "./ThinkingStatus";
+import { emitToast } from "./ToastNotice";
+import {
+  approveChatToolProposal,
+  listConversationPendingProposals,
+  proposeTasksFromText,
+  rejectAIProposal,
+  type AIProposal,
+  type ToolProposalPreview,
+} from "../services/productivity";
+import { emitProductivityUpdated } from "../services/productivityEvents";
+import { usePersistentState } from "../services/uiPreferences";
 
 // Pilihan mode respons AI
 const responseModes = [
@@ -50,8 +85,39 @@ interface ChatMessage {
   content: string;
   created_at: string;
   model?: string | null;
+  mode?: string | null;
+  routing?: RoutingDecisionMetadata;
+  attachments?: FileRecord[];
+  generatedFiles?: FileRecord[];
   isStreaming?: boolean;
   isError?: boolean;
+  thinkingPrompt?: string;
+  thinkingMode?: AIResponseMode;
+}
+
+interface PendingAttachmentItem {
+  localId: string;
+  filename: string;
+  sizeBytes: number;
+  status: "uploading" | "ready" | "error";
+  file?: FileRecord;
+  error?: string;
+  previewUrl?: string;
+}
+
+function FileCategoryIcon({ category, size = 14 }: { category: string; size?: number }) {
+  switch (category) {
+    case "image":
+      return <ImageIcon size={size} className="shrink-0 text-[#7ee3b7]" />;
+    case "spreadsheet":
+      return <FileSpreadsheet size={size} className="shrink-0 text-[#65d6a4]" />;
+    case "presentation":
+      return <Presentation size={size} className="shrink-0 text-[#f5b461]" />;
+    case "code":
+      return <FileCode2 size={size} className="shrink-0 text-[#c3b8ff]" />;
+    default:
+      return <FileText size={size} className="shrink-0 text-[#8fb4ff]" />;
+  }
 }
 
 interface ChatProps {
@@ -102,12 +168,31 @@ export default function Chat({
   onRestoreConversation,
   onSearchConversations,
 }: ChatProps) {
-  const [showConversations, setShowConversations] = useState(false);
+  const [showConversations, setShowConversations] = usePersistentState<boolean>(
+    "chat:showConversations",
+    false,
+    (v): v is boolean => typeof v === "boolean",
+  );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isInitializing, setIsInitializing] = useState(true);
   const [input, setInput] = useState("");
-  const [mode, setMode] = useState<AIResponseMode>("conversation");
+  const [mode, setMode] = usePersistentState<AIResponseMode>(
+    "chat:mode",
+    "quick",
+    (v): v is AIResponseMode => typeof v === "string" && isValidMode(v),
+  );
   const [isLoading, setIsLoading] = useState(false);
+  const [pendingProposals, setPendingProposals] = useState<AIProposal[]>([]);
+  const [isProposingTask, setIsProposingTask] = useState(false);
+  const [approvingProposalId, setApprovingProposalId] = useState<string | null>(null);
+  const [lastExecutionNotice, setLastExecutionNotice] = useState<string | null>(null);
+
+  // Attachment upload, drag-and-drop & preview state
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([]);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
 
   // State untuk salin pesan & edit pesan user
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
@@ -153,7 +238,25 @@ export default function Chat({
       setMessages([]);
 
       try {
-        const savedMessages = await listMessages(conversationId);
+        const [savedMessages, convFiles] = await Promise.all([
+          listMessages(conversationId),
+          listConversationFiles(conversationId).catch(() => []),
+        ]);
+
+        const attachmentsByMsg = new Map<string, FileRecord[]>();
+        const generatedByMsg = new Map<string, FileRecord[]>();
+        for (const entry of convFiles) {
+          if (!entry.message_id) continue;
+          if (entry.link_role === "generated") {
+            const list = generatedByMsg.get(entry.message_id) ?? [];
+            if (!list.some((f) => f.id === entry.file.id)) list.push(entry.file);
+            generatedByMsg.set(entry.message_id, list);
+          } else {
+            const list = attachmentsByMsg.get(entry.message_id) ?? [];
+            if (!list.some((f) => f.id === entry.file.id)) list.push(entry.file);
+            attachmentsByMsg.set(entry.message_id, list);
+          }
+        }
 
         if (!cancelled) {
           setMessages(
@@ -163,6 +266,9 @@ export default function Chat({
               content: message.content,
               created_at: message.created_at,
               model: message.model,
+              mode: message.mode,
+              attachments: attachmentsByMsg.get(message.id),
+              generatedFiles: generatedByMsg.get(message.id),
             })),
           );
         }
@@ -205,6 +311,29 @@ export default function Chat({
     }
   }, [messages, isLoading]);
 
+  const refreshConversationProposals = useCallback(async (convId: string | null) => {
+    if (!convId) {
+      setPendingProposals([]);
+      return;
+    }
+    try {
+      const props = await listConversationPendingProposals(convId);
+      setPendingProposals(props);
+    } catch {
+      // ignore outside Tauri runtime
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshConversationProposals(conversationId);
+    setLastExecutionNotice(null);
+  }, [conversationId, refreshConversationProposals]);
+
+  const handleSelectOptions = useCallback((selectedText: string) => {
+    setInput(selectedText);
+    textareaRef.current?.focus();
+  }, []);
+
   function handleConversationScroll() {
     const container = conversationScrollRef.current;
     if (!container) return;
@@ -237,9 +366,85 @@ export default function Chat({
     }
   }
 
-  // Menjalankan streaming AI (dengan fallback non-streaming) menggunakan riwayat percakapan dari SQLite
+  // Memajukan indeks string dengan aman tanpa memotong pasangan surrogate emoji
+  function advanceSafeCodePointBoundary(
+    text: string,
+    targetIndex: number,
+  ): number {
+    if (targetIndex >= text.length) return text.length;
+    if (targetIndex <= 0) return 0;
+    const code = text.charCodeAt(targetIndex - 1);
+    // Jika berakhir tepat pada high surrogate (0xD800..0xDBFF), majukan 1 unit agar low surrogate ikut terbawa
+    if (code >= 0xd800 && code <= 0xdbff && targetIndex < text.length) {
+      return targetIndex + 1;
+    }
+    return targetIndex;
+  }
+
+  async function handleFilesSelected(fileList: FileList | File[]) {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    for (const file of incoming) {
+      const localId = crypto.randomUUID();
+      const isImg = file.type.startsWith("image/");
+      const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+
+      setPendingAttachments((prev) => [
+        ...prev,
+        {
+          localId,
+          filename: file.name,
+          sizeBytes: file.size,
+          status: "uploading",
+          previewUrl,
+        },
+      ]);
+
+      try {
+        const res = await uploadBrowserFile(file, conversationId, null);
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: "ready",
+                  file: res.file,
+                  sizeBytes: res.file.size_bytes,
+                }
+              : item,
+          ),
+        );
+        window.dispatchEvent(new CustomEvent("files-updated"));
+      } catch (err) {
+        const errMsg = String(err);
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: "error", error: errMsg }
+              : item,
+          ),
+        );
+        emitToast(`Could not attach "${file.name}": ${errMsg}`, "error");
+      }
+    }
+  }
+
+  function removePendingAttachment(localId: string) {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.localId === localId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((p) => p.localId !== localId);
+    });
+  }
+
+  // Menjalankan streaming AI (dengan fallback non-streaming) dan animasi reveal adaptif berbasis rAF
   async function streamAndPersistAssistantResponse(
     targetMode: AIResponseMode,
+    promptText: string,
+    attachmentFileIds?: string[],
   ) {
     if (!conversationId) return;
     const targetConversationId = conversationId;
@@ -248,7 +453,103 @@ export default function Chat({
     cancelledStreamRef.current = false;
 
     let accumulatedContent = "";
+    let revealedLength = 0;
+    let streamFinished = false;
+    let rafId: number | null = null;
+    let lastTickTime = 0;
+    let resolveDrain: (() => void) | null = null;
     const placeholderId = `stream-${streamId}`;
+
+    const stopRevealLoop = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const pushDisplayedContent = (visibleText: string) => {
+      if (activeConversationRef.current !== targetConversationId) return;
+      setMessages((previous) =>
+        previous.map((msg) =>
+          msg.id === placeholderId ? { ...msg, content: visibleText } : msg,
+        ),
+      );
+    };
+
+    const tickReveal = (now: number) => {
+      rafId = null;
+
+      if (
+        cancelledStreamRef.current ||
+        activeConversationRef.current !== targetConversationId
+      ) {
+        if (resolveDrain) {
+          resolveDrain();
+          resolveDrain = null;
+        }
+        return;
+      }
+
+      const dt = lastTickTime > 0 ? Math.min(48, Math.max(8, now - lastTickTime)) : 16;
+      lastTickTime = now;
+
+      const backlog = accumulatedContent.length - revealedLength;
+      if (backlog > 0) {
+        // Jika tab/jendela sedang tersembunyi, selesaikan segera
+        if (document.hidden) {
+          revealedLength = accumulatedContent.length;
+        } else {
+          // Kecepatan dasar natural (~95 kar/detik) yang meningkat adaptif saat antrean panjang
+          const charsPerMs = 0.095 + backlog / 190;
+          const step = Math.max(1, Math.round(charsPerMs * dt));
+          const nextIdx = advanceSafeCodePointBoundary(
+            accumulatedContent,
+            Math.min(accumulatedContent.length, revealedLength + step),
+          );
+          revealedLength = nextIdx;
+        }
+
+        pushDisplayedContent(accumulatedContent.slice(0, revealedLength));
+      }
+
+      if (revealedLength < accumulatedContent.length) {
+        rafId = window.requestAnimationFrame(tickReveal);
+      } else if (streamFinished && resolveDrain) {
+        resolveDrain();
+        resolveDrain = null;
+      }
+    };
+
+    const ensureRevealLoop = () => {
+      if (rafId === null) {
+        lastTickTime = performance.now();
+        rafId = window.requestAnimationFrame(tickReveal);
+      }
+    };
+
+    const waitUntilRevealDrained = () => {
+      streamFinished = true;
+      if (revealedLength >= accumulatedContent.length || document.hidden) {
+        stopRevealLoop();
+        revealedLength = accumulatedContent.length;
+        pushDisplayedContent(accumulatedContent);
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        resolveDrain = resolve;
+        ensureRevealLoop();
+        // Safety guard jika rAF di-throttle OS saat berpindah window/space
+        window.setTimeout(() => {
+          if (resolveDrain) {
+            stopRevealLoop();
+            revealedLength = accumulatedContent.length;
+            pushDisplayedContent(accumulatedContent);
+            resolveDrain();
+            resolveDrain = null;
+          }
+        }, 2200);
+      });
+    };
 
     setMessages((previous) => [
       ...previous,
@@ -258,6 +559,8 @@ export default function Chat({
         content: "",
         created_at: new Date().toISOString(),
         isStreaming: true,
+        thinkingPrompt: promptText,
+        thinkingMode: targetMode,
       },
     ]);
 
@@ -271,24 +574,38 @@ export default function Chat({
           (delta) => {
             if (activeConversationRef.current !== targetConversationId) return;
             accumulatedContent += delta;
-            setMessages((previous) =>
-              previous.map((msg) =>
-                msg.id === placeholderId
-                  ? { ...msg, content: accumulatedContent }
-                  : msg,
-              ),
-            );
+            ensureRevealLoop();
           },
+          attachmentFileIds,
         );
       } catch (streamError) {
-        // Jika dibatalkan oleh pengguna atau sudah menerima chunk, jangan fallback
-        if (cancelledStreamRef.current || accumulatedContent.length > 0) {
+        const errText = String(streamError);
+        if (errText.toLowerCase().includes("cancelled")) {
+          cancelledStreamRef.current = true;
           throw streamError;
         }
-        // Fallback ke endpoint non-streaming standar
-        response = await generateAIResponse(targetConversationId, targetMode);
+        // Hanya fallback ke endpoint non-streaming apabila provider tidak mendukung kapabilitas streaming.
+        // Jangan ulangi request pada error autentikasi, validasi model, pembatalan, atau setelah fallback lintas-provider selesai di Rust.
+        if (
+          cancelledStreamRef.current ||
+          accumulatedContent.length > 0 ||
+          !errText.includes("Unsupported capability: streaming")
+        ) {
+          throw streamError;
+        }
+        response = await generateAIResponse(
+          targetConversationId,
+          targetMode,
+          attachmentFileIds,
+        );
+        // Alirkan hasil non-streaming melalui buffer rAF agar tidak langsung muncul sekaligus
+        accumulatedContent = response.content;
+        ensureRevealLoop();
       }
 
+      if (activeConversationRef.current !== targetConversationId) return;
+
+      await waitUntilRevealDrained();
       if (activeConversationRef.current !== targetConversationId) return;
 
       const savedAssistantMessage = await createMessage(
@@ -298,6 +615,16 @@ export default function Chat({
         response.model,
         targetMode,
       );
+
+      if (response.generated_files && response.generated_files.length > 0) {
+        await linkFilesToMessage(
+          response.generated_files.map((f) => f.id),
+          targetConversationId,
+          savedAssistantMessage.id,
+          "generated",
+        ).catch(() => {});
+        window.dispatchEvent(new CustomEvent("files-updated"));
+      }
 
       window.dispatchEvent(new CustomEvent("conversation-updated"));
 
@@ -310,12 +637,20 @@ export default function Chat({
                 content: savedAssistantMessage.content,
                 created_at: savedAssistantMessage.created_at,
                 model: savedAssistantMessage.model,
+                mode: targetMode,
+                routing: response.routing,
+                generatedFiles: response.generated_files,
                 isStreaming: false,
               }
             : msg,
         ),
       );
     } catch (error) {
+      stopRevealLoop();
+      if (resolveDrain) {
+        (resolveDrain as () => void)();
+        resolveDrain = null;
+      }
       if (activeConversationRef.current !== targetConversationId) return;
 
       // Jika stream dibatalkan setelah menerima sebagian teks, simpan teks parsial sekali saja
@@ -372,19 +707,40 @@ export default function Chat({
         ),
       );
     } finally {
+      stopRevealLoop();
       if (activeStreamIdRef.current === streamId) {
         activeStreamIdRef.current = null;
       }
       cancelledStreamRef.current = false;
+      void refreshConversationProposals(targetConversationId);
     }
   }
 
   // Mengirim pesan baru dan menyimpannya ke SQLite
   async function handleSend() {
-    const content = input.trim();
+    const readyAttachments = pendingAttachments
+      .filter((item) => item.status === "ready" && item.file)
+      .map((item) => item.file!);
+    const hasUploading = pendingAttachments.some((item) => item.status === "uploading");
+    if (hasUploading) {
+      emitToast("Please wait for file upload to finish.", "info");
+      return;
+    }
+
+    const rawInput = input.trim();
+    const content =
+      rawInput ||
+      (readyAttachments.length > 0
+        ? `Please analyze the attached file${readyAttachments.length > 1 ? "s" : ""}.`
+        : "");
     if (!conversationId || !content || isLoading) return;
 
     const isFirstMessage = messages.length === 0;
+    const attachmentIds = readyAttachments.map((f) => f.id);
+    pendingAttachments.forEach((item) => {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    });
+    setPendingAttachments([]);
     setInput("");
     setHistoryIndex(null);
     draftInputRef.current = "";
@@ -399,6 +755,15 @@ export default function Chat({
         null,
         mode,
       );
+
+      if (attachmentIds.length > 0) {
+        await linkFilesToMessage(
+          attachmentIds,
+          conversationId,
+          savedUserMessage.id,
+          "attachment",
+        ).catch(() => {});
+      }
 
       if (isFirstMessage) {
         const title =
@@ -415,10 +780,11 @@ export default function Chat({
           role: "user",
           content: savedUserMessage.content,
           created_at: savedUserMessage.created_at,
+          attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
         },
       ]);
 
-      await streamAndPersistAssistantResponse(mode);
+      await streamAndPersistAssistantResponse(mode, content, attachmentIds);
 
       if (isFirstMessage) {
         void generateConversationTitle(conversationId)
@@ -502,7 +868,7 @@ export default function Chat({
       });
 
       const targetMode = isValidMode(updated.mode) ? updated.mode : mode;
-      await streamAndPersistAssistantResponse(targetMode);
+      await streamAndPersistAssistantResponse(targetMode, trimmed);
     } catch (error) {
       setEditError(String(error));
     } finally {
@@ -528,7 +894,7 @@ export default function Chat({
       });
 
       const targetMode = isValidMode(target.mode) ? target.mode : mode;
-      await streamAndPersistAssistantResponse(targetMode);
+      await streamAndPersistAssistantResponse(targetMode, target.prompt);
     } catch (error) {
       setMessages((previous) => [
         ...previous,
@@ -627,7 +993,48 @@ export default function Chat({
         />
       )}
 
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        onDragEnter={(e) => {
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setIsDragActive(true);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) {
+            setIsDragActive(false);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setIsDragActive(false);
+          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            void handleFilesSelected(e.dataTransfer.files);
+          }
+        }}
+      >
+        {/* Drag-and-drop overlay */}
+        {isDragActive && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#6b9cff] bg-[#0b1324]/85 backdrop-blur-xs">
+            <div className="flex flex-col items-center gap-2 text-center">
+              <div className="grid h-12 w-12 place-items-center rounded-2xl border border-[#6b9cff]/40 bg-[#477ff5]/20 text-[#9fc0ff]">
+                <Paperclip size={22} />
+              </div>
+              <div className="text-[14px] font-semibold text-white">
+                Drop files to attach to AERA
+              </div>
+              <div className="text-[11.5px] text-text-secondary">
+                PDF, DOCX, XLSX, CSV, PPTX, Images, Markdown, RTF, or Code
+              </div>
+            </div>
+          </div>
+        )}
         {/* Bilah kontrol percakapan di dalam AI Chat */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[rgba(180,198,225,0.08)] pb-2.5">
           <button
@@ -752,6 +1159,11 @@ export default function Chat({
               const timeLabel = formatMessageTime(message.created_at);
               const isUser = message.role === "user";
 
+              const isThinkingPlaceholder =
+                message.role === "assistant" &&
+                Boolean(message.isStreaming) &&
+                !message.content;
+
               return (
                 <div
                   key={message.id}
@@ -761,7 +1173,9 @@ export default function Chat({
                 >
                   {!isUser && (
                     <div
-                      className="grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[10px] bg-[rgba(100,143,255,0.13)] text-[#a9c0ff]"
+                      className={`grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[10px] bg-[rgba(100,143,255,0.13)] text-[#a9c0ff] ${
+                        isThinkingPlaceholder ? "aera-sparkle-pulse" : ""
+                      }`}
                       aria-hidden="true"
                     >
                       <Sparkles size={15} />
@@ -834,6 +1248,11 @@ export default function Chat({
                           </div>
                         </div>
                       </div>
+                    ) : isThinkingPlaceholder ? (
+                      <ThinkingStatus
+                        promptText={message.thinkingPrompt ?? ""}
+                        mode={message.thinkingMode ?? mode}
+                      />
                     ) : (
                       <div
                         className={`max-w-full min-w-0 rounded-[14px] border px-[15px] py-3 text-[13px] leading-[1.7] [overflow-wrap:anywhere] ${
@@ -845,32 +1264,126 @@ export default function Chat({
                         }`}
                       >
                         {message.role === "assistant" ? (
-                          message.isStreaming && !message.content ? (
-                            <div
-                              className="inline-flex items-center gap-[5px]"
-                              aria-label="Aera is thinking"
-                            >
-                              <span className="h-1.5 w-1.5 animate-chat-pulse rounded-full bg-[#8ab4ff]" />
-                              <span className="h-1.5 w-1.5 animate-chat-pulse rounded-full bg-[#8ab4ff] [animation-delay:0.2s]" />
-                              <span className="h-1.5 w-1.5 animate-chat-pulse rounded-full bg-[#8ab4ff] [animation-delay:0.4s]" />
-                              <span className="ml-1.5 text-[12.5px] text-[#9db0d1]">
-                                Aera is thinking...
-                              </span>
-                            </div>
-                          ) : (
-                            <MarkdownMessage
-                              content={message.content}
-                              onSelectOptions={(selectedText) => {
-                                setInput(selectedText);
-                                textareaRef.current?.focus();
-                              }}
-                            />
-                          )
+                          <MarkdownMessage
+                            content={message.content}
+                            onSelectOptions={handleSelectOptions}
+                          />
                         ) : (
                           message.content
                         )}
                       </div>
                     )}
+
+                    {/* Attached file cards (user messages) */}
+                    {message.attachments && message.attachments.length > 0 && (
+                      <div className="mt-1 flex flex-wrap justify-end gap-1.5">
+                        {message.attachments.map((file) => (
+                          <button
+                            key={file.id}
+                            type="button"
+                            onClick={() => setPreviewFileId(file.id)}
+                            className="inline-flex max-w-[260px] cursor-pointer items-center gap-2 rounded-xl border border-[#2b3f66] bg-[#101c33] px-2.5 py-1.5 text-left text-[11.5px] text-[#dce7fa] hover:border-[#6b9cff]/60 hover:bg-[#162645]"
+                            title={`Preview ${file.display_name}`}
+                          >
+                            <FileCategoryIcon category={file.category} size={14} />
+                            <span className="truncate font-medium">{file.display_name}</span>
+                            <span className="shrink-0 text-[10px] text-text-muted uppercase">
+                              {file.extension} · {formatFileSize(file.size_bytes)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Generated file cards (assistant messages) */}
+                    {message.generatedFiles && message.generatedFiles.length > 0 && (
+                      <div className="mt-1.5 flex w-full flex-col gap-2">
+                        {message.generatedFiles.map((file) => (
+                          <div
+                            key={file.id}
+                            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2b426b] bg-[#0e192e] px-3.5 py-2.5"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-border bg-elevated">
+                                <FileCategoryIcon category={file.category} size={15} />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="truncate text-[12.5px] font-semibold text-text">
+                                  {file.display_name}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-text-muted">
+                                  <span className="rounded bg-[#1a2945] px-1.5 py-0.5 font-semibold text-[#9ec0ff] uppercase">
+                                    {file.extension}
+                                  </span>
+                                  <span>{formatFileSize(file.size_bytes)}</span>
+                                  <span className="text-success">· Ready</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewFileId(file.id)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text"
+                              >
+                                <Eye size={12} />
+                                Preview
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void openStoredFile(file.id).catch((e) =>
+                                    emitToast(`Open failed: ${String(e)}`, "error"),
+                                  )
+                                }
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-text-secondary hover:bg-surface-hover hover:text-text"
+                              >
+                                <ExternalLink size={12} />
+                                Open
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void exportStoredFile(file.id)
+                                    .then((savedPath) =>
+                                      emitToast(`Saved to ${savedPath}`, "success"),
+                                    )
+                                    .catch((e) =>
+                                      emitToast(`Save failed: ${String(e)}`, "error"),
+                                    )
+                                }
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[rgba(130,163,255,0.35)] bg-[#477ff5]/20 px-2.5 py-1 text-[11px] font-semibold text-[#cfe0ff] hover:bg-[#477ff5]/30"
+                              >
+                                <Download size={12} />
+                                Save
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Subtle actual-model routing transparency indicator */}
+                    {message.role === "assistant" &&
+                      !message.isStreaming &&
+                      !message.isError &&
+                      (message.routing || message.model) && (
+                        <div
+                          className="mt-0.5 flex items-center gap-1.5 px-1 text-[10.5px] text-[#7f93b5]"
+                          title={
+                            message.routing?.routing_reason ??
+                            `Processed by ${message.model ?? ""}`
+                          }
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#6b9cff]/80" />
+                          <span>
+                            {message.routing
+                              ? `${message.routing.actual_model_display_name} · ${message.routing.routing_label}`
+                              : `${message.model}${message.mode ? ` · ${message.mode[0].toUpperCase()}${message.mode.slice(1)}` : ""}`}
+                          </span>
+                        </div>
+                      )}
 
                     {/* Bilah aksi pesan (tampil saat hover/focus) */}
                     {!isEditing && !message.isStreaming && (
@@ -946,7 +1459,261 @@ export default function Chat({
 
       {/* Area input dan kontrol mode AI */}
       <div className="mx-auto mt-3 w-full max-w-[850px] shrink-0">
-        <div className="flex min-h-16 w-full items-center gap-3 rounded-[20px] border border-white/10 bg-white/[0.045] py-2.5 pr-3 pl-5 focus-within:border-[#7298ff]">
+        {lastExecutionNotice && (
+          <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[rgba(101,214,164,0.35)] bg-[rgba(101,214,164,0.1)] px-3.5 py-2 text-[12px] text-[#aef0d0]">
+            <span>{lastExecutionNotice}</span>
+            <button
+              type="button"
+              onClick={() => setLastExecutionNotice(null)}
+              className="rounded p-0.5 text-[#aef0d0]/80 hover:text-white"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        {pendingProposals.length > 0 && (
+          <div className="mb-2.5 flex max-h-[240px] flex-col gap-2 overflow-y-auto">
+            {pendingProposals.map((prop) => {
+              let preview: Partial<ToolProposalPreview> | null = null;
+              try {
+                preview = JSON.parse(prop.payload_json) as Partial<ToolProposalPreview>;
+              } catch {
+                preview = null;
+              }
+              const isDestructive = preview?.risk_level === "high_risk_destructive";
+              const isCalendar = preview?.risk_level === "calendar_mutation";
+              const busy = approvingProposalId === prop.id;
+
+              return (
+                <div
+                  key={prop.id}
+                  className={`flex flex-col gap-2 rounded-xl border px-3.5 py-3 text-[12px] ${
+                    isDestructive
+                      ? "border-[rgba(255,125,141,0.45)] bg-[rgba(255,125,141,0.1)]"
+                      : isCalendar
+                        ? "border-[rgba(107,156,255,0.4)] bg-[rgba(107,156,255,0.1)]"
+                        : "border-[rgba(107,156,255,0.3)] bg-[rgba(22,34,53,0.92)]"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 font-semibold text-[#e8edf8]">
+                        <span>{prop.title}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[9.5px] font-bold uppercase ${
+                            isDestructive
+                              ? "bg-danger/20 text-[#ffb0ba]"
+                              : isCalendar
+                                ? "bg-accent/20 text-[#cfe2ff]"
+                                : "bg-white/10 text-text-secondary"
+                          }`}
+                        >
+                          {isDestructive
+                            ? "Confirmation Required"
+                            : isCalendar
+                              ? "Calendar Proposal"
+                              : "Task Proposal"}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-text-secondary">{prop.summary}</div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          void rejectAIProposal(prop.id).then(() => {
+                            setPendingProposals((prev) => prev.filter((p) => p.id !== prop.id));
+                            emitToast("Proposal rejected.", "info");
+                          });
+                        }}
+                        className="rounded-lg border border-border bg-white/[0.04] px-2.5 py-1 text-[11px] text-text-secondary hover:text-text"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setApprovingProposalId(prop.id);
+                          void approveChatToolProposal(prop.id)
+                            .then((outcome) => {
+                              setPendingProposals((prev) => prev.filter((p) => p.id !== prop.id));
+                              emitProductivityUpdated(outcome.affected_domains);
+                              setLastExecutionNotice(`Verified: ${outcome.summary}`);
+                              emitToast(outcome.summary, "success");
+                            })
+                            .catch((e) => emitToast(String(e), "error"))
+                            .finally(() => setApprovingProposalId(null));
+                        }}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                          isDestructive
+                            ? "bg-danger/25 text-[#ffb0ba] hover:bg-danger/35"
+                            : "bg-success/20 text-success hover:bg-success/30"
+                        }`}
+                      >
+                        {busy
+                          ? "Applying..."
+                          : isDestructive
+                            ? "Confirm & Execute"
+                            : "Approve"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {preview && (preview.task_title || preview.start_at || preview.deadline || preview.calendar_name) && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-lg bg-bg/50 px-2.5 py-1.5 text-[11px] text-text-secondary">
+                      {preview.task_title && (
+                        <span>
+                          <strong className="text-text">Task:</strong> {preview.task_title}
+                        </span>
+                      )}
+                      {preview.project_name && (
+                        <span>
+                          <strong className="text-text">Project:</strong> {preview.project_name}
+                        </span>
+                      )}
+                      {preview.priority && (
+                        <span>
+                          <strong className="text-text">Priority:</strong> {preview.priority}
+                        </span>
+                      )}
+                      {preview.deadline && (
+                        <span>
+                          <strong className="text-text">Deadline:</strong>{" "}
+                          {new Date(preview.deadline).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      )}
+                      {preview.calendar_name && (
+                        <span>
+                          <strong className="text-text">Calendar:</strong> {preview.calendar_name}
+                        </span>
+                      )}
+                      {preview.start_at && preview.end_at && (
+                        <span>
+                          <strong className="text-text">Time:</strong>{" "}
+                          {new Date(preview.start_at).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}{" "}
+                          –{" "}
+                          {new Date(preview.end_at).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      )}
+                      {preview.estimated_minutes != null && (
+                        <span>
+                          <strong className="text-text">Duration:</strong> {preview.estimated_minutes}m
+                        </span>
+                      )}
+                      {preview.task_session_relationship && (
+                        <span className="w-full text-[10.5px] text-accent">
+                          {preview.task_session_relationship}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {/* Pending file attachments bar */}
+        {pendingAttachments.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-2">
+            {pendingAttachments.map((item) => (
+              <div
+                key={item.localId}
+                className={`flex max-w-[270px] items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11.5px] ${
+                  item.status === "error"
+                    ? "border-danger/35 bg-danger/10 text-[#ffb0ba]"
+                    : "border-[#2b3c5e] bg-[#0e182b] text-[#e8edf8]"
+                }`}
+              >
+                {item.previewUrl ? (
+                  <img
+                    src={item.previewUrl}
+                    alt={item.filename}
+                    className="h-7 w-7 shrink-0 rounded-md object-cover"
+                  />
+                ) : item.status === "uploading" ? (
+                  <Loader2 size={14} className="shrink-0 animate-spin text-accent" />
+                ) : item.status === "error" ? (
+                  <AlertCircle size={14} className="shrink-0 text-danger" />
+                ) : (
+                  <FileCategoryIcon category={item.file?.category ?? "document"} size={14} />
+                )}
+
+                <button
+                  type="button"
+                  disabled={!item.file}
+                  onClick={() => {
+                    if (item.file) setPreviewFileId(item.file.id);
+                  }}
+                  className="min-w-0 flex-1 cursor-pointer bg-transparent text-left disabled:cursor-default"
+                  title={item.error ?? item.filename}
+                >
+                  <div className="truncate font-medium">{item.filename}</div>
+                  <div className="text-[10px] text-text-muted">
+                    {item.status === "uploading"
+                      ? "Uploading..."
+                      : item.status === "error"
+                        ? "Failed"
+                        : `${(item.file?.extension ?? "").toUpperCase()} · ${formatFileSize(item.sizeBytes)}`}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => removePendingAttachment(item.localId)}
+                  className="cursor-pointer rounded-md p-1 text-text-muted hover:bg-white/10 hover:text-text"
+                  aria-label={`Remove ${item.filename}`}
+                  title="Remove attachment"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept={ACCEPTED_FILE_EXTENSIONS}
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleFilesSelected(e.target.files);
+            }
+            e.target.value = "";
+          }}
+        />
+
+        <div className="flex min-h-16 w-full items-center gap-2.5 rounded-[20px] border border-white/10 bg-white/[0.045] py-2.5 pr-3 pl-3 focus-within:border-[#7298ff]">
+          <button
+            type="button"
+            disabled={!conversationId || isLoading}
+            onClick={() => fileInputRef.current?.click()}
+            className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border border-white/10 bg-white/[0.05] p-0 text-[#b9ceff] hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
+            title="Attach files (PDF, DOCX, XLSX, CSV, PPTX, Images, Code)"
+            aria-label="Attach files"
+          >
+            <Paperclip size={15} />
+          </button>
+
           <textarea
             ref={textareaRef}
             className="m-0 max-h-[140px] min-h-10 w-full min-w-0 flex-1 resize-none overflow-y-auto border-none bg-transparent py-2.5 text-left font-inherit text-[14px] leading-5 text-white shadow-none outline-none placeholder:text-white/40 placeholder:opacity-100"
@@ -978,15 +1745,41 @@ export default function Chat({
               <Square size={13} fill="currentColor" />
             </button>
           ) : (
-            <button
-              type="button"
-              className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border-none bg-[#527ff0] p-0 text-white disabled:cursor-not-allowed disabled:opacity-40"
-              onClick={() => void handleSend()}
-              disabled={!input.trim()}
-              aria-label="Send message"
-            >
-              <Send size={15} strokeWidth={2} />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border border-white/10 bg-white/[0.05] p-0 text-[#b9ceff] hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={!input.trim() || isProposingTask}
+                title="Turn message into a reviewable Task Proposal"
+                aria-label="Propose task from message"
+                onClick={() => {
+                  const text = input.trim();
+                  if (!text) return;
+                  setIsProposingTask(true);
+                  void proposeTasksFromText(text, conversationId ?? undefined)
+                    .then((prop) => {
+                      setPendingProposals((prev) => [prop, ...prev.filter((p) => p.id !== prop.id)]);
+                      emitToast("Task proposal generated for your review.", "info");
+                    })
+                    .catch((e) => emitToast(String(e), "error"))
+                    .finally(() => setIsProposingTask(false));
+                }}
+              >
+                <CheckSquare size={15} />
+              </button>
+              <button
+                type="button"
+                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border-none bg-[#527ff0] p-0 text-white disabled:cursor-not-allowed disabled:opacity-40"
+                onClick={() => void handleSend()}
+                disabled={
+                  !input.trim() &&
+                  !pendingAttachments.some((a) => a.status === "ready")
+                }
+                aria-label="Send message"
+              >
+                <Send size={15} strokeWidth={2} />
+              </button>
+            </div>
           )}
         </div>
 
@@ -1019,6 +1812,10 @@ export default function Chat({
         </div>
       </div>
     </div>
+      <FilePreviewModal
+        fileId={previewFileId}
+        onClose={() => setPreviewFileId(null)}
+      />
     </div>
   );
 }

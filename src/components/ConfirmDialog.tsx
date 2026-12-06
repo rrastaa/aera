@@ -98,7 +98,7 @@ export default function ConfirmDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[1000] flex items-center justify-center bg-[rgba(5,8,16,0.68)] p-5 backdrop-blur-[8px]"
+      className="fixed top-0 right-0 bottom-0 left-[var(--sidebar-offset,230px)] z-[1000] flex items-center justify-center bg-[rgba(5,8,16,0.68)] p-5 backdrop-blur-[8px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !loading) {
           onCancel();

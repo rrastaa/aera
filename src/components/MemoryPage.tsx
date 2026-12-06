@@ -21,6 +21,7 @@ import {
   type MemoryCategory,
   type PersonalMemory,
 } from "../services/memory";
+import { usePersistentState } from "../services/uiPreferences";
 
 const CATEGORY_OPTIONS: { id: MemoryCategory; label: string }[] = [
   { id: "personal", label: "Personal" },
@@ -60,9 +61,24 @@ export default function MemoryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  // Filter & search
-  const [selectedCategory, setSelectedCategory] = useState<MemoryCategory | "all">("all");
-  const [searchQuery, setSearchQuery] = useState("");
+  // Filter & search (persisted across tabs & restarts)
+  const [selectedCategory, setSelectedCategory] = usePersistentState<MemoryCategory | "all">(
+    "memory:category",
+    "all",
+    (v): v is MemoryCategory | "all" =>
+      v === "all" ||
+      v === "personal" ||
+      v === "preferences" ||
+      v === "projects" ||
+      v === "learning" ||
+      v === "goals" ||
+      v === "general",
+  );
+  const [searchQuery, setSearchQuery] = usePersistentState<string>(
+    "memory:search",
+    "",
+    (v): v is string => typeof v === "string",
+  );
 
   // Add new memory form
   const [showAddForm, setShowAddForm] = useState(false);
@@ -221,7 +237,7 @@ export default function MemoryPage() {
     "inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[rgba(255,125,141,0.2)] bg-[rgba(255,125,141,0.08)] px-[14px] text-[11px] font-semibold text-danger hover:bg-[rgba(255,125,141,0.15)]";
 
   return (
-    <div className="flex max-w-[1020px] flex-col gap-4">
+    <div className="flex max-w-[1020px] flex-col gap-4 [[data-fullscreen=true]_&]:max-w-none">
       {/* Toolbar: search + add button */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative flex min-w-[220px] flex-1 items-center">
@@ -473,10 +489,10 @@ export default function MemoryPage() {
         )}
       </div>
 
-      {/* Focused Bottom Pop-up untuk Detail / Edit Memory (solid dark-navy tanpa glass) */}
+      {/* Focused Bottom Pop-up untuk Detail / Edit Memory sejajar persis dengan konten tab Memory */}
       {selectedMemory && (
         <div
-          className="fixed inset-0 z-[900] flex items-end justify-center bg-[rgba(5,8,16,0.72)] p-4 sm:p-6"
+          className="fixed top-0 right-0 bottom-0 left-[var(--sidebar-offset,230px)] z-[900] flex items-end justify-start bg-[rgba(5,8,16,0.72)] px-10 py-6 max-[1050px]:px-6"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget && !savingEdit) {
               setSelectedMemory(null);
@@ -488,7 +504,7 @@ export default function MemoryPage() {
             role="dialog"
             aria-modal="true"
             aria-label={isEditing ? "Edit memory" : "Memory details"}
-            className="relative flex w-full max-w-[680px] animate-toast-slide-in flex-col gap-4 rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-5 shadow-[0_24px_60px_rgba(2,6,16,0.85)]"
+            className="relative flex w-full max-w-[1020px] animate-toast-slide-in flex-col gap-4 rounded-2xl border border-[#2b3c5e] bg-[#0d1628] p-5 shadow-[0_24px_60px_rgba(2,6,16,0.85)]"
           >
             <div className="flex items-center justify-between border-b border-[#1e2b45] pb-3">
               <div className="flex items-center gap-2 text-[11px] font-bold tracking-[1.2px] text-[#8baeff]">

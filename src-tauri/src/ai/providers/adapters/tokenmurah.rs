@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
 
 use crate::ai::error::AIError;
 use crate::ai::providers::{
-    AIMessage, AIProvider, AIRequest, AIResponse, StreamCancelToken, StreamProvider,
-    await_or_cancel,
+    AIFileAttachment, AIMessage, AIProvider, AIRequest, AIResponse, StreamCancelToken,
+    StreamProvider, VariantCapableProvider, await_or_cancel,
 };
 
 use super::ProviderConfig;
@@ -23,21 +25,38 @@ pub struct TokenMurahProvider {
     config: ProviderConfig,
 }
 
+impl std::fmt::Debug for TokenMurahProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenMurahProvider")
+            .field("base_url", &self.config.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("timeout", &self.config.timeout)
+            .finish()
+    }
+}
+
 impl TokenMurahProvider {
+    #[allow(dead_code)]
     pub fn new(config: ProviderConfig) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            config,
-        }
+        Self::with_client(super::build_shared_http_client(), config)
     }
 
+    pub fn with_client(client: reqwest::Client, config: ProviderConfig) -> Self {
+        Self { client, config }
+    }
+
+    #[allow(dead_code)]
     pub async fn list_models(&self) -> Result<Vec<String>, String> {
+        self.list_models_for_key(&self.config.api_key).await
+    }
+
+    pub async fn list_models_for_key(&self, api_key: &str) -> Result<Vec<String>, String> {
         let endpoint = format!("{}/models", self.config.base_url.trim_end_matches('/'));
 
         let response = self
             .client
             .get(&endpoint)
-            .bearer_auth(&self.config.api_key)
+            .bearer_auth(api_key)
             .send()
             .await
             .map_err(|error| format!("TokenMurah connection error: {error}"))?;
@@ -61,7 +80,6 @@ impl TokenMurahProvider {
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
-    max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
 }
@@ -69,7 +87,23 @@ struct ChatRequest<'a> {
 #[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    content: ChatMessageContent<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ChatMessageContent<'a> {
+    Text(&'a str),
+    Parts(Vec<serde_json::Value>),
+}
+
+impl PartialEq<&str> for ChatMessageContent<'_> {
+    fn eq(&self, other: &&str) -> bool {
+        match self {
+            ChatMessageContent::Text(s) => s == other,
+            ChatMessageContent::Parts(_) => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -102,13 +136,65 @@ struct StreamDelta {
     content: Option<String>,
 }
 
-// Memetakan seluruh AIMessage ke format pesan OpenAI-compatible dengan role dan content asli
+// Memetakan seluruh AIMessage ke format pesan OpenAI-compatible dengan dukungan lampiran multimodal
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_chat_messages(messages: &[AIMessage]) -> Vec<ChatMessage<'_>> {
+    build_chat_messages_with_attachments(messages, &[])
+}
+
+fn build_chat_messages_with_attachments<'a>(
+    messages: &'a [AIMessage],
+    attachments: &[AIFileAttachment],
+) -> Vec<ChatMessage<'a>> {
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user");
     messages
         .iter()
-        .map(|msg| ChatMessage {
-            role: &msg.role,
-            content: &msg.content,
+        .enumerate()
+        .map(|(idx, msg)| {
+            if !attachments.is_empty() && Some(idx) == last_user_idx {
+                let mut parts: Vec<serde_json::Value> = vec![serde_json::json!({
+                    "type": "text",
+                    "text": msg.content,
+                })];
+                for att in attachments {
+                    if att.mime_type.starts_with("image/") {
+                        if let Some(b64) = &att.inline_base64 {
+                            parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{};base64,{}", att.mime_type, b64)
+                                }
+                            }));
+                            continue;
+                        }
+                    }
+                    if let Some(text) = &att.adapted_text {
+                        parts.push(serde_json::json!({
+                            "type": "text",
+                            "text": text,
+                        }));
+                    } else if att.mime_type.eq_ignore_ascii_case("application/pdf") {
+                        if let Some(b64) = &att.inline_base64 {
+                            parts.push(serde_json::json!({
+                                "type": "file",
+                                "file": {
+                                    "filename": att.filename,
+                                    "file_data": format!("data:application/pdf;base64,{}", b64)
+                                }
+                            }));
+                        }
+                    }
+                }
+                ChatMessage {
+                    role: &msg.role,
+                    content: ChatMessageContent::Parts(parts),
+                }
+            } else {
+                ChatMessage {
+                    role: &msg.role,
+                    content: ChatMessageContent::Text(&msg.content),
+                }
+            }
         })
         .collect()
 }
@@ -143,10 +229,11 @@ fn parse_sse_line(line: &str) -> Result<Option<String>, ()> {
 }
 
 impl TokenMurahProvider {
-    // Mengirim request streaming SSE dan meneruskan chunk secara progresif dengan pembatalan responsif
-    pub async fn generate_stream<F>(
+    // Mengirim request streaming SSE dengan kredensial eksplisit dan meneruskan chunk secara progresif
+    pub async fn generate_stream_for_key<F>(
         &self,
         request: AIRequest,
+        api_key: &str,
         cancel_token: &StreamCancelToken,
         mut on_chunk: F,
     ) -> Result<AIResponse, AIError>
@@ -164,15 +251,15 @@ impl TokenMurahProvider {
 
         let payload = ChatRequest {
             model: &request.model,
-            messages: build_chat_messages(&request.messages),
-            max_tokens: 1024,
+            messages: build_chat_messages_with_attachments(&request.messages, &request.attachments),
             stream: Some(true),
         };
 
         let send_result = await_or_cancel(
             self.client
                 .post(&endpoint)
-                .bearer_auth(&self.config.api_key)
+                .bearer_auth(api_key)
+                .timeout(self.config.timeout)
                 .json(&payload)
                 .send(),
             cancel_token,
@@ -241,11 +328,11 @@ impl TokenMurahProvider {
             ));
         }
 
-        Ok(AIResponse {
-            content: full_content,
-            model: request.model,
-            provider: StreamProvider::name(self).to_string(),
-        })
+        Ok(AIResponse::new(
+            full_content,
+            request.model,
+            StreamProvider::name(self).to_string(),
+        ))
     }
 }
 
@@ -272,6 +359,60 @@ fn classify_request_error(error: reqwest::Error) -> AIError {
     }
 }
 
+impl TokenMurahProvider {
+    pub async fn generate_for_key(
+        &self,
+        request: AIRequest,
+        api_key: &str,
+    ) -> Result<AIResponse, AIError> {
+        let endpoint = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
+
+        let payload = ChatRequest {
+            model: &request.model,
+            messages: build_chat_messages_with_attachments(&request.messages, &request.attachments),
+            stream: None,
+        };
+
+        let response = self
+            .client
+            .post(&endpoint)
+            .bearer_auth(api_key)
+            .timeout(self.config.timeout)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(classify_request_error)?;
+
+        let status = response.status();
+
+        let body = response.text().await.map_err(classify_request_error)?;
+
+        if !status.is_success() {
+            return Err(classify_http_error(status));
+        }
+
+        let result: ChatResponse =
+            serde_json::from_str(&body).map_err(|error| AIError::Unknown(error.to_string()))?;
+
+        let content = result
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| AIError::Unknown("TokenMurah returned no choices".to_string()))?
+            .message
+            .content;
+
+        Ok(AIResponse::new(
+            content,
+            request.model,
+            AIProvider::name(self).to_string(),
+        ))
+    }
+}
+
 impl AIProvider for TokenMurahProvider {
     fn name(&self) -> &str {
         "TokenMurah"
@@ -280,55 +421,8 @@ impl AIProvider for TokenMurahProvider {
     fn generate(
         &self,
         request: AIRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AIResponse, AIError>> + Send + '_>>
-    {
-        Box::pin(async move {
-            let endpoint = format!(
-                "{}/chat/completions",
-                self.config.base_url.trim_end_matches('/')
-            );
-
-            let payload = ChatRequest {
-                model: &request.model,
-                messages: build_chat_messages(&request.messages),
-                max_tokens: 1024,
-                stream: None,
-            };
-
-            let response = self
-                .client
-                .post(&endpoint)
-                .bearer_auth(&self.config.api_key)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(classify_request_error)?;
-
-            let status = response.status();
-
-            let body = response.text().await.map_err(classify_request_error)?;
-
-            if !status.is_success() {
-                return Err(classify_http_error(status));
-            }
-
-            let result: ChatResponse =
-                serde_json::from_str(&body).map_err(|error| AIError::Unknown(error.to_string()))?;
-
-            let content = result
-                .choices
-                .into_iter()
-                .next()
-                .ok_or_else(|| AIError::Unknown("TokenMurah returned no choices".to_string()))?
-                .message
-                .content;
-
-            Ok(AIResponse {
-                content,
-                model: request.model,
-                provider: AIProvider::name(self).to_string(),
-            })
-        })
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + '_>> {
+        Box::pin(async move { self.generate_for_key(request, &self.config.api_key).await })
     }
 }
 
@@ -337,15 +431,46 @@ impl StreamProvider for TokenMurahProvider {
         "TokenMurah"
     }
 
-    // Mendelegasikan streaming ke method generate_stream yang sudah ada
+    // Mendelegasikan streaming ke method generate_stream_for_key tanpa duplikasi kode
     fn stream_generate<'a>(
         &'a self,
         request: AIRequest,
         cancel_token: &'a StreamCancelToken,
         on_chunk: &'a mut (dyn FnMut(&str) -> bool + Send),
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AIResponse, AIError>> + Send + 'a>>
-    {
-        Box::pin(self.generate_stream(request, cancel_token, on_chunk))
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        Box::pin(self.generate_stream_for_key(
+            request,
+            &self.config.api_key,
+            cancel_token,
+            on_chunk,
+        ))
+    }
+}
+
+impl VariantCapableProvider for TokenMurahProvider {
+    fn generate_with_api_key<'a>(
+        &'a self,
+        request: AIRequest,
+        api_key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        Box::pin(self.generate_for_key(request, api_key))
+    }
+
+    fn stream_generate_with_api_key<'a>(
+        &'a self,
+        request: AIRequest,
+        api_key: &'a str,
+        cancel_token: &'a StreamCancelToken,
+        on_chunk: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        Box::pin(self.generate_stream_for_key(request, api_key, cancel_token, on_chunk))
+    }
+
+    fn list_models_with_api_key<'a>(
+        &'a self,
+        api_key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        Box::pin(self.list_models_for_key(api_key))
     }
 }
 

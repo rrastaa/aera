@@ -3,6 +3,7 @@ import {
   MessageCircle,
   CheckSquare,
   CalendarDays,
+  FolderOpen,
   Brain,
   Library,
   History,
@@ -19,6 +20,7 @@ export type Page =
   | "chat"
   | "tasks"
   | "scheduling"
+  | "files"
   | "flows"
   | "memory"
   | "knowledge"
@@ -39,6 +41,7 @@ const workspaceItems: NavItem[] = [
   { id: "chat", label: "AI Chat", icon: MessageCircle },
   { id: "tasks", label: "Tasks", icon: CheckSquare },
   { id: "scheduling", label: "Scheduling", icon: CalendarDays },
+  { id: "files", label: "Files", icon: FolderOpen },
   { id: "flows", label: "Flows", icon: DiagramFlowHorizontalIcon },
 ];
 
@@ -129,21 +132,12 @@ export default function Sidebar({
   return (
     <aside className="scrollbar-transparent flex h-full w-full flex-col overflow-x-hidden overflow-y-auto rounded-[18px] border border-[rgba(155,190,255,0.2)] bg-gradient-to-b from-[rgba(22,36,64,0.95)] to-[rgba(13,22,40,0.94)] px-[14px] pt-[18px] pb-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-[28px] backdrop-saturate-[140%]">
       {/* Brand identity (area drag window macOS) */}
-      <div
-        className="mb-[22px] flex shrink-0 select-none items-center gap-3 px-2.5 py-1"
-        data-tauri-drag-region
-      >
-        <div
-          className="flex h-[34px] w-[34px] items-center justify-center rounded-[11px] bg-gradient-to-br from-[#79aaff] to-[#3978e8] text-white shadow-[0_4px_16px_rgba(57,120,232,0.25)]"
-          data-tauri-drag-region
-        >
+      <div className="mb-[22px] flex shrink-0 select-none items-center gap-3 px-2.5 py-1">
+        <div className="flex h-[34px] w-[34px] items-center justify-center rounded-[11px] bg-gradient-to-br from-[#79aaff] to-[#3978e8] text-white shadow-[0_4px_16px_rgba(57,120,232,0.25)]">
           <Sparkles size={20} />
         </div>
 
-        <span
-          className="text-[19px] font-bold tracking-[0.08em]"
-          data-tauri-drag-region
-        >
+        <span className="text-[19px] font-bold tracking-[0.08em]">
           AERA
         </span>
       </div>

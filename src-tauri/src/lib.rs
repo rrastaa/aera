@@ -1,6 +1,9 @@
 mod ai;
 mod commands;
 mod database;
+mod files;
+mod native;
+mod productivity;
 mod security;
 mod state;
 
@@ -25,6 +28,15 @@ const SIDEBAR_FULLSCREEN_PADDING: f64 = 12.0;
 struct SidebarCursorPayload {
     x: f64,
     y: f64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct MainWindowBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    is_fullscreen: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -73,18 +85,24 @@ mod macos_hover {
             Encoding::Struct("CGRect", &[NSPoint::ENCODING, NSSize::ENCODING]);
     }
 
-    pub fn apply_cursor(pointing: bool) {
+    pub fn apply_cursor_kind(kind: &str) {
+        let pointing = kind == "pointer";
         POINTING_ACTIVE.store(pointing, Ordering::Relaxed);
         unsafe {
-            let cursor: *mut AnyObject = if pointing {
-                msg_send![class!(NSCursor), pointingHandCursor]
-            } else {
-                msg_send![class!(NSCursor), arrowCursor]
+            let cursor: *mut AnyObject = match kind {
+                "pointer" => msg_send![class!(NSCursor), pointingHandCursor],
+                "ew-resize" => msg_send![class!(NSCursor), resizeLeftRightCursor],
+                "ns-resize" => msg_send![class!(NSCursor), resizeUpDownCursor],
+                _ => msg_send![class!(NSCursor), arrowCursor],
             };
             if !cursor.is_null() {
                 let _: () = msg_send![cursor, set];
             }
         }
+    }
+
+    pub fn apply_cursor(pointing: bool) {
+        apply_cursor_kind(if pointing { "pointer" } else { "default" });
     }
 
     pub fn start_tracker(app_handle: AppHandle) {
@@ -104,8 +122,10 @@ mod macos_hover {
                         was_inside = false;
                         last_x = -1.0;
                         last_y = -1.0;
-                        let _ = sidebar_win
-                            .emit("aera:sidebar-cursor", SidebarCursorPayload { x: -1.0, y: -1.0 });
+                        let _ = sidebar_win.emit(
+                            "aera:sidebar-cursor",
+                            SidebarCursorPayload { x: -1.0, y: -1.0 },
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(120));
                     continue;
@@ -210,6 +230,68 @@ fn set_sidebar_cursor_pointer(pointing: bool, app: tauri::AppHandle) {
     }
 }
 
+#[tauri::command]
+fn set_sidebar_cursor_kind(kind: String, app: tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            macos_hover::apply_cursor_kind(&kind);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kind, app);
+    }
+}
+
+#[tauri::command]
+fn get_main_window_bounds(app: tauri::AppHandle) -> Result<MainWindowBounds, String> {
+    let main_win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let scale = main_win.scale_factor().unwrap_or(1.0);
+    let pos = main_win
+        .outer_position()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
+    let size = main_win
+        .inner_size()
+        .map_err(|e| e.to_string())?
+        .to_logical::<f64>(scale);
+    let is_fullscreen = main_win.is_fullscreen().unwrap_or(false);
+    Ok(MainWindowBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        is_fullscreen,
+    })
+}
+
+#[tauri::command]
+fn set_main_window_bounds(
+    x: f64,
+    y: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let main_win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    if main_win.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let _ = main_win.set_position(LogicalPosition::new(x, y));
+    if let (Some(w), Some(h)) = (width, height) {
+        let clamped_w = w.max(760.0);
+        let clamped_h = h.max(580.0);
+        let _ = main_win.set_size(LogicalSize::new(clamped_w, clamped_h));
+    }
+    sync_sidebar_to_main(&app);
+    Ok(())
+}
+
 // Menyelaraskan posisi, ukuran, dan visibilitas floating sidebar terhadap main window
 fn sync_sidebar_to_main(app_handle: &tauri::AppHandle) {
     let Some(main_win) = app_handle.get_webview_window("main") else {
@@ -228,6 +310,7 @@ fn sync_sidebar_to_main(app_handle: &tauri::AppHandle) {
 
     let is_fullscreen = main_win.is_fullscreen().unwrap_or(false);
     let _ = main_win.emit("aera:fullscreen-changed", is_fullscreen);
+    let _ = sidebar_win.emit("aera:fullscreen-changed", is_fullscreen);
 
     let scale = main_win.scale_factor().unwrap_or(1.0);
     if let (Ok(pos), Ok(size)) = (main_win.outer_position(), main_win.inner_size()) {
@@ -269,7 +352,29 @@ pub fn run() {
 
             let database = database::Database::new(&database_path)?;
 
+            // Jalankan migrasi kredensial provider-level lama ke provider_variants secara aman & idempoten
+            let credential_store = security::EncryptedVaultStore::new(&app_data_dir);
+            let _ = ai::variant_migration::migrate_legacy_provider_credentials(
+                &database,
+                &credential_store,
+            );
+
+            // Pulihkan & sinkronkan jadwal reminder yang tertunda setelah restart aplikasi
+            let _ = productivity::reminders::reconcile_and_deliver_due_reminders(&database);
+
             app.manage(AppState::new(database, app_data_dir.clone()));
+
+            // Background worker ringan untuk mengeksekusi reminder meskipun tampilan chat ditutup
+            let reminder_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let state = reminder_handle.state::<AppState>();
+                    let _ = productivity::reminders::reconcile_and_deliver_due_reminders(
+                        &state.database,
+                    );
+                }
+            });
 
             let ai_gateway = Arc::new(AIGateway::new());
             app.manage(ai_gateway);
@@ -348,6 +453,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::system::get_app_status,
             set_sidebar_cursor_pointer,
+            set_sidebar_cursor_kind,
+            get_main_window_bounds,
+            set_main_window_bounds,
             commands::database::get_database_status,
             commands::conversation::create_conversation,
             commands::conversation::list_conversations,
@@ -370,6 +478,22 @@ pub fn run() {
             commands::security::save_api_key,
             commands::security::has_api_key,
             commands::security::delete_api_key,
+            commands::security::list_provider_credential_statuses,
+            commands::security::get_credential_storage_security_info,
+            commands::variant::list_provider_variants,
+            commands::variant::create_provider_variant,
+            commands::variant::update_provider_variant,
+            commands::variant::set_provider_variant_enabled,
+            commands::variant::inspect_provider_variant_impact,
+            commands::variant::delete_provider_variant,
+            commands::variant::save_provider_variant_credential,
+            commands::variant::delete_provider_variant_credential,
+            commands::variant::list_provider_variant_statuses,
+            commands::ai::list_providers_metadata,
+            commands::ai::get_routing_config,
+            commands::ai::save_routing_config,
+            commands::ai::list_provider_models,
+            commands::ai::list_unified_model_catalog,
             commands::ai::list_tokenmurah_models,
             commands::settings::set_app_setting,
             commands::settings::get_app_setting,
@@ -380,6 +504,76 @@ pub fn run() {
             commands::memory::create_memory,
             commands::memory::update_memory,
             commands::memory::delete_memory,
+            commands::productivity::create_project,
+            commands::productivity::list_projects,
+            commands::productivity::update_project,
+            commands::productivity::delete_project,
+            commands::productivity::create_task,
+            commands::productivity::get_task,
+            commands::productivity::list_tasks,
+            commands::productivity::update_task,
+            commands::productivity::transition_task_status,
+            commands::productivity::archive_task,
+            commands::productivity::delete_task,
+            commands::productivity::create_subtask,
+            commands::productivity::update_subtask,
+            commands::productivity::delete_subtask,
+            commands::productivity::list_calendars,
+            commands::productivity::create_calendar,
+            commands::productivity::update_calendar,
+            commands::productivity::delete_calendar,
+            commands::productivity::list_calendar_events,
+            commands::productivity::create_calendar_event,
+            commands::productivity::update_calendar_event,
+            commands::productivity::delete_calendar_event,
+            commands::productivity::detect_calendar_conflicts,
+            commands::productivity::schedule_task_session,
+            commands::productivity::list_task_sessions,
+            commands::productivity::update_task_session_status,
+            commands::productivity::list_external_connections,
+            commands::productivity::get_native_permissions_status,
+            commands::productivity::connect_apple_calendar,
+            commands::productivity::connect_apple_reminders,
+            commands::productivity::list_apple_reminder_lists,
+            commands::productivity::get_apple_reminders_sync_config,
+            commands::productivity::save_apple_reminders_sync_config,
+            commands::productivity::get_google_oauth_client_status,
+            commands::productivity::save_google_oauth_client_config,
+            commands::productivity::start_google_calendar_oauth,
+            commands::productivity::complete_google_calendar_oauth,
+            commands::productivity::disconnect_external_connection,
+            commands::productivity::list_external_calendar_mappings,
+            commands::productivity::configure_external_calendar_mapping,
+            commands::productivity::trigger_external_sync,
+            commands::productivity::list_sync_conflicts,
+            commands::productivity::resolve_sync_conflict,
+            commands::productivity::dismiss_all_sync_conflicts,
+            commands::productivity::request_notification_permission,
+            commands::productivity::list_reminder_schedules,
+            commands::productivity::schedule_daily_briefing_reminder,
+            commands::productivity::get_working_hours_config,
+            commands::productivity::save_working_hours_config,
+            commands::productivity::propose_tasks_from_text,
+            commands::productivity::generate_ai_schedule_proposal,
+            commands::productivity::list_ai_proposals,
+            commands::productivity::approve_ai_proposal,
+            commands::productivity::reject_ai_proposal,
+            commands::productivity::get_productivity_insights,
+            commands::productivity::list_productivity_tools,
+            commands::productivity::execute_productivity_tool,
+            commands::productivity::list_conversation_pending_proposals,
+            commands::productivity::approve_chat_tool_proposal,
+            commands::files::upload_file_attachment,
+            commands::files::link_files_to_message,
+            commands::files::list_files,
+            commands::files::list_conversation_files,
+            commands::files::get_file_preview,
+            commands::files::rename_stored_file,
+            commands::files::delete_stored_file,
+            commands::files::export_stored_file,
+            commands::files::open_stored_file,
+            commands::files::list_file_tools,
+            commands::files::execute_file_tool_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aera");

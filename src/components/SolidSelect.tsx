@@ -14,6 +14,7 @@ interface SolidSelectProps {
   searchable?: boolean;
   allowClear?: boolean;
   clearLabel?: string;
+  allowCustomValue?: boolean;
   emptyText?: string;
   menuPlacement?: "bottom" | "top";
   onChange: (value: string) => void;
@@ -28,6 +29,7 @@ export default function SolidSelect({
   searchable = false,
   allowClear = false,
   clearLabel = "None",
+  allowCustomValue = false,
   emptyText = "No options available.",
   menuPlacement = "bottom",
   onChange,
@@ -188,6 +190,27 @@ export default function SolidSelect({
                 {!value && <Check size={14} className="shrink-0 text-[#7298ff]" />}
               </button>
             )}
+
+            {allowCustomValue &&
+              query.trim().length > 0 &&
+              !/\s/.test(query.trim()) &&
+              !normalizedOptions.some((opt) => opt.value === query.trim()) && (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] border border-dashed border-[#355084] bg-[#12203b] px-2.5 py-2 text-left text-[11px] text-[#b4cdff] hover:bg-[#192c50]"
+                  onClick={() => {
+                    onChange(query.trim());
+                    setOpen(false);
+                  }}
+                >
+                  <span className="truncate">
+                    Use custom API model ID: <strong>{query.trim()}</strong>{" "}
+                    (unverified)
+                  </span>
+                </button>
+              )}
 
             {filteredOptions.length === 0 ? (
               <div className="px-3 py-[14px] text-center text-[11px] text-text-muted">

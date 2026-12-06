@@ -8,28 +8,53 @@ interface SidebarCursorPayload {
   y: number;
 }
 
+interface MainWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_fullscreen: boolean;
+}
+
+const LEFT_RESIZE_EDGE_PX = 7;
+
 // Window terpisah khusus Floating Sidebar yang tersinkronisasi dengan Main Window
 export default function SidebarWindow() {
   const [activePage, setActivePage] = useState<Page>("dashboard");
   const [hoveredPage, setHoveredPage] = useState<Page | null>(null);
-  const lastPointingRef = useRef(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const isFullscreenRef = useRef(false);
+  isFullscreenRef.current = isFullscreen;
+  const lastCursorKindRef = useRef<string>("default");
 
   useEffect(() => {
     let unlistenPage: (() => void) | undefined;
     let unlistenCursor: (() => void) | undefined;
+    let unlistenFullscreen: (() => void) | undefined;
 
-    function updatePointerCursor(pointing: boolean) {
-      if (lastPointingRef.current !== pointing) {
-        lastPointingRef.current = pointing;
-        void invoke("set_sidebar_cursor_pointer", { pointing });
+    function updateCursorKind(kind: "default" | "pointer" | "ew-resize") {
+      if (lastCursorKindRef.current !== kind) {
+        lastCursorKindRef.current = kind;
+        void invoke("set_sidebar_cursor_kind", { kind });
       }
     }
 
     async function setupListeners() {
+      try {
+        const bounds = await invoke<MainWindowBounds>("get_main_window_bounds");
+        setIsFullscreen(bounds.is_fullscreen);
+      } catch {
+        // Ignore outside Tauri runtime
+      }
+
       unlistenPage = await listen<Page>("aera:active-page", (event) => {
         if (event.payload) {
           setActivePage(event.payload);
         }
+      });
+
+      unlistenFullscreen = await listen<boolean>("aera:fullscreen-changed", (event) => {
+        setIsFullscreen(Boolean(event.payload));
       });
 
       unlistenCursor = await listen<SidebarCursorPayload>(
@@ -38,7 +63,13 @@ export default function SidebarWindow() {
           const { x, y } = event.payload;
           if (x < 0 || y < 0) {
             setHoveredPage(null);
-            updatePointerCursor(false);
+            updateCursorKind("default");
+            return;
+          }
+
+          if (!isFullscreenRef.current && x <= LEFT_RESIZE_EDGE_PX) {
+            setHoveredPage(null);
+            updateCursorKind("ew-resize");
             return;
           }
 
@@ -47,7 +78,7 @@ export default function SidebarWindow() {
             ?.closest<HTMLElement>("[data-nav-page]");
           const page = (hit?.dataset.navPage as Page | undefined) ?? null;
           setHoveredPage(page);
-          updatePointerCursor(page !== null);
+          updateCursorKind(page !== null ? "pointer" : "default");
         },
       );
 
@@ -59,8 +90,9 @@ export default function SidebarWindow() {
     return () => {
       if (unlistenPage) unlistenPage();
       if (unlistenCursor) unlistenCursor();
-      if (lastPointingRef.current) {
-        void invoke("set_sidebar_cursor_pointer", { pointing: false });
+      if (unlistenFullscreen) unlistenFullscreen();
+      if (lastCursorKindRef.current !== "default") {
+        void invoke("set_sidebar_cursor_kind", { kind: "default" });
       }
     };
   }, []);
@@ -70,11 +102,101 @@ export default function SidebarWindow() {
     void emit("aera:navigate", page);
   }
 
+  async function beginMainWindowGesture(
+    mode: "drag" | "resize-left",
+    startScreenX: number,
+    startScreenY: number,
+  ) {
+    if (isFullscreenRef.current) return;
+    let initialBounds: MainWindowBounds;
+    try {
+      initialBounds = await invoke<MainWindowBounds>("get_main_window_bounds");
+    } catch {
+      return;
+    }
+    if (initialBounds.is_fullscreen) return;
+
+    let rafPending = false;
+    let latestScreenX = startScreenX;
+    let latestScreenY = startScreenY;
+
+    const flush = () => {
+      rafPending = false;
+      const dx = latestScreenX - startScreenX;
+      const dy = latestScreenY - startScreenY;
+
+      if (mode === "drag") {
+        void invoke("set_main_window_bounds", {
+          x: initialBounds.x + dx,
+          y: initialBounds.y + dy,
+          width: null,
+          height: null,
+        });
+      } else {
+        const nextWidth = Math.max(760, initialBounds.width - dx);
+        const appliedDelta = initialBounds.width - nextWidth;
+        void invoke("set_main_window_bounds", {
+          x: initialBounds.x + appliedDelta,
+          y: initialBounds.y,
+          width: nextWidth,
+          height: initialBounds.height,
+        });
+      }
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      latestScreenX = moveEvent.screenX;
+      latestScreenY = moveEvent.screenY;
+      if (!rafPending) {
+        rafPending = true;
+        window.requestAnimationFrame(flush);
+      }
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onMouseUp);
+  }
+
+  function handleSidebarMouseDown(e: React.MouseEvent<HTMLDivElement>) {
+    void emit("aera:sidebar-interacted");
+    if (e.button !== 0 || isFullscreen) return;
+
+    // Left edge resizes main window + sidebar together
+    if (e.clientX <= LEFT_RESIZE_EDGE_PX) {
+      e.preventDefault();
+      void beginMainWindowGesture("resize-left", e.screenX, e.screenY);
+      return;
+    }
+
+    // Empty / non-button areas of sidebar drag main + sidebar together
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("[data-nav-page], button, a, input")) {
+      return;
+    }
+
+    e.preventDefault();
+    void beginMainWindowGesture("drag", e.screenX, e.screenY);
+  }
+
   return (
     <div
-      className="h-screen w-screen overflow-hidden bg-transparent"
-      onMouseDown={() => void emit("aera:sidebar-interacted")}
+      className="relative h-screen w-screen overflow-hidden bg-transparent"
+      onMouseDown={handleSidebarMouseDown}
     >
+      {/* Subtle invisible left-edge resize zone when windowed */}
+      {!isFullscreen && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-y-0 left-0 z-30 w-[7px] cursor-ew-resize"
+        />
+      )}
       <Sidebar
         activePage={activePage}
         hoveredPage={hoveredPage}

@@ -3,6 +3,9 @@ use rusqlite::Connection;
 const INITIAL_MIGRATION: &str = include_str!("0001_initial.sql");
 const SEARCH_FTS_MIGRATION: &str = include_str!("0002_conversation_search_fts.sql");
 const PERSONAL_MEMORIES_MIGRATION: &str = include_str!("0003_personal_memories.sql");
+const PROVIDER_VARIANTS_MIGRATION: &str = include_str!("0004_provider_variants.sql");
+const PRODUCTIVITY_SYSTEM_MIGRATION: &str = include_str!("0005_productivity_system.sql");
+const FILE_WORKSPACE_MIGRATION: &str = include_str!("0006_file_workspace.sql");
 
 fn apply_migration(
     connection: &mut Connection,
@@ -56,6 +59,20 @@ pub fn run_migrations(connection: &mut Connection) -> Result<(), rusqlite::Error
         "personal_memories",
         PERSONAL_MEMORIES_MIGRATION,
     )?;
+    apply_migration(
+        connection,
+        4,
+        "provider_variants",
+        PROVIDER_VARIANTS_MIGRATION,
+    )?;
+    apply_migration(
+        connection,
+        5,
+        "productivity_system",
+        PRODUCTIVITY_SYSTEM_MIGRATION,
+    )?;
+    apply_migration(connection, 6, "file_workspace", FILE_WORKSPACE_MIGRATION)?;
+    apply_migration(connection, 6, "file_workspace", FILE_WORKSPACE_MIGRATION)?;
 
     Ok(())
 }

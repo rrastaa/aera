@@ -1,8 +1,11 @@
 pub mod ai;
 pub mod conversation;
 pub mod database;
+pub mod files;
 pub mod memory;
 pub mod message;
+pub mod productivity;
 pub mod security;
 pub mod settings;
 pub mod system;
+pub mod variant;

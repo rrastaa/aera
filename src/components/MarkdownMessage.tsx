@@ -1,10 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
-import { Check, Copy, Send } from "lucide-react";
+import { Check, CheckCircle2, Copy, RotateCcw, Send, XCircle } from "lucide-react";
 import "highlight.js/styles/github-dark.css";
 import "katex/dist/katex.min.css";
 
@@ -16,6 +16,13 @@ interface MarkdownMessageProps {
 interface OptionGroup {
   question?: string;
   choices: string[];
+}
+
+interface QuizQuestion {
+  q: string;
+  o: string[];
+  a: number;
+  e?: string;
 }
 
 // Mengekstrak teks mentah dari node React untuk disalin ke clipboard
@@ -58,6 +65,174 @@ function sanitizeHref(url: string): string {
   return "";
 }
 
+// Mengonversi array objek JS sederhana (seperti `{q:"...",o:[...],a:1,e:"..."}`) menjadi JSON valid tanpa eval
+function parseJsObjectArraySafely(raw: string): QuizQuestion[] | null {
+  let normalized = "";
+  let inString = false;
+  let quoteChar = "";
+  let escaped = false;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        normalized += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        normalized += ch;
+        escaped = true;
+      } else if (ch === quoteChar) {
+        normalized += '"';
+        inString = false;
+      } else if (quoteChar === "'" && ch === '"') {
+        normalized += '\\"';
+      } else {
+        normalized += ch;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      quoteChar = ch;
+      normalized += '"';
+      i++;
+      continue;
+    }
+
+    // Jika menemukan identifier diikuti ':' setelah '{' atau ',', kutip sebagai key JSON
+    if (/[a-zA-Z_$]/.test(ch)) {
+      const prevNonWs = normalized.trimEnd().slice(-1);
+      if (prevNonWs === "{" || prevNonWs === ",") {
+        const match = /^[a-zA-Z_$][a-zA-Z0-9_$]*\s*:/.exec(raw.slice(i));
+        if (match) {
+          const colonIdx = match[0].indexOf(":");
+          const keyName = match[0].slice(0, colonIdx).trim();
+          normalized += `"${keyName}":`;
+          i += match[0].length;
+          continue;
+        }
+      }
+    }
+
+    normalized += ch;
+    i++;
+  }
+
+  // Hapus trailing comma sebelum ']' atau '}'
+  normalized = normalized.replace(/,\s*([}\]])/g, "$1");
+
+  try {
+    const parsed: unknown = JSON.parse(normalized);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const valid = parsed.filter(
+      (item): item is QuizQuestion =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as QuizQuestion).q === "string" &&
+        Array.isArray((item as QuizQuestion).o) &&
+        typeof (item as QuizQuestion).a === "number",
+    );
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
+function mapWidgetIcon(tag: string): string {
+  const nameMatch = /\bname\s*=\s*["']([^"']+)["']/.exec(tag);
+  const name = nameMatch?.[1] ?? "";
+  switch (name) {
+    case "arrow-down":
+      return "\n\n↓\n\n";
+    case "arrow-up":
+      return "\n\n↑\n\n";
+    case "arrow-down-up":
+      return "\n\n↕\n\n";
+    case "arrow-right":
+      return " → ";
+    case "check-circle-filled":
+    case "check-circle":
+      return "✅ ";
+    case "x-circle":
+      return "❌ ";
+    default:
+      return "";
+  }
+}
+
+// Membersihkan markup UI ChatGPT/DIL (`<box>`, `<row>`, `<AsyncImage>`, `{@body ...}`) di luar fenced code block
+// agar tetap terbaca rapi atau dirender sebagai kuis interaktif tanpa pernah mengubah isi ```code``` block nyata.
+function sanitizeNonCodeProse(segment: string): string {
+  const hasWidgetMarkup =
+    /<(?:box|row|text|badge|icon|divider|AsyncImage|radio-group|radio|title)\b/i.test(
+      segment,
+    ) || /\{(?:@body|#each|#if)\b/.test(segment);
+
+  if (!hasWidgetMarkup) {
+    return segment;
+  }
+
+  let out = segment;
+
+  // 1. Tangani blok kuis DIL: `{@body const questions = [...]} ... <box ...>{#each questions ...}...</box>`
+  const questionsMatch =
+    /\{@body\s+const\s+questions\s*=\s*(\[[\s\S]*?\])\s*\}/.exec(out);
+  if (questionsMatch) {
+    const parsedQuestions = parseJsObjectArraySafely(questionsMatch[1]);
+    if (parsedQuestions) {
+      const startIdx = questionsMatch.index;
+      // Cari akhir blok kuis (`</box>` terakhir setelah `{#each questions` atau akhir segmen jika terpotong)
+      const tailSlice = out.slice(startIdx);
+      const quizEndMatch = /\{#each\s+questions[\s\S]*?<\/box>/i.exec(
+        tailSlice,
+      );
+      const quizFence = `\n\n\`\`\`aera-quiz\n${JSON.stringify(parsedQuestions)}\n\`\`\`\n\n`;
+
+      if (quizEndMatch) {
+        const endIdx = startIdx + quizEndMatch.index + quizEndMatch[0].length;
+        out = out.slice(0, startIdx) + quizFence + out.slice(endIdx);
+      } else {
+        // Sedang streaming atau penutup `</box>` terlewat: gantikan dari `{@body` sampai akhir `{@body`/`<box`
+        const partialEnd = /<box\b[\s\S]*$/i.exec(tailSlice);
+        if (partialEnd) {
+          out = out.slice(0, startIdx) + quizFence;
+        }
+      }
+    }
+  }
+
+  // 2. Bersihkan sisa ekspresi DIL/Svelte dan komponen visual yang tidak didukung Markdown standar
+  out = out
+    .replace(/\{@body[\s\S]*?\}/g, "")
+    .replace(/\{(?:\/?(?:each|if)|:else(?:\s+if[^}]*)?)[^}]*\}/g, "")
+    .replace(/<AsyncImage\b[^>]*\/?>/gi, "")
+    .replace(/<divider\b[^>]*\/?>/gi, "\n\n---\n\n")
+    .replace(/<icon\b[^>]*\/?>/gi, (tag) => mapWidgetIcon(tag))
+    .replace(/<badge\b[^>]*>([\s\S]*?)<\/badge>/gi, " `$1` ")
+    .replace(/<title\b[^>]*>([\s\S]*?)<\/title>/gi, "\n\n**$1**\n\n")
+    .replace(/<\/?(?:box|row|text|radio-group|radio|button)\b[^>]*\/?>/gi, "\n\n");
+
+  // 3. Hapus indentasi berlebih pada baris yang tadinya berada di dalam `<box>/<row>`
+  // supaya parser CommonMark tidak mengubah paragraf biasa menjadi code block `text`.
+  out = out
+    .split("\n")
+    .map((line) => line.replace(/^[ \t]+(?![-*+]\s|\d+\.\s)/, "").trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n");
+
+  return out;
+}
+
+function preprocessMessageContent(raw: string): string {
+  const parts = raw.split(/(```[\s\S]*?(?:```|$))/g);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : sanitizeNonCodeProse(part)))
+    .join("");
+}
+
 function parseOptionGroups(rawJson: string): OptionGroup[] | null {
   try {
     const parsed: unknown = JSON.parse(rawJson);
@@ -89,6 +264,136 @@ function parseOptionGroups(rawJson: string): OptionGroup[] | null {
   } catch {
     return null;
   }
+}
+
+function InteractiveQuizBlock({ rawJson }: { rawJson: string }) {
+  const questions = useMemo(() => {
+    try {
+      const parsed: unknown = JSON.parse(rawJson);
+      return Array.isArray(parsed) ? (parsed as QuizQuestion[]) : [];
+    } catch {
+      return [];
+    }
+  }, [rawJson]);
+
+  const [answers, setAnswers] = useState<Record<number, number>>({});
+  const [submitted, setSubmitted] = useState(false);
+
+  if (questions.length === 0) return null;
+
+  const answeredCount = Object.keys(answers).length;
+  const score = questions.filter((q, idx) => answers[idx] === q.a).length;
+
+  return (
+    <div className="my-3 flex flex-col gap-3.5 rounded-xl border border-[rgba(120,157,255,0.22)] bg-[rgba(10,17,32,0.78)] p-4">
+      <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
+        <span className="text-[13px] font-semibold text-[#e8edf8]">
+          Kuis Pemahaman
+        </span>
+        <span className="rounded-full border border-[rgba(114,152,255,0.3)] bg-[rgba(114,152,255,0.12)] px-2.5 py-0.5 text-[10.5px] font-semibold text-[#9ec2ff]">
+          {answeredCount}/{questions.length} dijawab
+        </span>
+      </div>
+
+      {questions.map((item, qIdx) => (
+        <div
+          key={qIdx}
+          className={`flex flex-col gap-2 ${
+            qIdx < questions.length - 1
+              ? "border-b border-white/[0.06] pb-3.5"
+              : ""
+          }`}
+        >
+          <div className="text-[12.5px] font-medium text-[#e8edf8]">
+            {qIdx + 1}. {item.q}
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            {item.o.map((option, optIdx) => {
+              const isSelected = answers[qIdx] === optIdx;
+              const isCorrectChoice = submitted && optIdx === item.a;
+              const isWrongSelected =
+                submitted && isSelected && optIdx !== item.a;
+
+              return (
+                <button
+                  key={optIdx}
+                  type="button"
+                  disabled={submitted}
+                  onClick={() =>
+                    setAnswers((prev) => ({ ...prev, [qIdx]: optIdx }))
+                  }
+                  className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-left text-[12px] transition-colors ${
+                    isCorrectChoice
+                      ? "border-[rgba(101,214,164,0.45)] bg-[rgba(101,214,164,0.14)] text-[#aef0d0]"
+                      : isWrongSelected
+                        ? "border-[rgba(255,125,141,0.45)] bg-[rgba(255,125,141,0.14)] text-[#ffb3be]"
+                        : isSelected
+                          ? "border-[#7298ff] bg-[rgba(71,127,245,0.22)] text-white"
+                          : "border-[#25344f] bg-[#101a2e] text-[#c7d4eb] hover:enabled:border-[#3d5682] hover:enabled:bg-[#16233d]"
+                  }`}
+                >
+                  <span
+                    className={`h-3 w-3 shrink-0 rounded-full border ${
+                      isSelected
+                        ? "border-[#8fb2ff] bg-[#5d8df2]"
+                        : "border-[#4b5f84]"
+                    }`}
+                  />
+                  <span>{option}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {submitted && (
+            <div className="mt-1 rounded-lg border border-white/[0.06] bg-white/[0.03] px-3 py-2 text-[11.5px]">
+              <div className="mb-1 flex items-center gap-1.5 font-semibold">
+                {answers[qIdx] === item.a ? (
+                  <span className="inline-flex items-center gap-1 text-success">
+                    <CheckCircle2 size={13} /> Benar!
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-danger">
+                    <XCircle size={13} /> Belum tepat. Jawaban: {item.o[item.a]}
+                  </span>
+                )}
+              </div>
+              {item.e && <p className="m-0 text-[#9aaac6]">{item.e}</p>}
+            </div>
+          )}
+        </div>
+      ))}
+
+      {submitted ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <span className="text-[14px] font-bold text-success">
+            Skor: {score}/{questions.length} benar
+          </span>
+          <button
+            type="button"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#34425e] bg-white/[0.05] px-3 py-1.5 text-[11.5px] font-semibold text-[#dce6fa] hover:bg-white/[0.1]"
+            onClick={() => {
+              setAnswers({});
+              setSubmitted(false);
+            }}
+          >
+            <RotateCcw size={13} />
+            Ulangi kuis
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={answeredCount !== questions.length}
+          className="cursor-pointer rounded-lg border border-[rgba(130,163,255,0.35)] bg-[#477ff5] px-3.5 py-2 text-[12px] font-semibold text-white hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+          onClick={() => setSubmitted(true)}
+        >
+          Periksa jawaban
+        </button>
+      )}
+    </div>
+  );
 }
 
 function OptionBubblesBlock({
@@ -238,11 +543,13 @@ function CodeBlock({
   );
 }
 
-// Merender Markdown asisten secara aman tanpa raw HTML
-export default function MarkdownMessage({
+// Merender Markdown asisten secara aman tanpa raw HTML maupun tag UI eksternal yang bocor
+const MarkdownMessage = memo(function MarkdownMessage({
   content,
   onSelectOptions,
 }: MarkdownMessageProps) {
+  const cleanContent = useMemo(() => preprocessMessageContent(content), [content]);
+
   return (
     <div className="markdown-body">
       <ReactMarkdown
@@ -250,8 +557,29 @@ export default function MarkdownMessage({
         rehypePlugins={[rehypeHighlight, [rehypeKatex, { output: "html" }]]}
         urlTransform={(url) => sanitizeHref(url)}
         components={{
+          p({ children }) {
+            return <p>{children}</p>;
+          },
+          li({ children }) {
+            return <li>{children}</li>;
+          },
+          h1({ children }) {
+            return <h1>{children}</h1>;
+          },
+          h2({ children }) {
+            return <h2>{children}</h2>;
+          },
+          h3({ children }) {
+            return <h3>{children}</h3>;
+          },
+          h4({ children }) {
+            return <h4>{children}</h4>;
+          },
+          blockquote({ children }) {
+            return <blockquote>{children}</blockquote>;
+          },
           a({ href, children, ...props }) {
-            const safeHref = href ? sanitizeHref(href) : "";
+            const safeHref = href ? sanitizeHref(urlOrHref(href)) : "";
             if (!safeHref) {
               return <span className="markdown-unsafe-link">{children}</span>;
             }
@@ -285,6 +613,10 @@ export default function MarkdownMessage({
               );
             }
 
+            if (language === "aera-quiz") {
+              return <InteractiveQuizBlock rawJson={rawCode} />;
+            }
+
             return (
               <CodeBlock language={language} rawCode={rawCode}>
                 {children}
@@ -292,7 +624,8 @@ export default function MarkdownMessage({
             );
           },
           code({ className, children, ...props }) {
-            const isBlock = Boolean(className && className.includes("language-")) ||
+            const isBlock =
+              Boolean(className && className.includes("language-")) ||
               Boolean(className && className.includes("hljs"));
             if (isBlock) {
               return (
@@ -316,8 +649,14 @@ export default function MarkdownMessage({
           },
         }}
       >
-        {content}
+        {cleanContent}
       </ReactMarkdown>
     </div>
   );
+});
+
+export default MarkdownMessage;
+
+function urlOrHref(href: string): string {
+  return href;
 }

@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn migration_v3_and_constraints_are_enforced() {
         let (db, path) = temp_db();
-        assert_eq!(db.migration_version().unwrap(), 3);
+        assert!(db.migration_version().unwrap() >= 3);
 
         // Importance and confidence validation
         assert!(validate_importance(0).is_err());
