@@ -4,10 +4,11 @@ use uuid::Uuid;
 
 use crate::database::Database;
 use crate::productivity::models::{
-    AIProposal, Calendar, CalendarEvent, CreateCalendarInput, CreateEventInput, CreateProjectInput,
-    CreateTaskInput, CreateTaskSessionInput, ExternalCalendarMapping, ExternalConnection, Project,
-    ReminderSchedule, Subtask, SyncConflict, Task, TaskSession, UpdateCalendarInput,
-    UpdateEventInput, UpdateProjectInput, UpdateTaskInput,
+    AIProposal, Calendar, CalendarEvent, CreateCalendarInput, CreateEventInput, CreateNoteInput,
+    CreateProjectInput, CreateTaskInput, CreateTaskSessionInput, ExternalCalendarMapping,
+    ExternalConnection, NoteFilter, Project, ReminderSchedule, Subtask, SyncConflict, Task,
+    TaskNote, TaskSession, UpdateCalendarInput, UpdateEventInput, UpdateNoteInput,
+    UpdateProjectInput, UpdateTaskInput,
 };
 
 pub fn now_utc_rfc3339() -> String {
@@ -2070,4 +2071,198 @@ pub fn update_ai_proposal(
     .map_err(|e| e.to_string())?;
     drop(conn);
     get_ai_proposal(db, id)?.ok_or_else(|| "Updated AI proposal not found".to_string())
+}
+
+// ============================================================
+// TASK NOTES REPOSITORY
+// ============================================================
+
+fn map_note_row(row: &rusqlite::Row<'_>) -> Result<TaskNote, rusqlite::Error> {
+    Ok(TaskNote {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        content: row.get(2)?,
+        project_id: row.get(3)?,
+        accent_color: row.get(4)?,
+        is_pinned: row.get::<_, i64>(5)? != 0,
+        archived: row.get::<_, i64>(6)? != 0,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+pub fn create_note(db: &Database, input: CreateNoteInput) -> Result<TaskNote, String> {
+    let title = input.title.trim().to_string();
+    let content = input.content.unwrap_or_default();
+    if title.is_empty() && content.trim().is_empty() {
+        return Err("Note title or content cannot both be empty.".to_string());
+    }
+    let resolved_title = if title.is_empty() {
+        content
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .take(60)
+                    .collect()
+            })
+            .unwrap_or_else(|| "Untitled Note".to_string())
+    } else {
+        title
+    };
+
+    let project_id = input
+        .project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let accent_color = input
+        .accent_color
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_pinned = input.is_pinned.unwrap_or(false);
+    let now = now_utc_rfc3339();
+    let id = Uuid::new_v4().to_string();
+
+    let conn = db.connection()?;
+    conn.execute(
+        "INSERT INTO task_notes (
+            id, title, content, project_id, accent_color, is_pinned, archived, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
+        params![
+            id,
+            resolved_title,
+            content,
+            project_id,
+            accent_color,
+            if is_pinned { 1 } else { 0 },
+            now,
+        ],
+    )
+    .map_err(|e| format!("Failed to create note: {e}"))?;
+
+    drop(conn);
+    get_note(db, &id)?.ok_or_else(|| "Created note not found".to_string())
+}
+
+pub fn get_note(db: &Database, id: &str) -> Result<Option<TaskNote>, String> {
+    let conn = db.connection()?;
+    conn.query_row(
+        "SELECT id, title, content, project_id, accent_color, is_pinned, archived, created_at, updated_at
+         FROM task_notes WHERE id = ?1",
+        params![id],
+        map_note_row,
+    )
+    .optional()
+    .map_err(|e| format!("Failed to fetch note: {e}"))
+}
+
+pub fn list_notes(db: &Database, filter: &NoteFilter) -> Result<Vec<TaskNote>, String> {
+    let conn = db.connection()?;
+    let include_archived = filter.include_archived.unwrap_or(false);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, content, project_id, accent_color, is_pinned, archived, created_at, updated_at
+             FROM task_notes
+             WHERE (?1 = 1 OR archived = 0)
+             ORDER BY is_pinned DESC, updated_at DESC",
+        )
+        .map_err(|e| format!("Failed to query notes: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![if include_archived { 1 } else { 0 }], map_note_row)
+        .map_err(|e| format!("Failed to read notes: {e}"))?;
+
+    let search_lower = filter
+        .search
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let project_filter = filter
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let only_pinned = filter.only_pinned.unwrap_or(false);
+
+    let mut out = Vec::new();
+    for row in rows {
+        let note = row.map_err(|e| e.to_string())?;
+        if only_pinned && !note.is_pinned {
+            continue;
+        }
+        if let Some(pid) = project_filter {
+            if note.project_id.as_deref() != Some(pid) {
+                continue;
+            }
+        }
+        if let Some(q) = &search_lower {
+            let hay = format!("{} {}", note.title, note.content).to_lowercase();
+            if !hay.contains(q) {
+                continue;
+            }
+        }
+        out.push(note);
+    }
+
+    Ok(out)
+}
+
+pub fn update_note(db: &Database, id: &str, input: UpdateNoteInput) -> Result<TaskNote, String> {
+    let existing = get_note(db, id)?.ok_or_else(|| format!("Note '{id}' not found."))?;
+
+    let next_title = match input.title {
+        Some(t) => {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                "Untitled Note".to_string()
+            } else {
+                trimmed
+            }
+        }
+        None => existing.title,
+    };
+    let next_content = input.content.unwrap_or(existing.content);
+    let next_project_id = match input.project_id {
+        Some(opt) => opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        None => existing.project_id,
+    };
+    let next_accent = match input.accent_color {
+        Some(opt) => opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        None => existing.accent_color,
+    };
+    let next_pinned = input.is_pinned.unwrap_or(existing.is_pinned);
+    let next_archived = input.archived.unwrap_or(existing.archived);
+    let now = now_utc_rfc3339();
+
+    let conn = db.connection()?;
+    conn.execute(
+        "UPDATE task_notes
+         SET title = ?1, content = ?2, project_id = ?3, accent_color = ?4,
+             is_pinned = ?5, archived = ?6, updated_at = ?7
+         WHERE id = ?8",
+        params![
+            next_title,
+            next_content,
+            next_project_id,
+            next_accent,
+            if next_pinned { 1 } else { 0 },
+            if next_archived { 1 } else { 0 },
+            now,
+            id,
+        ],
+    )
+    .map_err(|e| format!("Failed to update note: {e}"))?;
+
+    drop(conn);
+    get_note(db, id)?.ok_or_else(|| "Updated note not found".to_string())
+}
+
+pub fn delete_note(db: &Database, id: &str) -> Result<(), String> {
+    let conn = db.connection()?;
+    conn.execute("DELETE FROM task_notes WHERE id = ?1", params![id])
+        .map_err(|e| format!("Failed to delete note: {e}"))?;
+    Ok(())
 }

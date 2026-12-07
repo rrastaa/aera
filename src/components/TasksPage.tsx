@@ -3,8 +3,10 @@ import {
   Archive,
   Check,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   Circle,
+  FileText,
   FolderPlus,
   Plus,
   Repeat,
@@ -13,6 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import NotesTab from "./NotesTab";
 import SmoothCollapse from "./SmoothCollapse";
 import SolidSelect from "./SolidSelect";
 import { emitToast } from "./ToastNotice";
@@ -31,6 +34,7 @@ import {
   deleteSubtask,
   deleteTask,
   listAIProposals,
+  listNotes,
   listProjects,
   listTasks,
   listTaskSessions,
@@ -49,6 +53,7 @@ import {
   type TaskStatus,
 } from "../services/productivity";
 
+type TasksPageTab = "tasks" | "notes";
 type SmartView = "all" | "inbox" | "today" | "upcoming" | "completed" | "archived";
 
 const VIEW_PILLS: { id: SmartView; label: string }[] = [
@@ -144,6 +149,12 @@ function fromDateTimeLocal(val: string): string | null {
 }
 
 export default function TasksPage() {
+  const [activeTab, setActiveTab] = usePersistentState<TasksPageTab>(
+    "tasks:activeTab",
+    "tasks",
+    (v): v is TasksPageTab => v === "tasks" || v === "notes",
+  );
+  const [notesCount, setNotesCount] = useState<number>(0);
   const [view, setView] = usePersistentState<SmartView>(
     "tasks:view",
     "all",
@@ -230,7 +241,7 @@ export default function TasksPage() {
 
   const loadData = useCallback(async () => {
     try {
-      const [projList, taskList, propList] = await Promise.all([
+      const [projList, taskList, propList, noteList] = await Promise.all([
         listProjects(false),
         listTasks({
           view: selectedProjectId ? "all" : view,
@@ -240,9 +251,11 @@ export default function TasksPage() {
           sort_by: sortBy,
         }),
         listAIProposals("pending"),
+        listNotes({ include_archived: false }).catch(() => []),
       ]);
       setProjects(projList);
       setTasks(taskList);
+      setNotesCount(noteList.length);
       setProposals(
         propList.filter(
           (p) => p.proposal_type === "task_creation" || p.proposal_type === "task_breakdown",
@@ -260,7 +273,7 @@ export default function TasksPage() {
   }, [loadData]);
 
   useEffect(() => {
-    return subscribeProductivityUpdated(["tasks", "all"], () => {
+    return subscribeProductivityUpdated(["tasks", "notes", "all"], () => {
       void loadData();
     });
   }, [loadData]);
@@ -495,6 +508,60 @@ export default function TasksPage() {
 
   return (
     <div className="flex max-w-[1040px] flex-col gap-4 [[data-fullscreen=true]_&]:max-w-none">
+      {/* Top-Level Segmented Switch: Tasks | Notes */}
+      <div className="flex items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Tasks workspace views"
+          className="inline-flex items-center gap-1 rounded-[12px] border border-[#25344f] bg-[#0c1424]/90 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "tasks"}
+            onClick={() => setActiveTab("tasks")}
+            className={`inline-flex cursor-pointer items-center gap-2 rounded-[9px] px-3.5 py-1.5 text-[12px] font-semibold transition-all duration-150 ${
+              activeTab === "tasks"
+                ? "border border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#edf2fa] shadow-sm"
+                : "border border-transparent text-text-secondary hover:text-text"
+            }`}
+          >
+            <CheckSquare size={13} className={activeTab === "tasks" ? "text-accent" : ""} />
+            <span>Tasks</span>
+            <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-text-secondary">
+              {tasks.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "notes"}
+            onClick={() => setActiveTab("notes")}
+            className={`inline-flex cursor-pointer items-center gap-2 rounded-[9px] px-3.5 py-1.5 text-[12px] font-semibold transition-all duration-150 ${
+              activeTab === "notes"
+                ? "border border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#edf2fa] shadow-sm"
+                : "border border-transparent text-text-secondary hover:text-text"
+            }`}
+          >
+            <FileText size={13} className={activeTab === "notes" ? "text-accent" : ""} />
+            <span>Notes</span>
+            <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-text-secondary">
+              {notesCount}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {activeTab === "notes" ? (
+        <NotesTab
+          projects={projects}
+          onNoteConvertedToTask={() => {
+            void loadData();
+          }}
+        />
+      ) : (
+      <div className="animate-page-enter flex flex-col gap-4">
       {/* Top Toolbar (MemoryPage pattern: Search + Primary & Secondary Actions) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative flex min-w-[220px] flex-1 items-center">
@@ -1381,6 +1448,8 @@ export default function TasksPage() {
           })
         )}
       </div>
+      </div>
+      )}
     </div>
   );
 }

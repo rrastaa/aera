@@ -1,6 +1,9 @@
 import Foundation
 import EventKit
 import UserNotifications
+import PDFKit
+import AppKit
+import CoreGraphics
 
 // Shared EventKit store for Calendar and Reminders
 private let sharedEventStore = EKEventStore()
@@ -534,4 +537,182 @@ public func aera_un_cancel_notification(_ idPtr: UnsafePointer<CChar>?) -> Unsaf
     center.removePendingNotificationRequests(withIdentifiers: [id])
     center.removeDeliveredNotifications(withIdentifiers: [id])
     return makeCString(["ok": true, "cancelled": true])
+}
+
+// ============================================================
+// PDFKIT PAGE RENDERING & VISUAL COLOR SAMPLING
+// ============================================================
+
+@_cdecl("aera_pdf_inspect_and_render")
+public func aera_pdf_inspect_and_render(_ payloadPtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let raw = readCString(payloadPtr),
+          let reqData = raw.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any] else {
+        return makeCString(["ok": false, "error": "Invalid PDF inspect payload"])
+    }
+
+    let pdfDoc: PDFDocument?
+    if let path = json["pdf_path"] as? String, !path.isEmpty {
+        pdfDoc = PDFDocument(url: URL(fileURLWithPath: path))
+    } else if let b64 = json["pdf_base64"] as? String,
+              let pdfBytes = Data(base64Encoded: b64) {
+        pdfDoc = PDFDocument(data: pdfBytes)
+    } else {
+        return makeCString(["ok": false, "error": "Missing pdf_path or pdf_base64"])
+    }
+
+    guard let doc = pdfDoc else {
+        return makeCString(["ok": false, "error": "Failed to open PDF with PDFKit"])
+    }
+
+    let totalPages = doc.pageCount
+    let requestedPages = (json["pages"] as? [Int]) ?? Array(1...min(totalPages, 4))
+    let maxDim = CGFloat(max(320, min(2048, (json["max_dimension"] as? Int) ?? 1120)))
+    let includePng = (json["include_png"] as? Bool) ?? true
+
+    var renderedList: [[String: Any]] = []
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    for pageNum in requestedPages {
+        if pageNum < 1 || pageNum > totalPages { continue }
+        guard let page = doc.page(at: pageNum - 1) else { continue }
+        let bounds = page.bounds(for: .mediaBox)
+        let srcW = max(1.0, bounds.width)
+        let srcH = max(1.0, bounds.height)
+        let scale = min(maxDim / max(srcW, srcH), 2.0)
+        let pxW = max(32, Int(round(srcW * scale)))
+        let pxH = max(32, Int(round(srcH * scale)))
+
+        let bytesPerRow = pxW * 4
+        var pixelBuf = [UInt8](repeating: 255, count: pxH * bytesPerRow)
+
+        let drewOk: Bool = pixelBuf.withUnsafeMutableBytes { rawBuf in
+            guard let baseAddr = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: baseAddr,
+                    width: pxW,
+                    height: pxH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            // Fill white paper canvas before drawing PDF operators (standard PDF viewer behavior)
+            ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(pxW), height: CGFloat(pxH)))
+            ctx.saveGState()
+            ctx.scaleBy(x: CGFloat(pxW) / srcW, y: CGFloat(pxH) / srcH)
+            ctx.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+            return true
+        }
+
+        if !drewOk { continue }
+
+        // Sample a 24x24 grid across the rendered page to detect background & accent colors
+        struct ColorBucket {
+            var count: Int = 0
+            var sumR: Int = 0
+            var sumG: Int = 0
+            var sumB: Int = 0
+        }
+        var buckets: [Int: ColorBucket] = [:]
+        let stepsX = min(24, pxW)
+        let stepsY = min(24, pxH)
+        for gy in 0..<stepsY {
+            let py = min(pxH - 1, (gy * pxH + pxH / 2) / stepsY)
+            for gx in 0..<stepsX {
+                let px = min(pxW - 1, (gx * pxW + pxW / 2) / stepsX)
+                let idx = py * bytesPerRow + px * 4
+                let r = Int(pixelBuf[idx])
+                let g = Int(pixelBuf[idx + 1])
+                let b = Int(pixelBuf[idx + 2])
+                let key = ((r / 12) << 12) | ((g / 12) << 6) | (b / 12)
+                var bkt = buckets[key] ?? ColorBucket()
+                bkt.count += 1
+                bkt.sumR += r
+                bkt.sumG += g
+                bkt.sumB += b
+                buckets[key] = bkt
+            }
+        }
+
+        let sortedBuckets = buckets.values.sorted { $0.count > $1.count }
+        var bgR = 255, bgG = 255, bgB = 255
+        if let top = sortedBuckets.first, top.count > 0 {
+            bgR = top.sumR / top.count
+            bgG = top.sumG / top.count
+            bgB = top.sumB / top.count
+            // Snap near-pure white (e.g. 253..255) cleanly to #FFFFFF
+            if bgR >= 252 && bgG >= 252 && bgB >= 252 {
+                bgR = 255; bgG = 255; bgB = 255
+            }
+        }
+        let dominantBgHex = String(format: "#%02X%02X%02X", bgR, bgG, bgB)
+        let luminance = (0.2126 * Double(bgR) + 0.7152 * Double(bgG) + 0.0722 * Double(bgB)) / 255.0
+        let isLightBg = luminance >= 0.55
+
+        var accents: [String] = []
+        var chosenRGB: [(Int, Int, Int)] = [(bgR, bgG, bgB)]
+        for bkt in sortedBuckets.dropFirst() {
+            if accents.count >= 4 || bkt.count < 2 { break }
+            let r = bkt.sumR / bkt.count
+            let g = bkt.sumG / bkt.count
+            let b = bkt.sumB / bkt.count
+            let tooClose = chosenRGB.contains { (cr, cg, cb) in
+                let dr = r - cr, dg = g - cg, db = b - cb
+                return (dr * dr + dg * dg + db * db) < 1800
+            }
+            if !tooClose {
+                chosenRGB.append((r, g, b))
+                accents.append(String(format: "#%02X%02X%02X", r, g, b))
+            }
+        }
+
+        var pageDict: [String: Any] = [
+            "page_number": pageNum,
+            "width": pxW,
+            "height": pxH,
+            "dominant_bg_hex": dominantBgHex,
+            "is_light_background": isLightBg,
+            "accent_colors": accents
+        ]
+
+        if includePng {
+            let pngB64: String? = pixelBuf.withUnsafeMutableBytes { rawBuf in
+                guard let baseAddr = rawBuf.baseAddress,
+                      let ctx = CGContext(
+                        data: baseAddr,
+                        width: pxW,
+                        height: pxH,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: colorSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      ),
+                      let cgImg = ctx.makeImage() else {
+                    return nil
+                }
+                let rep = NSBitmapImageRep(cgImage: cgImg)
+                guard let pngData = rep.representation(using: .png, properties: [:]) else {
+                    return nil
+                }
+                return pngData.base64EncodedString()
+            }
+            if let encoded = pngB64 {
+                pageDict["png_base64"] = encoded
+            }
+        }
+
+        renderedList.append(pageDict)
+    }
+
+    return makeCString([
+        "ok": true,
+        "page_count": totalPages,
+        "rendered_pages": renderedList
+    ])
 }

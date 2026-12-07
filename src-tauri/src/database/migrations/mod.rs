@@ -6,6 +6,7 @@ const PERSONAL_MEMORIES_MIGRATION: &str = include_str!("0003_personal_memories.s
 const PROVIDER_VARIANTS_MIGRATION: &str = include_str!("0004_provider_variants.sql");
 const PRODUCTIVITY_SYSTEM_MIGRATION: &str = include_str!("0005_productivity_system.sql");
 const FILE_WORKSPACE_MIGRATION: &str = include_str!("0006_file_workspace.sql");
+const TASK_NOTES_MIGRATION: &str = include_str!("0007_task_notes.sql");
 
 fn apply_migration(
     connection: &mut Connection,
@@ -72,7 +73,7 @@ pub fn run_migrations(connection: &mut Connection) -> Result<(), rusqlite::Error
         PRODUCTIVITY_SYSTEM_MIGRATION,
     )?;
     apply_migration(connection, 6, "file_workspace", FILE_WORKSPACE_MIGRATION)?;
-    apply_migration(connection, 6, "file_workspace", FILE_WORKSPACE_MIGRATION)?;
+    apply_migration(connection, 7, "task_notes", TASK_NOTES_MIGRATION)?;
 
     Ok(())
 }

@@ -1,5 +1,8 @@
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
 use crate::database::{
     Database,
     repositories::{
@@ -10,6 +13,15 @@ use crate::database::{
         settings,
     },
 };
+use crate::productivity::tools::{ToolCallRequest, ToolExecutionResult, ToolRiskLevel};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUpdateSummary {
+    pub action: String, // "saved" | "updated" | "deleted"
+    pub id: String,
+    pub content: String,
+    pub category: String,
+}
 
 pub const ALWAYS_RECALL_MEMORY_SETTING_KEY: &str = "ai.always_recall_memory";
 const MAX_RETRIEVED_MEMORIES: usize = 8;
@@ -972,6 +984,329 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
             0.8,
             None,
         ),
+        // Preferensi, hobi, suka/tidak suka kasual (ID & EN)
+        (
+            "gw suka ",
+            "Suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.82,
+            None,
+        ),
+        (
+            "gue suka ",
+            "Suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.82,
+            None,
+        ),
+        (
+            "aku lagi suka ",
+            "Sedang suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.82,
+            None,
+        ),
+        (
+            "aku seneng ",
+            "Suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "aku senang ",
+            "Suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "aku gemar ",
+            "Gemar ",
+            MemoryCategory::Preferences,
+            3,
+            0.84,
+            None,
+        ),
+        (
+            "hobi aku ",
+            "Hobi: ",
+            MemoryCategory::Preferences,
+            4,
+            0.88,
+            None,
+        ),
+        (
+            "hobiku ",
+            "Hobi: ",
+            MemoryCategory::Preferences,
+            4,
+            0.88,
+            None,
+        ),
+        (
+            "hobi saya ",
+            "Hobi: ",
+            MemoryCategory::Preferences,
+            4,
+            0.88,
+            None,
+        ),
+        (
+            "favoritku ",
+            "Favorit: ",
+            MemoryCategory::Preferences,
+            3,
+            0.86,
+            None,
+        ),
+        (
+            "favorit saya ",
+            "Favorit: ",
+            MemoryCategory::Preferences,
+            3,
+            0.86,
+            None,
+        ),
+        (
+            "aku ga suka ",
+            "Tidak suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "aku gak suka ",
+            "Tidak suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "aku tidak suka ",
+            "Tidak suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "saya tidak suka ",
+            "Tidak suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "gw ga suka ",
+            "Tidak suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "gue ga suka ",
+            "Tidak suka ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "aku alergi ",
+            "Alergi ",
+            MemoryCategory::Personal,
+            5,
+            0.92,
+            None,
+        ),
+        (
+            "saya alergi ",
+            "Alergi ",
+            MemoryCategory::Personal,
+            5,
+            0.92,
+            None,
+        ),
+        (
+            "my hobby is ",
+            "Hobby: ",
+            MemoryCategory::Preferences,
+            4,
+            0.88,
+            None,
+        ),
+        (
+            "my favorite is ",
+            "Favorite: ",
+            MemoryCategory::Preferences,
+            3,
+            0.85,
+            None,
+        ),
+        (
+            "i love ",
+            "User loves ",
+            MemoryCategory::Preferences,
+            3,
+            0.82,
+            None,
+        ),
+        (
+            "i enjoy ",
+            "User enjoys ",
+            MemoryCategory::Preferences,
+            3,
+            0.82,
+            None,
+        ),
+        (
+            "i dislike ",
+            "User dislikes ",
+            MemoryCategory::Preferences,
+            3,
+            0.84,
+            None,
+        ),
+        (
+            "i'm allergic to ",
+            "User is allergic to ",
+            MemoryCategory::Personal,
+            5,
+            0.92,
+            None,
+        ),
+        // Rencana & keinginan personal (ID & EN)
+        (
+            "aku mau ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "aku pengen ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "aku ingin ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "saya ingin ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "saya mau ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "gw mau ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "gue mau ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "gw pengen ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "gue pengen ",
+            "Berencana / ingin ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        (
+            "aku berencana ",
+            "Berencana ",
+            MemoryCategory::Goals,
+            3,
+            0.84,
+            None,
+        ),
+        (
+            "rencanaku ",
+            "Rencana: ",
+            MemoryCategory::Goals,
+            3,
+            0.84,
+            None,
+        ),
+        (
+            "i want to ",
+            "User wants to ",
+            MemoryCategory::Goals,
+            3,
+            0.8,
+            None,
+        ),
+        // Kebiasaan / rutinitas personal
+        (
+            "aku rutin ",
+            "Rutin ",
+            MemoryCategory::Personal,
+            3,
+            0.84,
+            None,
+        ),
+        (
+            "aku lagi rutin ",
+            "Sedang rutin ",
+            MemoryCategory::Personal,
+            3,
+            0.84,
+            None,
+        ),
+        (
+            "saya rutin ",
+            "Rutin ",
+            MemoryCategory::Personal,
+            3,
+            0.84,
+            None,
+        ),
     ];
 
     let mut candidates = Vec::new();
@@ -979,16 +1314,76 @@ pub fn extract_candidates_from_user_message(user_content: &str) -> Vec<Candidate
 
     for raw_sentence in user_content.split(['.', '!', '\n', ';']) {
         let sentence = raw_sentence.trim();
-        if is_transient_or_ambiguous(sentence) || contains_sensitive_info(sentence) {
+        if contains_sensitive_info(sentence) {
+            continue;
+        }
+        let lower = sentence.to_lowercase();
+
+        // Deteksi rutinitas/minat implisit dari permintaan jadwal (mis. "buatkan aku jadwal gym")
+        let implicit_routine_triggers: &[(&str, &str)] = &[
+            ("jadwal gym", "Tertarik / rutin berolahraga gym"),
+            ("workout schedule", "Follows or wants a gym/workout routine"),
+            ("gym schedule", "Follows or wants a gym/workout routine"),
+            ("jadwal workout", "Tertarik / rutin workout"),
+            ("jadwal olahraga", "Tertarik / rutin berolahraga"),
+            ("jadwal lari", "Tertarik / rutin berlari"),
+        ];
+        for (phrase, formatted) in implicit_routine_triggers {
+            if lower.contains(phrase) {
+                let key = formatted.to_lowercase();
+                if seen_contents.insert(key) {
+                    candidates.push(CandidateMemory {
+                        content: (*formatted).to_string(),
+                        category: MemoryCategory::Personal,
+                        importance: 3,
+                        confidence: 0.8,
+                        conflict_prefix: None,
+                    });
+                }
+            }
+        }
+
+        if is_transient_or_ambiguous(sentence) {
             continue;
         }
 
-        let lower = sentence.to_lowercase();
         for (trigger, out_prefix, category, importance, confidence, conflict_prefix) in rules {
             if let Some(after) = find_trigger_remainder(sentence, &lower, trigger) {
                 let clause = clean_extracted_clause(after);
                 if clause.chars().count() < 2 || clause.chars().count() > 400 {
                     continue;
+                }
+                // Hindari menyimpan permintaan chat meta seperti "aku mau tanya ..." atau "aku mau kamu bantu ..."
+                if matches!(
+                    *trigger,
+                    "aku mau "
+                        | "saya mau "
+                        | "gw mau "
+                        | "gue mau "
+                        | "aku pengen "
+                        | "gw pengen "
+                        | "gue pengen "
+                        | "aku ingin "
+                        | "saya ingin "
+                        | "i want to "
+                ) {
+                    let clause_lower = clause.to_lowercase();
+                    let meta_chat_starts = [
+                        "tanya ",
+                        "bertanya ",
+                        "minta ",
+                        "kamu ",
+                        "anda ",
+                        "aera ",
+                        "ask ",
+                        "know ",
+                        "check ",
+                        "test ",
+                        "coba ",
+                    ];
+                    if meta_chat_starts.iter().any(|p| clause_lower.starts_with(p)) {
+                        continue;
+                    }
                 }
 
                 let formatted = format!("{out_prefix}{clause}");
@@ -1041,7 +1436,476 @@ fn find_trigger_remainder<'a>(sentence: &'a str, lower: &str, trigger: &str) -> 
     None
 }
 
+fn normalize_for_dedup(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn find_near_duplicate_memory<'a>(
+    existing: &'a [PersonalMemory],
+    new_content: &str,
+) -> Option<&'a PersonalMemory> {
+    let norm_new = normalize_for_dedup(new_content);
+    if norm_new.is_empty() {
+        return None;
+    }
+    let new_tokens: HashSet<&str> = norm_new
+        .split_whitespace()
+        .filter(|t| t.len() >= 3)
+        .collect();
+
+    for mem in existing {
+        let norm_old = normalize_for_dedup(&mem.content);
+        if norm_old == norm_new {
+            return Some(mem);
+        }
+        if !new_tokens.is_empty() {
+            let old_tokens: HashSet<&str> = norm_old
+                .split_whitespace()
+                .filter(|t| t.len() >= 3)
+                .collect();
+            if !old_tokens.is_empty() {
+                let intersection = new_tokens.intersection(&old_tokens).count();
+                let union = new_tokens.union(&old_tokens).count();
+                if union > 0 && (intersection as f64 / union as f64) >= 0.75 {
+                    return Some(mem);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn is_memory_tool_name(name: &str) -> bool {
+    matches!(name, "save_memory" | "update_memory" | "delete_memory")
+}
+
+fn parse_memory_category(raw: Option<&str>) -> MemoryCategory {
+    match raw.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("personal") => MemoryCategory::Personal,
+        Some("preferences") | Some("preference") => MemoryCategory::Preferences,
+        Some("projects") | Some("project") => MemoryCategory::Projects,
+        Some("goals") | Some("goal") => MemoryCategory::Goals,
+        Some("learning") => MemoryCategory::Learning,
+        _ => MemoryCategory::General,
+    }
+}
+
+/// Executes an AI-directed memory tool (`save_memory`, `update_memory`, `delete_memory`)
+/// safely with sensitive-data filtering and smart near-duplicate prevention.
+pub fn execute_memory_tool(
+    database: &Database,
+    conversation_id: &str,
+    call: &ToolCallRequest,
+) -> (ToolExecutionResult, Option<MemoryUpdateSummary>) {
+    match call.tool_name.as_str() {
+        "save_memory" => {
+            let Some(raw_content) = call.arguments.get("content").and_then(Value::as_str) else {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "save_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "save_memory failed".into(),
+                        data: Value::Null,
+                        error: Some("Missing 'content' argument.".into()),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            };
+            let content = raw_content.trim();
+            if content.chars().count() < 3 || content.chars().count() > 400 {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "save_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "save_memory skipped (invalid length)".into(),
+                        data: Value::Null,
+                        error: Some("Memory content must be between 3 and 400 characters.".into()),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            }
+            if contains_sensitive_info(content) {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "save_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "save_memory blocked (sensitive data)".into(),
+                        data: Value::Null,
+                        error: Some(
+                            "Sensitive credentials or long numeric identifiers are never stored in memory."
+                                .into(),
+                        ),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            }
+
+            let category =
+                parse_memory_category(call.arguments.get("category").and_then(Value::as_str));
+            let importance = call
+                .arguments
+                .get("importance")
+                .and_then(Value::as_i64)
+                .unwrap_or(3)
+                .clamp(1, 5);
+
+            // Prevent duplicates across all existing memories
+            if let Ok(existing_all) = memory::list(database, None, Some(200)) {
+                if let Some(dup) = find_near_duplicate_memory(&existing_all, content) {
+                    return (
+                        ToolExecutionResult {
+                            tool_name: "save_memory".into(),
+                            ok: true,
+                            risk_level: ToolRiskLevel::LowRiskMutation,
+                            summary: format!("Already remembered: '{}'", dup.content),
+                            data: json!({ "id": dup.id, "deduplicated": true }),
+                            error: None,
+                            affected_domains: Vec::new(),
+                        },
+                        None,
+                    );
+                }
+            }
+
+            match memory::create(
+                database,
+                CreateMemoryInput {
+                    content: content.to_string(),
+                    category,
+                    importance,
+                    confidence: 0.9,
+                    source_conversation_id: Some(conversation_id.to_string()),
+                    sources: vec![NewMemorySource {
+                        source_type: MemorySourceType::Conversation,
+                        source_id: conversation_id.to_string(),
+                    }],
+                },
+            ) {
+                Ok(saved) => {
+                    let update = MemoryUpdateSummary {
+                        action: "saved".to_string(),
+                        id: saved.id.clone(),
+                        content: saved.content.clone(),
+                        category: saved.category.clone(),
+                    };
+                    (
+                        ToolExecutionResult {
+                            tool_name: "save_memory".into(),
+                            ok: true,
+                            risk_level: ToolRiskLevel::LowRiskMutation,
+                            summary: format!("Saved memory '{}'", saved.content),
+                            data: json!({ "id": saved.id, "content": saved.content, "category": saved.category }),
+                            error: None,
+                            affected_domains: vec!["memory".into()],
+                        },
+                        Some(update),
+                    )
+                }
+                Err(err) => (
+                    ToolExecutionResult {
+                        tool_name: "save_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "save_memory failed".into(),
+                        data: Value::Null,
+                        error: Some(err),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                ),
+            }
+        }
+        "update_memory" => {
+            let Some(memory_id) = call.arguments.get("memory_id").and_then(Value::as_str) else {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "update_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "update_memory failed".into(),
+                        data: Value::Null,
+                        error: Some("Missing 'memory_id' argument.".into()),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            };
+            let Some(raw_content) = call.arguments.get("content").and_then(Value::as_str) else {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "update_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "update_memory failed".into(),
+                        data: Value::Null,
+                        error: Some("Missing 'content' argument.".into()),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            };
+            let content = raw_content.trim();
+            if contains_sensitive_info(content) {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "update_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "update_memory blocked (sensitive data)".into(),
+                        data: Value::Null,
+                        error: Some("Sensitive data cannot be saved to memory.".into()),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            }
+
+            let existing = memory::get_by_id(database, memory_id).ok().flatten();
+            let category = match call.arguments.get("category").and_then(Value::as_str) {
+                Some(raw_cat) => parse_memory_category(Some(raw_cat)),
+                None => parse_memory_category(existing.as_ref().map(|m| m.category.as_str())),
+            };
+            let importance = call
+                .arguments
+                .get("importance")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| existing.as_ref().map(|m| m.importance).unwrap_or(3))
+                .clamp(1, 5);
+
+            match memory::update(
+                database,
+                memory_id,
+                UpdateMemoryInput {
+                    content: content.to_string(),
+                    category,
+                    importance,
+                    confidence: 0.92,
+                },
+            ) {
+                Ok(updated) => {
+                    let update = MemoryUpdateSummary {
+                        action: "updated".to_string(),
+                        id: updated.id.clone(),
+                        content: updated.content.clone(),
+                        category: updated.category.clone(),
+                    };
+                    (
+                        ToolExecutionResult {
+                            tool_name: "update_memory".into(),
+                            ok: true,
+                            risk_level: ToolRiskLevel::LowRiskMutation,
+                            summary: format!("Updated memory '{}'", updated.content),
+                            data: json!({ "id": updated.id, "content": updated.content }),
+                            error: None,
+                            affected_domains: vec!["memory".into()],
+                        },
+                        Some(update),
+                    )
+                }
+                Err(err) => (
+                    ToolExecutionResult {
+                        tool_name: "update_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "update_memory failed".into(),
+                        data: Value::Null,
+                        error: Some(err),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                ),
+            }
+        }
+        "delete_memory" => {
+            let Some(memory_id) = call.arguments.get("memory_id").and_then(Value::as_str) else {
+                return (
+                    ToolExecutionResult {
+                        tool_name: "delete_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "delete_memory failed".into(),
+                        data: Value::Null,
+                        error: Some("Missing 'memory_id' argument.".into()),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                );
+            };
+            let existing = memory::get_by_id(database, memory_id).ok().flatten();
+            match memory::delete(database, memory_id) {
+                Ok(_) => {
+                    let update = existing.map(|m| MemoryUpdateSummary {
+                        action: "deleted".to_string(),
+                        id: m.id,
+                        content: m.content,
+                        category: m.category,
+                    });
+                    (
+                        ToolExecutionResult {
+                            tool_name: "delete_memory".into(),
+                            ok: true,
+                            risk_level: ToolRiskLevel::LowRiskMutation,
+                            summary: format!("Deleted memory '{memory_id}'"),
+                            data: json!({ "id": memory_id, "deleted": true }),
+                            error: None,
+                            affected_domains: vec!["memory".into()],
+                        },
+                        update,
+                    )
+                }
+                Err(err) => (
+                    ToolExecutionResult {
+                        tool_name: "delete_memory".into(),
+                        ok: false,
+                        risk_level: ToolRiskLevel::LowRiskMutation,
+                        summary: "delete_memory failed".into(),
+                        data: Value::Null,
+                        error: Some(err),
+                        affected_domains: Vec::new(),
+                    },
+                    None,
+                ),
+            }
+        }
+        other => (
+            ToolExecutionResult {
+                tool_name: other.into(),
+                ok: false,
+                risk_level: ToolRiskLevel::LowRiskMutation,
+                summary: format!("Unknown memory tool '{other}'"),
+                data: Value::Null,
+                error: Some(format!("Unknown memory tool '{other}'.")),
+                affected_domains: Vec::new(),
+            },
+            None,
+        ),
+    }
+}
+
+pub fn build_memory_tools_system_prompt() -> String {
+    "AERA Proactive Personal Memory Tools (ENABLED):\n\
+     Whenever the user reveals or implies something personally meaningful about themselves, proactively store or update it in Memory alongside your normal helpful response using:\n\
+     <aera_tool_call>{\"tool_name\": \"save_memory\", \"arguments\": {\"content\": \"...\", \"category\": \"preferences|personal|goals|projects|learning|general\", \"importance\": 3}}</aera_tool_call>\n\n\
+     Available memory tools:\n\
+     - save_memory: {\"content\": \"concise fact in user's language\", \"category\": \"preferences|personal|goals|projects|learning|general\", \"importance\": 1..5}\n\
+     - update_memory: {\"memory_id\": \"<id from Retrieved Personal Memories>\", \"content\": \"updated concise fact\", \"category\": \"...\"}\n\
+     - delete_memory: {\"memory_id\": \"<id from Retrieved Personal Memories>\"}\n\n\
+     Proactive & Balanced Guidelines:\n\
+     - DO save: preferences, hobbies, likes/dislikes (e.g. 'aku suka bermain rubik' -> 'Suka bermain rubik'), personal habits & routines — including implicit ones from requests (e.g. 'buatkan aku jadwal gym' -> 'Rutin / tertarik berolahraga gym'), personal plans & wishes (e.g. 'aku mau membeli bunga' -> 'Ingin membeli bunga'), active projects, learning topics, goals, and personal facts.\n\
+     - DO update or delete an existing memory (using its id from Retrieved Personal Memories) if the user shares an update that supersedes it (e.g. 'aku sudah beli bunganya', 'sekarang pindah ke Bandung', 'lupakan tentang X').\n\
+     - DO NOT save: throwaway general requests without personal info (e.g. 'terjemahkan ini', 'berapa 5*7'), duplicate facts already listed in Retrieved Personal Memories, or sensitive secrets (passwords, PINs, API keys, card/ID numbers).\n\
+     - Write memory content concisely in the SAME language the user used (e.g. Indonesian when the user speaks Indonesian).\n\
+     - Emit the raw <aera_tool_call>...</aera_tool_call> block silently together with your normal reply (never wrap it in markdown code fences and never mention the XML tag)."
+        .to_string()
+}
+
+/// Extracts and stores rule-based memories, returning ONLY memories that were newly created or updated.
+pub fn extract_and_store_with_updates(
+    database: &Database,
+    conversation_id: &str,
+    message_id: &str,
+    user_content: &str,
+) -> Result<Vec<MemoryUpdateSummary>, String> {
+    let candidates = extract_candidates_from_user_message(user_content);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let existing_all = memory::list(database, None, Some(200))?;
+    let mut updates = Vec::new();
+
+    for candidate in candidates {
+        let existing_in_cat: Vec<&PersonalMemory> = existing_all
+            .iter()
+            .filter(|m| m.category == candidate.category.as_str())
+            .collect();
+
+        let conflicting = candidate.conflict_prefix.and_then(|prefix| {
+            let prefix_lower = prefix.to_lowercase();
+            existing_in_cat.iter().copied().find(|item| {
+                let item_lower = item.content.to_lowercase();
+                item_lower.starts_with(&prefix_lower)
+                    && item_lower != candidate.content.to_lowercase()
+            })
+        });
+
+        if let Some(existing) = conflicting {
+            let updated = memory::update(
+                database,
+                &existing.id,
+                UpdateMemoryInput {
+                    content: candidate.content,
+                    category: candidate.category,
+                    importance: existing.importance.max(candidate.importance),
+                    confidence: candidate.confidence,
+                },
+            )?;
+            let _ = memory::add_source(
+                database,
+                &updated.id,
+                MemorySourceType::Conversation,
+                conversation_id,
+            );
+            let _ =
+                memory::add_source(database, &updated.id, MemorySourceType::Message, message_id);
+            updates.push(MemoryUpdateSummary {
+                action: "updated".to_string(),
+                id: updated.id,
+                content: updated.content,
+                category: updated.category,
+            });
+            continue;
+        }
+
+        if find_near_duplicate_memory(&existing_all, &candidate.content).is_some() {
+            continue;
+        }
+
+        let created = memory::create(
+            database,
+            CreateMemoryInput {
+                content: candidate.content,
+                category: candidate.category,
+                importance: candidate.importance,
+                confidence: candidate.confidence,
+                source_conversation_id: Some(conversation_id.to_string()),
+                sources: vec![
+                    NewMemorySource {
+                        source_type: MemorySourceType::Conversation,
+                        source_id: conversation_id.to_string(),
+                    },
+                    NewMemorySource {
+                        source_type: MemorySourceType::Message,
+                        source_id: message_id.to_string(),
+                    },
+                ],
+            },
+        )?;
+        updates.push(MemoryUpdateSummary {
+            action: "saved".to_string(),
+            id: created.id,
+            content: created.content,
+            category: created.category,
+        });
+    }
+
+    Ok(updates)
+}
+
 // Mengekstrak, mendeteksi konflik/duplikat, dan menyimpan memori dari pesan user
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_and_store_from_user_message(
     database: &Database,
     conversation_id: &str,
@@ -1381,7 +2245,9 @@ pub fn retrieve_memories_for_turn(
             return false;
         }
         let cost = mem.content.chars().count() + mem.category.len() + 16;
-        if enforce_char_budget && !selected.is_empty() && *total_chars + cost > MAX_ALWAYS_RECALL_CHARS
+        if enforce_char_budget
+            && !selected.is_empty()
+            && *total_chars + cost > MAX_ALWAYS_RECALL_CHARS
         {
             return false;
         }
@@ -1467,13 +2333,14 @@ pub fn format_memory_context(memories: &[PersonalMemory]) -> String {
         .map(|mem| {
             if mem.confidence < CAUTIOUS_CONFIDENCE_THRESHOLD {
                 format!(
-                    "- [{}] {} (low confidence: {:.0}% — treat as tentative and confirm with the user if needed)",
+                    "- [id:{}] [{}] {} (low confidence: {:.0}% — treat as tentative and confirm with the user if needed)",
+                    mem.id,
                     mem.category,
                     mem.content,
                     mem.confidence * 100.0
                 )
             } else {
-                format!("- [{}] {}", mem.category, mem.content)
+                format!("- [id:{}] [{}] {}", mem.id, mem.category, mem.content)
             }
         })
         .collect();
@@ -1672,5 +2539,99 @@ mod tests {
             "Remembered: kita mengobrol dengan pakai lu gue"
         );
         assert_eq!(extracted[0].category, MemoryCategory::General);
+    }
+
+    #[test]
+    fn extracts_casual_indonesian_hobbies_plans_and_implicit_gym_routine() {
+        let rubik = extract_candidates_from_user_message("aku suka bermain rubik");
+        assert_eq!(rubik.len(), 1);
+        assert_eq!(rubik[0].category, MemoryCategory::Preferences);
+        assert!(rubik[0].content.contains("bermain rubik"));
+
+        let bunga = extract_candidates_from_user_message("aku mau membeli bunga");
+        assert_eq!(bunga.len(), 1);
+        assert_eq!(bunga[0].category, MemoryCategory::Goals);
+        assert!(bunga[0].content.contains("membeli bunga"));
+
+        let gym = extract_candidates_from_user_message("buatkan aku jadwal gym");
+        assert_eq!(gym.len(), 1);
+        assert_eq!(gym[0].category, MemoryCategory::Personal);
+        assert!(gym[0].content.to_lowercase().contains("gym"));
+
+        // Meta-chat phrases like "aku mau tanya ..." should not be saved as personal plans
+        let meta = extract_candidates_from_user_message("aku mau tanya soal algoritma sorting");
+        assert!(meta.is_empty());
+    }
+
+    #[test]
+    fn ai_memory_tools_save_deduplicate_update_delete_and_block_secrets() {
+        let (db, path) = temp_db();
+        let conv = conversation::create(&db, "Chat".to_string()).unwrap();
+
+        // Save memory via AI tool
+        let save_call = ToolCallRequest {
+            tool_name: "save_memory".into(),
+            arguments: json!({
+                "content": "Suka bermain rubik",
+                "category": "preferences",
+                "importance": 3
+            }),
+        };
+        let (res, upd) = execute_memory_tool(&db, &conv.id, &save_call);
+        assert!(res.ok);
+        let saved = upd.expect("should report saved memory");
+        assert_eq!(saved.action, "saved");
+        assert_eq!(saved.content, "Suka bermain rubik");
+
+        // Near-duplicate save should not duplicate
+        let dup_call = ToolCallRequest {
+            tool_name: "save_memory".into(),
+            arguments: json!({
+                "content": "suka bermain rubik!",
+                "category": "preferences"
+            }),
+        };
+        let (dup_res, dup_upd) = execute_memory_tool(&db, &conv.id, &dup_call);
+        assert!(dup_res.ok);
+        assert!(dup_upd.is_none());
+
+        // Sensitive secret should be blocked
+        let secret_call = ToolCallRequest {
+            tool_name: "save_memory".into(),
+            arguments: json!({
+                "content": "My API key is sk-secret1234567890",
+                "category": "personal"
+            }),
+        };
+        let (sec_res, sec_upd) = execute_memory_tool(&db, &conv.id, &secret_call);
+        assert!(!sec_res.ok);
+        assert!(sec_upd.is_none());
+
+        // Update existing memory by id
+        let upd_call = ToolCallRequest {
+            tool_name: "update_memory".into(),
+            arguments: json!({
+                "memory_id": saved.id,
+                "content": "Suka bermain rubik 3x3 dan speedcubing"
+            }),
+        };
+        let (u_res, u_upd) = execute_memory_tool(&db, &conv.id, &upd_call);
+        assert!(u_res.ok);
+        let updated = u_upd.expect("should report updated memory");
+        assert_eq!(updated.action, "updated");
+        assert!(updated.content.contains("speedcubing"));
+
+        // Delete existing memory by id
+        let del_call = ToolCallRequest {
+            tool_name: "delete_memory".into(),
+            arguments: json!({ "memory_id": saved.id }),
+        };
+        let (d_res, d_upd) = execute_memory_tool(&db, &conv.id, &del_call);
+        assert!(d_res.ok);
+        assert_eq!(d_upd.unwrap().action, "deleted");
+        assert!(memory::list(&db, None, None).unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }

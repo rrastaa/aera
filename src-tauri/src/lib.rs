@@ -417,6 +417,10 @@ pub fn run() {
             let auto_sync_coordinator = Arc::new(productivity::sync::AutoSyncCoordinator::new());
             app.manage(auto_sync_coordinator.clone());
 
+            let google_oauth_manager =
+                Arc::new(productivity::google_calendar::GoogleOAuthFlowManager::new());
+            app.manage(google_oauth_manager);
+
             // Aktifkan listener EventKit real-time (macOS) & jalankan background auto-sync worker
             let _ = native::macos_bridge::start_eventkit_change_observer();
             let sync_handle = app.handle().clone();
@@ -654,6 +658,11 @@ pub fn run() {
             commands::productivity::create_subtask,
             commands::productivity::update_subtask,
             commands::productivity::delete_subtask,
+            commands::productivity::list_notes,
+            commands::productivity::create_note,
+            commands::productivity::update_note,
+            commands::productivity::delete_note,
+            commands::productivity::convert_note_to_task,
             commands::productivity::list_calendars,
             commands::productivity::create_calendar,
             commands::productivity::update_calendar,
@@ -678,7 +687,10 @@ pub fn run() {
             commands::productivity::sync_all_connected_providers,
             commands::productivity::get_google_oauth_client_status,
             commands::productivity::save_google_oauth_client_config,
+            commands::productivity::clear_google_oauth_client_config,
             commands::productivity::start_google_calendar_oauth,
+            commands::productivity::start_google_loopback_oauth,
+            commands::productivity::cancel_google_calendar_oauth,
             commands::productivity::complete_google_calendar_oauth,
             commands::productivity::disconnect_external_connection,
             commands::productivity::list_external_calendar_mappings,

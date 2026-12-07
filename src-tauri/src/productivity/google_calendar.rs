@@ -1,3 +1,10 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
+
 use chrono::{Duration, Utc};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -9,9 +16,13 @@ use crate::security::CredentialStore;
 pub const GOOGLE_OAUTH_CLIENT_SECRET_REF: &str = "oauth_client:google_calendar";
 pub const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+pub const GOOGLE_USERINFO_ENDPOINT: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 pub const GOOGLE_CALENDAR_API_BASE: &str = "https://www.googleapis.com/calendar/v3";
 pub const GOOGLE_CALENDAR_SCOPE: &str =
     "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.email";
+pub const DEFAULT_GOOGLE_REDIRECT_URI: &str = "http://127.0.0.1:43821/oauth/google/callback";
+pub const GOOGLE_LOOPBACK_CALLBACK_PATH: &str = "/oauth/google/callback";
+pub const GOOGLE_OAUTH_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoogleOAuthClientConfig {
@@ -23,8 +34,85 @@ pub struct GoogleOAuthClientConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoogleOAuthClientStatus {
     pub configured: bool,
+    pub source: String, // "custom" | "built_in" | "none"
+    pub has_built_in: bool,
     pub redirect_uri: String,
     pub has_client_secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleAccountProfile {
+    pub email: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleOAuthCallbackOutcome {
+    pub code: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleOAuthFlowEvent {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub account_email: Option<String>,
+    pub connection_id: Option<String>,
+    pub imported: usize,
+    pub updated: usize,
+    pub exported: usize,
+    pub error: Option<String>,
+}
+
+/// Manages active loopback OAuth listener cancellation so starting a new login
+/// or clicking Cancel immediately frees the local port and aborts cleanly.
+pub struct GoogleOAuthFlowManager {
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl Default for GoogleOAuthFlowManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GoogleOAuthFlowManager {
+    pub fn new() -> Self {
+        Self {
+            active_cancel: Mutex::new(None),
+        }
+    }
+
+    pub fn begin_flow(&self) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                prev.store(true, Ordering::SeqCst);
+            }
+            *guard = Some(token.clone());
+        }
+        token
+    }
+
+    pub fn cancel_active(&self) -> bool {
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                prev.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn finish_flow(&self, token: &Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            if let Some(active) = guard.as_ref() {
+                if Arc::ptr_eq(active, token) {
+                    *guard = None;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +199,95 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
+fn url_decode_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_dotenv_var(path: &Path, target_key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() == target_key {
+            let unquoted = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string();
+            if !unquoted.is_empty() {
+                return Some(unquoted);
+            }
+        }
+    }
+    None
+}
+
+fn read_builtin_env_var(key: &str, compile_time: Option<&'static str>) -> Option<String> {
+    if let Ok(val) = std::env::var(key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(val) = compile_time {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    // Also check local .env during development (cwd or parent workspace root)
+    if let Ok(cwd) = std::env::current_dir() {
+        for candidate in [cwd.join(".env"), cwd.join("..").join(".env")] {
+            if let Some(val) = read_dotenv_var(&candidate, key) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+pub fn get_builtin_client_config() -> Option<GoogleOAuthClientConfig> {
+    let client_id = read_builtin_env_var(
+        "AERA_GOOGLE_CLIENT_ID",
+        option_env!("AERA_GOOGLE_CLIENT_ID"),
+    )?;
+    let client_secret = read_builtin_env_var(
+        "AERA_GOOGLE_CLIENT_SECRET",
+        option_env!("AERA_GOOGLE_CLIENT_SECRET"),
+    );
+    Some(GoogleOAuthClientConfig {
+        client_id,
+        client_secret,
+        redirect_uri: DEFAULT_GOOGLE_REDIRECT_URI.to_string(),
+    })
+}
+
 pub fn save_client_config(
     store: &dyn CredentialStore,
     client_id: &str,
@@ -124,7 +301,7 @@ pub fn save_client_config(
     let redirect = redirect_uri
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("http://127.0.0.1:43821/oauth/google/callback")
+        .unwrap_or(DEFAULT_GOOGLE_REDIRECT_URI)
         .to_string();
     let cfg = GoogleOAuthClientConfig {
         client_id: cid.to_string(),
@@ -136,14 +313,17 @@ pub fn save_client_config(
     };
     let encoded = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
     store.save_secret(GOOGLE_OAUTH_CLIENT_SECRET_REF, &encoded)?;
-    Ok(GoogleOAuthClientStatus {
-        configured: true,
-        redirect_uri: redirect,
-        has_client_secret: cfg.client_secret.is_some(),
-    })
+    get_client_status(store)
 }
 
-pub fn get_client_config(
+pub fn clear_custom_client_config(
+    store: &dyn CredentialStore,
+) -> Result<GoogleOAuthClientStatus, String> {
+    let _ = store.delete_secret(GOOGLE_OAUTH_CLIENT_SECRET_REF);
+    get_client_status(store)
+}
+
+pub fn get_custom_client_config(
     store: &dyn CredentialStore,
 ) -> Result<Option<GoogleOAuthClientConfig>, String> {
     let Some(raw) = store.get_secret(GOOGLE_OAUTH_CLIENT_SECRET_REF)? else {
@@ -154,26 +334,271 @@ pub fn get_client_config(
         .map_err(|_| "Corrupted Google OAuth client configuration in vault.".to_string())
 }
 
+/// Resolves the effective Google OAuth client configuration:
+/// custom vault override first, otherwise built-in `AERA_GOOGLE_CLIENT_ID`.
+pub fn get_client_config(
+    store: &dyn CredentialStore,
+) -> Result<Option<GoogleOAuthClientConfig>, String> {
+    if let Some(custom) = get_custom_client_config(store)? {
+        return Ok(Some(custom));
+    }
+    Ok(get_builtin_client_config())
+}
+
 pub fn get_client_status(store: &dyn CredentialStore) -> Result<GoogleOAuthClientStatus, String> {
-    match get_client_config(store)? {
-        Some(cfg) => Ok(GoogleOAuthClientStatus {
+    let builtin = get_builtin_client_config();
+    let has_built_in = builtin.is_some();
+    if let Some(cfg) = get_custom_client_config(store)? {
+        return Ok(GoogleOAuthClientStatus {
             configured: true,
+            source: "custom".to_string(),
+            has_built_in,
             redirect_uri: cfg.redirect_uri,
             has_client_secret: cfg.client_secret.is_some(),
-        }),
-        None => Ok(GoogleOAuthClientStatus {
-            configured: false,
-            redirect_uri: "http://127.0.0.1:43821/oauth/google/callback".to_string(),
-            has_client_secret: false,
-        }),
+        });
+    }
+    if let Some(cfg) = builtin {
+        return Ok(GoogleOAuthClientStatus {
+            configured: true,
+            source: "built_in".to_string(),
+            has_built_in: true,
+            redirect_uri: cfg.redirect_uri,
+            has_client_secret: cfg.client_secret.is_some(),
+        });
+    }
+    Ok(GoogleOAuthClientStatus {
+        configured: false,
+        source: "none".to_string(),
+        has_built_in: false,
+        redirect_uri: DEFAULT_GOOGLE_REDIRECT_URI.to_string(),
+        has_client_secret: false,
+    })
+}
+
+/// Extracts a custom loopback port if the user explicitly configured a non-default
+/// `http://127.0.0.1:<port>/...` redirect URI; otherwise returns `None` (use dynamic port `:0`).
+pub fn extract_custom_loopback_port(
+    custom_cfg: Option<&GoogleOAuthClientConfig>,
+) -> Option<(u16, String)> {
+    let cfg = custom_cfg?;
+    let trimmed = cfg.redirect_uri.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_GOOGLE_REDIRECT_URI {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return None;
+    }
+    let port = parsed.port()?;
+    let path = if parsed.path().is_empty() || parsed.path() == "/" {
+        GOOGLE_LOOPBACK_CALLBACK_PATH.to_string()
+    } else {
+        parsed.path().to_string()
+    };
+    Some((port, path))
+}
+
+/// Binds a local loopback `TcpListener` for Google OAuth PKCE redirect.
+/// Uses dynamic port `127.0.0.1:0` by default (official Google Desktop OAuth standard),
+/// or honors an explicitly configured custom loopback port from Advanced settings.
+pub fn bind_loopback_listener(
+    store: &dyn CredentialStore,
+) -> Result<(TcpListener, String), String> {
+    let custom_cfg = get_custom_client_config(store)?;
+    if let Some((port, path)) = extract_custom_loopback_port(custom_cfg.as_ref()) {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            let redirect_uri = format!("http://127.0.0.1:{port}{path}");
+            return Ok((listener, redirect_uri));
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("Failed to bind local OAuth callback listener: {e}"))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read local callback port: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{local_port}{GOOGLE_LOOPBACK_CALLBACK_PATH}");
+    Ok((listener, redirect_uri))
+}
+
+/// Parses an incoming HTTP request line (e.g. `GET /oauth/google/callback?code=...&state=... HTTP/1.1`)
+/// and validates the OAuth CSRF `state` token.
+pub fn parse_oauth_callback_request(
+    raw_http: &str,
+    expected_state: &str,
+) -> Result<GoogleOAuthCallbackOutcome, String> {
+    let first_line = raw_http
+        .lines()
+        .next()
+        .ok_or_else(|| "Empty HTTP callback request.".to_string())?;
+    let target = first_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "Malformed HTTP callback request line.".to_string())?;
+
+    let (_, query) = target
+        .split_once('?')
+        .ok_or_else(|| "OAuth callback URL is missing query parameters.".to_string())?;
+
+    let mut code: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+    let mut error_desc: Option<String> = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let val = url_decode_component(v);
+        match k {
+            "code" => code = Some(val),
+            "state" => state = Some(val),
+            "error" => error = Some(val),
+            "error_description" => error_desc = Some(val),
+            _ => {}
+        }
+    }
+
+    if let Some(err) = error {
+        let detail = error_desc
+            .filter(|s| !s.is_empty())
+            .map(|d| format!("{err}: {d}"))
+            .unwrap_or(err);
+        return Err(format!("Google sign-in was not completed ({detail})."));
+    }
+
+    let returned_state =
+        state.ok_or_else(|| "OAuth callback missing state parameter.".to_string())?;
+    if returned_state != expected_state {
+        return Err("OAuth security state mismatch. Please try signing in again.".to_string());
+    }
+
+    let auth_code = code
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "OAuth callback missing authorization code.".to_string())?;
+
+    Ok(GoogleOAuthCallbackOutcome {
+        code: auth_code,
+        state: returned_state,
+    })
+}
+
+fn build_callback_html_response(success: bool, headline: &str, detail: &str) -> String {
+    let accent = if success { "#65d6a4" } else { "#ff7d8d" };
+    let icon = if success { "✓" } else { "!" };
+    let status_line = if success {
+        "HTTP/1.1 200 OK"
+    } else {
+        "HTTP/1.1 400 Bad Request"
+    };
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>\
+         <title>AERA · Google Calendar</title>\
+         <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:linear-gradient(160deg,#0a101d,#0f182b);color:#edf2fa;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif;}}\
+         .card{{max-width:420px;padding:32px;border-radius:18px;border:1px solid rgba(180,198,225,0.16);background:rgba(20,31,52,0.88);text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.4);}}\
+         .badge{{width:48px;height:48px;margin:0 auto 16px;border-radius:14px;display:grid;place-items:center;font-size:22px;font-weight:700;color:#0a101d;background:{accent};}}\
+         h1{{margin:0 0 8px;font-size:20px;}}p{{margin:0;color:#a0aec2;font-size:13.5px;line-height:1.6;}}</style></head>\
+         <body><div class=\"card\"><div class=\"badge\">{icon}</div><h1>{headline}</h1><p>{detail}</p></div>\
+         <script>setTimeout(function(){{try{{window.close();}}catch(e){{}}}},2200);</script></body></html>"
+    );
+    format!(
+        "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+/// Waits asynchronously for the Google OAuth browser redirect on `listener`,
+/// honoring both cancellation and a 3-minute timeout.
+pub async fn wait_for_loopback_callback(
+    listener: TcpListener,
+    expected_state: String,
+    cancel_flag: Arc<AtomicBool>,
+    timeout_secs: u64,
+) -> Result<GoogleOAuthCallbackOutcome, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed configuring OAuth callback listener: {e}"))?;
+
+    let deadline = Instant::now() + StdDuration::from_secs(timeout_secs);
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("Google sign-in was cancelled.".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err("Google sign-in timed out after 3 minutes. Please try again.".to_string());
+        }
+
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(StdDuration::from_secs(5)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw_req = String::from_utf8_lossy(&buf[..n]);
+
+                // Ignore browser favicon probes without consuming the callback
+                if raw_req.starts_with("GET /favicon.ico") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+
+                match parse_oauth_callback_request(&raw_req, &expected_state) {
+                    Ok(outcome) => {
+                        let resp = build_callback_html_response(
+                            true,
+                            "Google Calendar Connected",
+                            "AERA is finishing sync in the background. You can close this browser tab and return to AERA.",
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return Ok(outcome);
+                    }
+                    Err(err) => {
+                        let resp = build_callback_html_response(
+                            false,
+                            "Google Sign-In Not Completed",
+                            &err,
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        return Err(err);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(StdDuration::from_millis(100)).await;
+            }
+            Err(e) => {
+                return Err(format!("OAuth callback listener error: {e}"));
+            }
+        }
     }
 }
 
 pub fn build_pkce_auth_session(store: &dyn CredentialStore) -> Result<GoogleAuthSession, String> {
+    build_pkce_auth_session_with_redirect(store, None)
+}
+
+pub fn build_pkce_auth_session_with_redirect(
+    store: &dyn CredentialStore,
+    override_redirect_uri: Option<&str>,
+) -> Result<GoogleAuthSession, String> {
     let cfg = get_client_config(store)?.ok_or_else(|| {
-        "Google OAuth Client ID is not configured yet. Configure your Google Cloud Desktop OAuth credentials in Calendar Sync settings first."
+        "Google OAuth Client ID is not configured yet. Set AERA_GOOGLE_CLIENT_ID or add your Desktop Client ID in Advanced settings first."
             .to_string()
     })?;
+    let redirect_uri = override_redirect_uri
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.redirect_uri)
+        .to_string();
 
     let rng = SystemRandom::new();
     let mut verifier_bytes = [0u8; 32];
@@ -191,7 +616,7 @@ pub fn build_pkce_auth_session(store: &dyn CredentialStore) -> Result<GoogleAuth
     let auth_url = format!(
         "{GOOGLE_AUTH_ENDPOINT}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
         url_encode_component(&cfg.client_id),
-        url_encode_component(&cfg.redirect_uri),
+        url_encode_component(&redirect_uri),
         url_encode_component(GOOGLE_CALENDAR_SCOPE),
         url_encode_component(&code_challenge),
         url_encode_component(&state),
@@ -201,10 +626,47 @@ pub fn build_pkce_auth_session(store: &dyn CredentialStore) -> Result<GoogleAuth
         auth_url,
         state,
         code_verifier,
-        redirect_uri: cfg.redirect_uri,
+        redirect_uri,
     })
 }
 
+pub async fn fetch_google_account_profile(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<GoogleAccountProfile, String> {
+    let resp = client
+        .get(GOOGLE_USERINFO_ENDPOINT)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|_| "Network error while fetching Google account profile.".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Failed to fetch Google account email (HTTP {}).",
+            resp.status().as_u16()
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| "Invalid Google userinfo response.".to_string())?;
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Google userinfo response missing email.".to_string())?
+        .to_string();
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(GoogleAccountProfile { email, name })
+}
+
+#[allow(dead_code)]
 pub async fn exchange_auth_code(
     client: &reqwest::Client,
     store: &dyn CredentialStore,
@@ -212,14 +674,38 @@ pub async fn exchange_auth_code(
     code: &str,
     code_verifier: &str,
 ) -> Result<GoogleTokenBundle, String> {
+    exchange_auth_code_with_redirect(client, store, connection_id, code, code_verifier, None).await
+}
+
+pub fn save_token_bundle(
+    store: &dyn CredentialStore,
+    connection_id: &str,
+    bundle: &GoogleTokenBundle,
+) -> Result<(), String> {
+    let encoded = serde_json::to_string(bundle).map_err(|e| e.to_string())?;
+    store.save_secret(&token_secret_ref(connection_id), &encoded)
+}
+
+pub async fn exchange_auth_code_for_bundle(
+    client: &reqwest::Client,
+    store: &dyn CredentialStore,
+    code: &str,
+    code_verifier: &str,
+    override_redirect_uri: Option<&str>,
+) -> Result<GoogleTokenBundle, String> {
     let cfg = get_client_config(store)?
         .ok_or_else(|| "Google OAuth client configuration missing.".to_string())?;
+    let redirect_uri = override_redirect_uri
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.redirect_uri)
+        .to_string();
 
     let mut form: Vec<(&str, String)> = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", code.trim().to_string()),
         ("client_id", cfg.client_id.clone()),
-        ("redirect_uri", cfg.redirect_uri.clone()),
+        ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier.trim().to_string()),
     ];
     if let Some(secret) = &cfg.client_secret {
@@ -234,10 +720,22 @@ pub async fn exchange_auth_code(
         .map_err(|_| "Network error while exchanging Google OAuth code.".to_string())?;
 
     if !resp.status().is_success() {
-        return Err(format!(
-            "Google OAuth token exchange failed (HTTP {}).",
-            resp.status().as_u16()
-        ));
+        let status_code = resp.status().as_u16();
+        let err_body = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&err_body)
+            .ok()
+            .and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        return Err(if detail.is_empty() {
+            format!("Google OAuth token exchange failed (HTTP {status_code}).")
+        } else {
+            format!("Google OAuth token exchange failed (HTTP {status_code}): {detail}")
+        });
     }
 
     let body: Value = resp
@@ -262,15 +760,26 @@ pub async fn exchange_auth_code(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let bundle = GoogleTokenBundle {
+    Ok(GoogleTokenBundle {
         access_token,
         refresh_token,
         expires_at: (Utc::now() + Duration::seconds(expires_in.saturating_sub(60))).to_rfc3339(),
         scope,
-    };
+    })
+}
 
-    let encoded = serde_json::to_string(&bundle).map_err(|e| e.to_string())?;
-    store.save_secret(&token_secret_ref(connection_id), &encoded)?;
+pub async fn exchange_auth_code_with_redirect(
+    client: &reqwest::Client,
+    store: &dyn CredentialStore,
+    connection_id: &str,
+    code: &str,
+    code_verifier: &str,
+    override_redirect_uri: Option<&str>,
+) -> Result<GoogleTokenBundle, String> {
+    let bundle =
+        exchange_auth_code_for_bundle(client, store, code, code_verifier, override_redirect_uri)
+            .await?;
+    save_token_bundle(store, connection_id, &bundle)?;
     Ok(bundle)
 }
 
@@ -627,4 +1136,64 @@ pub async fn upsert_google_event(
         .and_then(Value::as_str)
         .map(str::to_string);
     Ok((id, etag, updated))
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+    use crate::security::InMemoryCredentialStore;
+
+    #[test]
+    fn parses_oauth_callback_and_validates_csrf_state() {
+        let req = "GET /oauth/google/callback?state=abc123&code=4%2F0AfJohX_test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let ok = parse_oauth_callback_request(req, "abc123").expect("valid callback");
+        assert_eq!(ok.code, "4/0AfJohX_test");
+        assert_eq!(ok.state, "abc123");
+
+        let mismatch = parse_oauth_callback_request(req, "different_state");
+        assert!(mismatch.is_err());
+        assert!(mismatch.unwrap_err().contains("state mismatch"));
+
+        let denied = "GET /oauth/google/callback?error=access_denied&error_description=User+cancelled HTTP/1.1\r\n\r\n";
+        let denied_err = parse_oauth_callback_request(denied, "abc123").unwrap_err();
+        assert!(denied_err.contains("access_denied"));
+    }
+
+    #[test]
+    fn extracts_custom_loopback_port_only_when_explicitly_customized() {
+        let default_cfg = GoogleOAuthClientConfig {
+            client_id: "id".into(),
+            client_secret: None,
+            redirect_uri: DEFAULT_GOOGLE_REDIRECT_URI.into(),
+        };
+        assert!(extract_custom_loopback_port(Some(&default_cfg)).is_none());
+
+        let custom_cfg = GoogleOAuthClientConfig {
+            client_id: "id".into(),
+            client_secret: None,
+            redirect_uri: "http://127.0.0.1:51999/custom/callback".into(),
+        };
+        assert_eq!(
+            extract_custom_loopback_port(Some(&custom_cfg)),
+            Some((51999, "/custom/callback".to_string()))
+        );
+    }
+
+    #[test]
+    fn custom_vault_client_overrides_and_clears_cleanly() {
+        let store = InMemoryCredentialStore::default();
+        let saved = save_client_config(
+            &store,
+            "my-client.apps.googleusercontent.com",
+            Some("my-secret"),
+            None,
+        )
+        .expect("save custom");
+        assert!(saved.configured);
+        assert_eq!(saved.source, "custom");
+        assert!(saved.has_client_secret);
+
+        let cleared = clear_custom_client_config(&store).expect("clear custom");
+        assert_ne!(cleared.source, "custom");
+    }
 }

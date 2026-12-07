@@ -256,8 +256,21 @@ export interface SyncReport {
 
 export interface GoogleOAuthClientStatus {
   configured: boolean;
+  source: "custom" | "built_in" | "none" | string;
+  has_built_in: boolean;
   redirect_uri: string;
   has_client_secret: boolean;
+}
+
+export interface GoogleOAuthFlowEvent {
+  ok: boolean;
+  cancelled: boolean;
+  account_email: string | null;
+  connection_id: string | null;
+  imported: number;
+  updated: number;
+  exported: number;
+  error: string | null;
 }
 
 export interface GoogleAuthSession {
@@ -377,6 +390,61 @@ export const updateSubtask = (
 
 export const deleteSubtask = (subtaskId: string) =>
   invoke<void>("delete_subtask", { subtaskId });
+
+// ============================================================
+// TASK NOTES API
+// ============================================================
+
+export interface TaskNote {
+  id: string;
+  title: string;
+  content: string;
+  project_id: string | null;
+  accent_color: string | null;
+  is_pinned: boolean;
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateNoteInput {
+  title: string;
+  content?: string | null;
+  project_id?: string | null;
+  accent_color?: string | null;
+  is_pinned?: boolean;
+}
+
+export interface UpdateNoteInput {
+  title?: string;
+  content?: string;
+  project_id?: string | null;
+  accent_color?: string | null;
+  is_pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface NoteFilter {
+  search?: string;
+  project_id?: string | null;
+  only_pinned?: boolean;
+  include_archived?: boolean;
+}
+
+export const listNotes = (filter?: NoteFilter) =>
+  invoke<TaskNote[]>("list_notes", { filter: filter ?? null });
+
+export const createNote = (input: CreateNoteInput) =>
+  invoke<TaskNote>("create_note", { input });
+
+export const updateNote = (noteId: string, input: UpdateNoteInput) =>
+  invoke<TaskNote>("update_note", { noteId, input });
+
+export const deleteNote = (noteId: string) =>
+  invoke<void>("delete_note", { noteId });
+
+export const convertNoteToTask = (noteId: string, priority?: TaskPriority) =>
+  invoke<Task>("convert_note_to_task", { noteId, priority: priority ?? null });
 
 // ============================================================
 // CALENDAR & SESSIONS API
@@ -533,12 +601,22 @@ export const saveGoogleOAuthClientConfig = (params: {
   redirectUri?: string;
 }) => invoke<GoogleOAuthClientStatus>("save_google_oauth_client_config", params);
 
+export const clearGoogleOAuthClientConfig = () =>
+  invoke<GoogleOAuthClientStatus>("clear_google_oauth_client_config");
+
 export const startGoogleCalendarOAuth = () =>
   invoke<GoogleAuthSession>("start_google_calendar_oauth");
+
+export const startGoogleLoopbackOAuth = () =>
+  invoke<GoogleAuthSession>("start_google_loopback_oauth");
+
+export const cancelGoogleCalendarOAuth = () =>
+  invoke<boolean>("cancel_google_calendar_oauth");
 
 export const completeGoogleCalendarOAuth = (params: {
   code: string;
   codeVerifier: string;
+  redirectUri?: string;
   accountLabel?: string;
 }) => invoke<ExternalConnection>("complete_google_calendar_oauth", params);
 

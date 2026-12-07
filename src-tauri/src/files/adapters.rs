@@ -59,6 +59,24 @@ pub struct DocumentSearchHit {
     pub snippet: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PdfTypographyAndImages {
+    pub fonts: Vec<String>,
+    pub embedded_image_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedPdfImage {
+    pub index: usize,
+    pub page_hint: Option<usize>,
+    pub mime_type: String,
+    pub extension: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+}
+
 /// Lightweight metadata & dimension inspection performed when storing a file.
 pub fn quick_inspect_bytes(extension: &str, mime_type: &str, bytes: &[u8]) -> QuickInspection {
     let ext = extension.to_lowercase();
@@ -328,6 +346,14 @@ fn extract_pdf_pages(
     };
 
     let mut out = String::new();
+    if max_chars >= 600 {
+        let sample_pages: Vec<usize> = (start_p..=end_p).take(4).collect();
+        if let Some(visual_header) = summarize_pdf_visual_metadata_with_doc(&doc, bytes, &sample_pages) {
+            out.push_str(&visual_header);
+            out.push_str("\n\n");
+        }
+    }
+
     let mut truncated = false;
     let mut extracted_any_text = false;
 
@@ -372,6 +398,480 @@ fn extract_pdf_pages(
         truncated,
         provenance_note,
     })
+}
+
+fn clean_pdf_font_name(raw: &[u8]) -> Option<String> {
+    let mut name = String::from_utf8_lossy(raw).trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    name = name.replace("#20", " ");
+    // Strip 6-letter uppercase subset tag prefix like "ABCDEF+Montserrat-Bold"
+    if let Some(plus_idx) = name.find('+') {
+        if plus_idx == 6 && name[..6].chars().all(|c| c.is_ascii_uppercase()) {
+            name = name[7..].trim().to_string();
+        }
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+pub fn inspect_pdf_fonts_and_images(bytes: &[u8]) -> Result<PdfTypographyAndImages, String> {
+    let doc = lopdf::Document::load_mem(bytes)
+        .map_err(|e| format!("Failed to load PDF structure: {e}"))?;
+    Ok(inspect_pdf_fonts_and_images_from_doc(&doc))
+}
+
+fn inspect_pdf_fonts_and_images_from_doc(doc: &lopdf::Document) -> PdfTypographyAndImages {
+    let mut fonts: Vec<String> = Vec::new();
+    let mut smask_ids = std::collections::BTreeSet::new();
+
+    for obj in doc.objects.values() {
+        let dict_opt = match obj {
+            lopdf::Object::Dictionary(d) => Some(d),
+            lopdf::Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        };
+        if let Some(dict) = dict_opt {
+            if let Ok(smask_ref) = dict.get(b"SMask").and_then(lopdf::Object::as_reference) {
+                smask_ids.insert(smask_ref);
+            }
+            if let Ok(base_obj) = dict.get(b"BaseFont") {
+                let resolved = match base_obj {
+                    lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+                    other => Some(other),
+                };
+                if let Some(lopdf::Object::Name(name_bytes)) = resolved {
+                    if let Some(cleaned) = clean_pdf_font_name(name_bytes) {
+                        if !fonts.iter().any(|f| f.eq_ignore_ascii_case(&cleaned)) && fonts.len() < 24 {
+                            fonts.push(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut embedded_image_count = 0usize;
+    for (obj_id, obj) in &doc.objects {
+        if smask_ids.contains(obj_id) {
+            continue;
+        }
+        if let lopdf::Object::Stream(stream) = obj {
+            let is_image = stream
+                .dict
+                .get(b"Subtype")
+                .and_then(lopdf::Object::as_name)
+                .map(|n| n == b"Image")
+                .unwrap_or(false);
+            if !is_image {
+                continue;
+            }
+            let is_mask = stream
+                .dict
+                .get(b"ImageMask")
+                .and_then(lopdf::Object::as_bool)
+                .unwrap_or(false);
+            let w = stream
+                .dict
+                .get(b"Width")
+                .and_then(lopdf::Object::as_i64)
+                .unwrap_or(0);
+            let h = stream
+                .dict
+                .get(b"Height")
+                .and_then(lopdf::Object::as_i64)
+                .unwrap_or(0);
+            if !is_mask && w >= 16 && h >= 16 {
+                embedded_image_count += 1;
+            }
+        }
+    }
+
+    PdfTypographyAndImages {
+        fonts,
+        embedded_image_count,
+    }
+}
+
+pub fn summarize_pdf_visual_metadata(bytes: &[u8], sample_pages: &[usize]) -> Option<String> {
+    let doc = lopdf::Document::load_mem(bytes).ok()?;
+    summarize_pdf_visual_metadata_with_doc(&doc, bytes, sample_pages)
+}
+
+fn summarize_pdf_visual_metadata_with_doc(
+    doc: &lopdf::Document,
+    bytes: &[u8],
+    sample_pages: &[usize],
+) -> Option<String> {
+    let typo = inspect_pdf_fonts_and_images_from_doc(doc);
+    let mut lines = Vec::new();
+    lines.push("[PDF Visual, Color & Typography Metadata]".to_string());
+    if typo.fonts.is_empty() {
+        lines.push("- Embedded Fonts: None detected (vector/outlined or scanned text)".to_string());
+    } else {
+        lines.push(format!("- Embedded Fonts: {}", typo.fonts.join(", ")));
+    }
+    lines.push(format!(
+        "- Embedded Raster Images/Illustrations: {}",
+        typo.embedded_image_count
+    ));
+
+    if bytes.len() <= 25 * 1024 * 1024 && !sample_pages.is_empty() {
+        let b64 = encode_base64(bytes);
+        if let Ok(vis) = crate::native::macos_bridge::inspect_and_render_pdf(
+            None,
+            Some(&b64),
+            sample_pages,
+            560,
+            false,
+        ) {
+            for p in &vis.rendered_pages {
+                let tone = if p.is_light_background {
+                    "light/white background"
+                } else {
+                    "dark background"
+                };
+                let accents = if p.accent_colors.is_empty() {
+                    "none".to_string()
+                } else {
+                    p.accent_colors.join(", ")
+                };
+                lines.push(format!(
+                    "- Page {} Visual Palette: dominant background {} ({}), accent/foreground colors: {}",
+                    p.page_number, p.dominant_bg_hex, tone, accents
+                ));
+            }
+        }
+    }
+
+    Some(lines.join("\n"))
+}
+
+fn map_pdf_xobject_pages(doc: &lopdf::Document) -> BTreeMap<lopdf::ObjectId, usize> {
+    let mut map = BTreeMap::new();
+    for (page_num, page_id) in doc.get_pages() {
+        let Ok(page_obj) = doc.get_object(page_id) else {
+            continue;
+        };
+        let Ok(page_dict) = page_obj.as_dict() else {
+            continue;
+        };
+        let res_dict_opt = page_dict.get(b"Resources").ok().and_then(|res| match res {
+            lopdf::Object::Dictionary(d) => Some(d),
+            lopdf::Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_dict().ok()),
+            _ => None,
+        });
+        let Some(res_dict) = res_dict_opt else {
+            continue;
+        };
+        let xobj_dict_opt = res_dict.get(b"XObject").ok().and_then(|xo| match xo {
+            lopdf::Object::Dictionary(d) => Some(d),
+            lopdf::Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_dict().ok()),
+            _ => None,
+        });
+        if let Some(xobj_dict) = xobj_dict_opt {
+            for (_, val) in xobj_dict.iter() {
+                if let Ok(obj_id) = val.as_reference() {
+                    map.entry(obj_id).or_insert(page_num as usize);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Extracts embedded raster images (`/Subtype /Image` XObjects) from a PDF as ready-to-store JPEG or PNG bytes.
+pub fn extract_pdf_embedded_images(
+    bytes: &[u8],
+    max_images: usize,
+) -> Result<Vec<ExtractedPdfImage>, String> {
+    let doc = lopdf::Document::load_mem(bytes)
+        .map_err(|e| format!("Failed to load PDF structure: {e}"))?;
+    let limit = max_images.clamp(1, 20);
+    let page_map = map_pdf_xobject_pages(&doc);
+
+    let mut smask_ids = std::collections::BTreeSet::new();
+    for obj in doc.objects.values() {
+        if let lopdf::Object::Stream(s) = obj {
+            if let Ok(smask_ref) = s.dict.get(b"SMask").and_then(lopdf::Object::as_reference) {
+                smask_ids.insert(smask_ref);
+            }
+        }
+    }
+
+    let mut extracted = Vec::new();
+    for (obj_id, obj) in &doc.objects {
+        if extracted.len() >= limit {
+            break;
+        }
+        if smask_ids.contains(obj_id) {
+            continue;
+        }
+        let lopdf::Object::Stream(stream) = obj else {
+            continue;
+        };
+        let is_image = stream
+            .dict
+            .get(b"Subtype")
+            .and_then(lopdf::Object::as_name)
+            .map(|n| n == b"Image")
+            .unwrap_or(false);
+        if !is_image {
+            continue;
+        }
+        let is_mask = stream
+            .dict
+            .get(b"ImageMask")
+            .and_then(lopdf::Object::as_bool)
+            .unwrap_or(false);
+        if is_mask {
+            continue;
+        }
+        let width = stream
+            .dict
+            .get(b"Width")
+            .and_then(lopdf::Object::as_i64)
+            .unwrap_or(0);
+        let height = stream
+            .dict
+            .get(b"Height")
+            .and_then(lopdf::Object::as_i64)
+            .unwrap_or(0);
+        if width < 24 || height < 24 || width > 8192 || height > 8192 {
+            continue;
+        }
+        let w = width as u32;
+        let h = height as u32;
+
+        // Inspect /Filter (Name or Array of Names)
+        let filter_name: Option<Vec<u8>> = match stream.dict.get(b"Filter") {
+            Ok(lopdf::Object::Name(n)) => Some(n.clone()),
+            Ok(lopdf::Object::Array(arr)) => arr
+                .first()
+                .and_then(|o| o.as_name().ok().map(|s| s.to_vec())),
+            _ => None,
+        };
+
+        let page_hint = page_map.get(obj_id).copied();
+
+        // 1. DCTDecode -> native JPEG stream
+        if filter_name.as_deref() == Some(b"DCTDecode")
+            && stream.content.len() >= 4
+            && stream.content[0] == 0xFF
+            && stream.content[1] == 0xD8
+        {
+            extracted.push(ExtractedPdfImage {
+                index: extracted.len() + 1,
+                page_hint,
+                mime_type: "image/jpeg".to_string(),
+                extension: "jpg".to_string(),
+                width: w,
+                height: h,
+                bytes: stream.content.clone(),
+            });
+            continue;
+        }
+
+        // 2. FlateDecode or raw 8-bit DeviceRGB / DeviceGray -> encode as valid PNG
+        let bpc = stream
+            .dict
+            .get(b"BitsPerComponent")
+            .and_then(lopdf::Object::as_i64)
+            .unwrap_or(8);
+        if bpc != 8 {
+            continue;
+        }
+        let cs_name: Option<Vec<u8>> = match stream.dict.get(b"ColorSpace") {
+            Ok(lopdf::Object::Name(n)) => Some(n.clone()),
+            Ok(lopdf::Object::Reference(id)) => doc.get_object(*id).ok().and_then(|o| match o {
+                lopdf::Object::Name(n) => Some(n.clone()),
+                lopdf::Object::Array(arr) => arr
+                    .first()
+                    .and_then(|first| first.as_name().ok().map(|s| s.to_vec())),
+                _ => None,
+            }),
+            Ok(lopdf::Object::Array(arr)) => arr
+                .first()
+                .and_then(|first| first.as_name().ok().map(|s| s.to_vec())),
+            _ => None,
+        };
+        let channels: usize = match cs_name.as_deref() {
+            Some(b"DeviceRGB") | Some(b"CalRGB") => 3,
+            Some(b"DeviceGray") | Some(b"CalGray") => 1,
+            _ => continue,
+        };
+
+        let raw_pixels = if filter_name.is_none() {
+            Ok(stream.content.clone())
+        } else if filter_name.as_deref() == Some(b"FlateDecode") {
+            stream.decompressed_content()
+        } else {
+            continue;
+        };
+
+        let Ok(mut pixels) = raw_pixels else {
+            continue;
+        };
+
+        // Optional /SMask alpha channel merge for DeviceRGB -> RGBA
+        let mut final_channels = channels;
+        let expected_unfiltered = (w as usize) * (h as usize) * channels;
+        let expected_filtered = ((w as usize) * channels + 1) * (h as usize);
+
+        if pixels.len() == expected_unfiltered {
+            if channels == 3 {
+                if let Ok(smask_id) = stream.dict.get(b"SMask").and_then(lopdf::Object::as_reference)
+                {
+                    if let Ok(lopdf::Object::Stream(smask_stream)) = doc.get_object(smask_id) {
+                        if let Ok(alpha) = smask_stream.decompressed_content() {
+                            if alpha.len() == (w as usize) * (h as usize) {
+                                let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+                                for (i, a) in alpha.into_iter().enumerate() {
+                                    let base = i * 3;
+                                    rgba.push(pixels[base]);
+                                    rgba.push(pixels[base + 1]);
+                                    rgba.push(pixels[base + 2]);
+                                    rgba.push(a);
+                                }
+                                pixels = rgba;
+                                final_channels = 4;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(png_bytes) = encode_raw_pixels_to_png(w, h, final_channels, &pixels, false) {
+                extracted.push(ExtractedPdfImage {
+                    index: extracted.len() + 1,
+                    page_hint,
+                    mime_type: "image/png".to_string(),
+                    extension: "png".to_string(),
+                    width: w,
+                    height: h,
+                    bytes: png_bytes,
+                });
+            }
+        } else if pixels.len() == expected_filtered {
+            if let Some(png_bytes) = encode_raw_pixels_to_png(w, h, channels, &pixels, true) {
+                extracted.push(ExtractedPdfImage {
+                    index: extracted.len() + 1,
+                    page_hint,
+                    mime_type: "image/png".to_string(),
+                    extension: "png".to_string(),
+                    width: w,
+                    height: h,
+                    bytes: png_bytes,
+                });
+            }
+        }
+    }
+
+    Ok(extracted)
+}
+
+fn png_crc32(chunk_type_and_data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in chunk_type_and_data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn zlib_adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = png_crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn encode_raw_pixels_to_png(
+    width: u32,
+    height: u32,
+    channels: usize,
+    data: &[u8],
+    already_row_filtered: bool,
+) -> Option<Vec<u8>> {
+    let color_type: u8 = match channels {
+        1 => 0, // Grayscale
+        3 => 2, // RGB
+        4 => 6, // RGBA
+        _ => return None,
+    };
+    let row_bytes = (width as usize) * channels;
+    let mut scanlines = Vec::with_capacity(((row_bytes + 1) * (height as usize)) + 16);
+    if already_row_filtered {
+        if data.len() != (row_bytes + 1) * (height as usize) {
+            return None;
+        }
+        for row in data.chunks_exact(row_bytes + 1) {
+            if row[0] > 4 {
+                return None;
+            }
+        }
+        scanlines.extend_from_slice(data);
+    } else {
+        if data.len() != row_bytes * (height as usize) {
+            return None;
+        }
+        for row in data.chunks_exact(row_bytes) {
+            scanlines.push(0x00); // Filter type 0 (None)
+            scanlines.extend_from_slice(row);
+        }
+    }
+
+    // Wrap scanlines in RFC 1950 zlib stream using stored DEFLATE blocks
+    let mut zlib = Vec::with_capacity(scanlines.len() + (scanlines.len() / 65535 + 2) * 5 + 8);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let chunks: Vec<&[u8]> = if scanlines.is_empty() {
+        vec![&[]]
+    } else {
+        scanlines.chunks(65535).collect()
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&zlib_adler32(&scanlines).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(color_type);
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Some(png)
 }
 
 pub fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {

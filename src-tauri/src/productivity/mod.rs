@@ -4,6 +4,7 @@ pub mod chat_orchestrator;
 pub mod google_calendar;
 pub mod insights;
 pub mod models;
+pub mod notes_tools;
 pub mod reminders;
 pub mod sync;
 pub mod tasks;

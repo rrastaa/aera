@@ -67,6 +67,13 @@ export interface ModelCatalogEntry {
   notes?: string;
 }
 
+export interface MemoryUpdateSummary {
+  action: "saved" | "updated" | "deleted" | string;
+  id: string;
+  content: string;
+  category: string;
+}
+
 // Bentuk respons yang dikembalikan Rust AI Gateway
 export interface AIResponse {
   content: string;
@@ -77,6 +84,8 @@ export interface AIResponse {
   fallback?: FallbackMetadata;
   routing?: RoutingDecisionMetadata;
   generated_files?: FileRecord[];
+  memory_updates?: MemoryUpdateSummary[];
+  notes_updated?: boolean;
 }
 
 export type StreamEvent =

@@ -10,12 +10,13 @@ use crate::productivity::{
     google_calendar, insights,
     models::{
         AIProposal, Calendar, CalendarEvent, CreateCalendarInput, CreateEventInput,
-        CreateProjectInput, CreateTaskInput, CreateTaskSessionInput, ExternalCalendarMapping,
-        ExternalConnection, ProductivityInsights, Project, ReminderSchedule, ScheduleConflict,
-        Subtask, SyncConflict, SyncReport, Task, TaskFilter, TaskSession, UpdateCalendarInput,
-        UpdateEventInput, UpdateProjectInput, UpdateTaskInput, WorkingHoursConfig,
+        CreateNoteInput, CreateProjectInput, CreateTaskInput, CreateTaskSessionInput,
+        ExternalCalendarMapping, ExternalConnection, NoteFilter, ProductivityInsights, Project,
+        ReminderSchedule, ScheduleConflict, Subtask, SyncConflict, SyncReport, Task, TaskFilter,
+        TaskNote, TaskSession, UpdateCalendarInput, UpdateEventInput, UpdateNoteInput,
+        UpdateProjectInput, UpdateTaskInput, WorkingHoursConfig,
     },
-    reminders, sync, tasks,
+    notes_tools, reminders, sync, tasks,
     tools::{self, ToolCallRequest, ToolDefinition, ToolExecutionResult},
 };
 use crate::security::EncryptedVaultStore;
@@ -387,6 +388,14 @@ pub fn save_google_oauth_client_config(
 }
 
 #[tauri::command]
+pub fn clear_google_oauth_client_config(
+    state: State<'_, AppState>,
+) -> Result<google_calendar::GoogleOAuthClientStatus, String> {
+    let vault = EncryptedVaultStore::new(&state.app_data_dir);
+    google_calendar::clear_custom_client_config(&vault)
+}
+
+#[tauri::command]
 pub fn start_google_calendar_oauth(
     state: State<'_, AppState>,
 ) -> Result<google_calendar::GoogleAuthSession, String> {
@@ -394,55 +403,251 @@ pub fn start_google_calendar_oauth(
     google_calendar::build_pkce_auth_session(&vault)
 }
 
-#[tauri::command]
-pub async fn complete_google_calendar_oauth(
-    code: String,
-    code_verifier: String,
-    account_label: Option<String>,
-    state: State<'_, AppState>,
-    ai_gateway: State<'_, Arc<AIGateway>>,
-) -> Result<ExternalConnection, String> {
-    let vault = EncryptedVaultStore::new(&state.app_data_dir);
-    let existing = repo::list_external_connections(&state.database)?
-        .into_iter()
-        .find(|c| c.provider == "google_calendar");
-    let label = account_label
-        .as_deref()
+async fn finalize_google_oauth_connection(
+    db: &crate::database::Database,
+    client: &reqwest::Client,
+    vault: &EncryptedVaultStore,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: Option<&str>,
+    account_label: Option<&str>,
+) -> Result<(ExternalConnection, Option<SyncReport>), String> {
+    let bundle = google_calendar::exchange_auth_code_for_bundle(
+        client,
+        vault,
+        code,
+        code_verifier,
+        redirect_uri,
+    )
+    .await?;
+
+    let profile = google_calendar::fetch_google_account_profile(client, &bundle.access_token)
+        .await
+        .ok();
+    let email = profile.as_ref().map(|p| p.email.clone());
+    let resolved_label = account_label
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Google Calendar");
+        .map(str::to_string)
+        .or_else(|| {
+            profile.as_ref().map(|p| match &p.name {
+                Some(name) if !name.is_empty() => format!("{name} ({})", p.email),
+                _ => p.email.clone(),
+            })
+        })
+        .unwrap_or_else(|| "Google Calendar".to_string());
+
+    // Multi-account: cocokkan berdasarkan email akun Google jika ada; akun email berbeda membuat koneksi baru
+    let existing = repo::list_external_connections(db)?.into_iter().find(|c| {
+        if c.provider != "google_calendar" {
+            return false;
+        }
+        match (&email, &c.account_email) {
+            (Some(new_email), Some(old_email)) => new_email.eq_ignore_ascii_case(old_email),
+            (None, None) => true,
+            _ => false,
+        }
+    });
 
     let conn = repo::upsert_external_connection(
-        &state.database,
+        db,
         existing.as_ref().map(|c| c.id.as_str()),
         "google_calendar",
-        label,
-        None,
-        "disconnected",
+        &resolved_label,
+        email.as_deref(),
+        "connected",
         None,
         None,
     )?;
 
-    let _bundle = google_calendar::exchange_auth_code(
-        ai_gateway.http_client(),
-        &vault,
-        &conn.id,
-        &code,
-        &code_verifier,
-    )
-    .await?;
-
+    google_calendar::save_token_bundle(vault, &conn.id, &bundle)?;
     let token_ref = google_calendar::token_secret_ref(&conn.id);
-    repo::upsert_external_connection(
-        &state.database,
+    let connected = repo::upsert_external_connection(
+        db,
         Some(&conn.id),
         "google_calendar",
-        label,
-        None,
+        &resolved_label,
+        email.as_deref(),
         "connected",
         Some(&token_ref),
         None,
+    )?;
+
+    // Temukan daftar kalender, aktifkan Primary sebagai Two-Way secara otomatis, lalu jalankan initial sync
+    let sync_report = sync::sync_google_calendar(db, client, vault, &connected.id)
+        .await
+        .ok();
+
+    Ok((connected, sync_report))
+}
+
+#[tauri::command]
+pub fn start_google_loopback_oauth(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+    oauth_manager: State<'_, Arc<google_calendar::GoogleOAuthFlowManager>>,
+) -> Result<google_calendar::GoogleAuthSession, String> {
+    use tauri::{Emitter, Manager};
+
+    let vault = EncryptedVaultStore::new(&state.app_data_dir);
+    let (listener, redirect_uri) = google_calendar::bind_loopback_listener(&vault)?;
+    let session =
+        google_calendar::build_pkce_auth_session_with_redirect(&vault, Some(&redirect_uri))?;
+
+    let cancel_flag = oauth_manager.begin_flow();
+    let manager_clone = oauth_manager.inner().clone();
+    let http_client = ai_gateway.http_client().clone();
+    let expected_state = session.state.clone();
+    let code_verifier = session.code_verifier.clone();
+    let redirect_clone = session.redirect_uri.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let cb_res = google_calendar::wait_for_loopback_callback(
+            listener,
+            expected_state,
+            cancel_flag.clone(),
+            google_calendar::GOOGLE_OAUTH_TIMEOUT_SECS,
+        )
+        .await;
+
+        manager_clone.finish_flow(&cancel_flag);
+
+        let event = match cb_res {
+            Ok(outcome) => {
+                let app_state = app.state::<AppState>();
+                let vault = EncryptedVaultStore::new(&app_state.app_data_dir);
+                match finalize_google_oauth_connection(
+                    &app_state.database,
+                    &http_client,
+                    &vault,
+                    &outcome.code,
+                    &code_verifier,
+                    Some(&redirect_clone),
+                    None,
+                )
+                .await
+                {
+                    Ok((conn, report)) => {
+                        let (imported, updated, exported) = report
+                            .as_ref()
+                            .map(|r| (r.imported, r.updated, r.exported))
+                            .unwrap_or((0, 0, 0));
+                        // Fokuskan kembali jendela utama AERA
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            let _ = main_win.unminimize();
+                            let _ = main_win.set_focus();
+                        }
+                        let summary = sync::AutoSyncSummary {
+                            ran: true,
+                            reason: "google_oauth_connect".to_string(),
+                            skipped_reason: None,
+                            connections_synced: 1,
+                            imported,
+                            updated,
+                            exported,
+                            conflicts: report.as_ref().map(|r| r.conflicts).unwrap_or(0),
+                            errors: report.map(|r| r.errors).unwrap_or_default(),
+                            domains: vec!["calendar".to_string(), "insights".to_string()],
+                            synced_at: repo::now_utc_rfc3339(),
+                        };
+                        let _ = app.emit("aera:productivity-synced", &summary);
+
+                        google_calendar::GoogleOAuthFlowEvent {
+                            ok: true,
+                            cancelled: false,
+                            account_email: conn.account_email.or(Some(conn.account_label)),
+                            connection_id: Some(conn.id),
+                            imported,
+                            updated,
+                            exported,
+                            error: None,
+                        }
+                    }
+                    Err(err) => google_calendar::GoogleOAuthFlowEvent {
+                        ok: false,
+                        cancelled: false,
+                        account_email: None,
+                        connection_id: None,
+                        imported: 0,
+                        updated: 0,
+                        exported: 0,
+                        error: Some(err),
+                    },
+                }
+            }
+            Err(err) => {
+                let cancelled = cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
+                google_calendar::GoogleOAuthFlowEvent {
+                    ok: false,
+                    cancelled,
+                    account_email: None,
+                    connection_id: None,
+                    imported: 0,
+                    updated: 0,
+                    exported: 0,
+                    error: if cancelled { None } else { Some(err) },
+                }
+            }
+        };
+
+        let _ = app.emit("aera:google-oauth-result", &event);
+    });
+
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn cancel_google_calendar_oauth(
+    oauth_manager: State<'_, Arc<google_calendar::GoogleOAuthFlowManager>>,
+) -> bool {
+    oauth_manager.cancel_active()
+}
+
+#[tauri::command]
+pub async fn complete_google_calendar_oauth(
+    code: String,
+    code_verifier: String,
+    redirect_uri: Option<String>,
+    account_label: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+    oauth_manager: State<'_, Arc<google_calendar::GoogleOAuthFlowManager>>,
+) -> Result<ExternalConnection, String> {
+    use tauri::Emitter;
+    // Batalkan listener loopback jika pengguna memilih fallback paste kode manual
+    let _ = oauth_manager.cancel_active();
+    let vault = EncryptedVaultStore::new(&state.app_data_dir);
+    let (connected, report) = finalize_google_oauth_connection(
+        &state.database,
+        ai_gateway.http_client(),
+        &vault,
+        &code,
+        &code_verifier,
+        redirect_uri.as_deref(),
+        account_label.as_deref(),
     )
+    .await?;
+
+    if let Some(rep) = report {
+        let summary = sync::AutoSyncSummary {
+            ran: true,
+            reason: "google_oauth_manual".to_string(),
+            skipped_reason: None,
+            connections_synced: 1,
+            imported: rep.imported,
+            updated: rep.updated,
+            exported: rep.exported,
+            conflicts: rep.conflicts,
+            errors: rep.errors,
+            domains: vec!["calendar".to_string(), "insights".to_string()],
+            synced_at: repo::now_utc_rfc3339(),
+        };
+        let _ = app.emit("aera:productivity-synced", &summary);
+    }
+
+    Ok(connected)
 }
 
 #[tauri::command]
@@ -737,4 +942,46 @@ pub async fn approve_chat_tool_proposal(
     }
 
     Ok(outcome)
+}
+
+// ============================================================
+// TASK NOTES COMMANDS
+// ============================================================
+
+#[tauri::command]
+pub fn list_notes(
+    filter: Option<NoteFilter>,
+    state: State<'_, AppState>,
+) -> Result<Vec<TaskNote>, String> {
+    repo::list_notes(&state.database, &filter.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn create_note(input: CreateNoteInput, state: State<'_, AppState>) -> Result<TaskNote, String> {
+    repo::create_note(&state.database, input)
+}
+
+#[tauri::command]
+pub fn update_note(
+    note_id: String,
+    input: UpdateNoteInput,
+    state: State<'_, AppState>,
+) -> Result<TaskNote, String> {
+    repo::update_note(&state.database, &note_id, input)
+}
+
+#[tauri::command]
+pub fn delete_note(note_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    repo::delete_note(&state.database, &note_id)
+}
+
+#[tauri::command]
+pub fn convert_note_to_task(
+    note_id: String,
+    priority: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Task, String> {
+    let task = notes_tools::convert_note_to_task(&state.database, &note_id, priority)?;
+    let _ = sync::auto_upload_task_to_apple_reminders(&state.database, &task);
+    Ok(task)
 }

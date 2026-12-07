@@ -72,6 +72,12 @@ mod ffi {
         fn aera_un_cancel_notification(id: *const c_char) -> *mut c_char;
         fn aera_ek_start_change_observer() -> bool;
         fn aera_ek_change_generation() -> u64;
+        fn aera_pdf_inspect_and_render(payload: *const c_char) -> *mut c_char;
+    }
+
+    pub fn pdf_inspect_and_render(payload: &str) -> Result<serde_json::Value, String> {
+        let c = CString::new(payload).map_err(|e| e.to_string())?;
+        take_json(unsafe { aera_pdf_inspect_and_render(c.as_ptr()) })
     }
 
     pub fn ek_start_change_observer() -> bool {
@@ -479,6 +485,66 @@ pub fn start_eventkit_change_observer() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderedPdfPageVisual {
+    pub page_number: usize,
+    pub width: usize,
+    pub height: usize,
+    pub dominant_bg_hex: String,
+    pub is_light_background: bool,
+    pub accent_colors: Vec<String>,
+    pub png_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfVisualInspection {
+    pub page_count: usize,
+    pub rendered_pages: Vec<RenderedPdfPageVisual>,
+}
+
+pub fn inspect_and_render_pdf(
+    pdf_path: Option<&str>,
+    pdf_base64: Option<&str>,
+    pages: &[usize],
+    max_dimension: usize,
+    include_png: bool,
+) -> Result<PdfVisualInspection, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let payload = serde_json::json!({
+            "pdf_path": pdf_path,
+            "pdf_base64": pdf_base64,
+            "pages": pages,
+            "max_dimension": max_dimension,
+            "include_png": include_png,
+        })
+        .to_string();
+        let val = ffi::pdf_inspect_and_render(&payload)?;
+        if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("PDFKit render failed")
+                .to_string());
+        }
+        let page_count = val.get("page_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let rendered_pages: Vec<RenderedPdfPageVisual> = val
+            .get("rendered_pages")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(PdfVisualInspection {
+            page_count,
+            rendered_pages,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pdf_path, pdf_base64, pages, max_dimension, include_png);
+        Err("PDFKit visual rendering requires macOS.".to_string())
     }
 }
 

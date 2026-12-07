@@ -1,4 +1,4 @@
-export type ProductivityDomain = "tasks" | "calendar" | "insights" | "all";
+export type ProductivityDomain = "tasks" | "calendar" | "insights" | "notes" | "all";
 
 const EVENT_NAME = "aera:productivity-updated";
 

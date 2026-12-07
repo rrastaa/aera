@@ -184,17 +184,23 @@ fn build_request_messages(
 }
 
 // Mengekstrak kandidat memori dari pesan user terakhir tanpa memengaruhi hasil respons AI
-fn extract_memories_for_latest_user_turn(database: &Database, conversation_id: &str) {
+fn extract_memories_for_latest_user_turn(
+    database: &Database,
+    conversation_id: &str,
+) -> Vec<ai_memory::MemoryUpdateSummary> {
     if let Ok(saved_messages) = message::list(database, conversation_id.to_string()) {
         if let Some(last_user) = saved_messages.iter().rev().find(|m| m.role == "user") {
-            let _ = ai_memory::extract_and_store_from_user_message(
+            if let Ok(updates) = ai_memory::extract_and_store_with_updates(
                 database,
                 conversation_id,
                 &last_user.id,
                 &last_user.content,
-            );
+            ) {
+                return updates;
+            }
         }
     }
+    Vec::new()
 }
 
 // Menyusun AIRequest agar jalur streaming dan non-streaming selalu menyertakan system prompt AERA
@@ -388,6 +394,7 @@ fn prepare_multimodal_attachments(
 
 /// Runs AI-directed file tools emitted in `<aera_tool_call>...</aera_tool_call>` blocks
 /// with up to `MAX_FILE_TOOL_STEPS` multi-step execution and optional follow-up synthesis.
+#[allow(clippy::too_many_arguments)]
 async fn execute_ai_file_tool_loop(
     database: &Database,
     app_data_dir: Option<&Path>,
@@ -399,9 +406,12 @@ async fn execute_ai_file_tool_loop(
     conversation_id: &str,
     base_messages: &[AIMessage],
     initial_response: AIResponse,
+    initial_memory_updates: Vec<ai_memory::MemoryUpdateSummary>,
 ) -> AIResponse {
     let mut response = initial_response;
     let mut generated_files: Vec<FileRecord> = Vec::new();
+    let mut memory_updates: Vec<ai_memory::MemoryUpdateSummary> = initial_memory_updates;
+    let mut notes_mutated = false;
     let mut messages = base_messages.to_vec();
     let web_enabled = web_tools::is_web_access_enabled(database);
 
@@ -423,6 +433,45 @@ async fn execute_ai_file_tool_loop(
         };
 
         for call in calls.into_iter().take(file_tools::MAX_FILE_TOOL_STEPS) {
+            if crate::productivity::notes_tools::is_note_tool_name(&call.tool_name) {
+                let (res, mutated) =
+                    crate::productivity::notes_tools::execute_note_tool(database, &call);
+                if mutated {
+                    notes_mutated = true;
+                }
+                if matches!(
+                    res.risk_level,
+                    crate::productivity::tools::ToolRiskLevel::Read
+                ) {
+                    had_read_tool = true;
+                }
+                let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
+                let bounded_payload: String = payload_str.chars().take(18_000).collect();
+                tool_summaries.push(format!(
+                    "Tool `{}` (ok={}): {}\nData: {}",
+                    res.tool_name, res.ok, res.summary, bounded_payload
+                ));
+                continue;
+            }
+
+            if ai_memory::is_memory_tool_name(&call.tool_name) {
+                let (res, maybe_update) =
+                    ai_memory::execute_memory_tool(database, conversation_id, &call);
+                if let Some(upd) = maybe_update {
+                    if !memory_updates
+                        .iter()
+                        .any(|m| m.id == upd.id && m.action == upd.action)
+                    {
+                        memory_updates.push(upd);
+                    }
+                }
+                tool_summaries.push(format!(
+                    "Tool `{}` (ok={}): {}",
+                    res.tool_name, res.ok, res.summary
+                ));
+                continue;
+            }
+
             if web_tools::is_web_tool_name(&call.tool_name) {
                 if !web_enabled {
                     tool_summaries.push(format!(
@@ -582,6 +631,12 @@ async fn execute_ai_file_tool_loop(
     if !generated_files.is_empty() {
         response = response.with_generated_files(generated_files);
     }
+    if !memory_updates.is_empty() {
+        response = response.with_memory_updates(memory_updates);
+    }
+    if notes_mutated {
+        response = response.with_notes_updated(true);
+    }
 
     response
 }
@@ -616,7 +671,7 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
     mode: AIResponseMode,
     attachment_file_ids: Option<&[String]>,
 ) -> Result<AIResponse, String> {
-    extract_memories_for_latest_user_turn(database, conversation_id);
+    let initial_memory_updates = extract_memories_for_latest_user_turn(database, conversation_id);
     let mut messages = build_request_messages(database, conversation_id)?;
 
     let latest_user_prompt = messages
@@ -643,6 +698,14 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
             web_tools::build_web_tools_system_prompt(web_tools::is_web_access_enabled(database));
         sys_msg.content.push_str("\n\n");
         sys_msg.content.push_str(&web_prompt);
+        sys_msg.content.push_str("\n\n");
+        sys_msg
+            .content
+            .push_str(&ai_memory::build_memory_tools_system_prompt());
+        sys_msg.content.push_str("\n\n");
+        sys_msg
+            .content
+            .push_str(&crate::productivity::notes_tools::build_notes_tools_system_prompt());
     }
 
     let variants = provider_variant::list(database)?;
@@ -764,6 +827,7 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
                 conversation_id,
                 &messages,
                 response,
+                initial_memory_updates,
             )
             .await;
             response = response.with_routing(routing_meta);
@@ -1007,7 +1071,7 @@ where
     let (_stream_guard, cancel_token) =
         StreamRegistrationGuard::register(stream_registry, stream_id);
 
-    extract_memories_for_latest_user_turn(database, conversation_id);
+    let initial_memory_updates = extract_memories_for_latest_user_turn(database, conversation_id);
     let mut messages = match build_request_messages(database, conversation_id) {
         Ok(msgs) => msgs,
         Err(err) => {
@@ -1042,6 +1106,14 @@ where
             web_tools::build_web_tools_system_prompt(web_tools::is_web_access_enabled(database));
         sys_msg.content.push_str("\n\n");
         sys_msg.content.push_str(&web_prompt);
+        sys_msg.content.push_str("\n\n");
+        sys_msg
+            .content
+            .push_str(&ai_memory::build_memory_tools_system_prompt());
+        sys_msg.content.push_str("\n\n");
+        sys_msg
+            .content
+            .push_str(&crate::productivity::notes_tools::build_notes_tools_system_prompt());
     }
 
     let variants = match provider_variant::list(database) {
@@ -1229,6 +1301,7 @@ where
                 conversation_id,
                 &messages,
                 response,
+                initial_memory_updates,
             )
             .await;
             response = response.with_routing(routing_meta);

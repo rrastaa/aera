@@ -130,6 +130,10 @@ pub struct AIResponse {
     pub routing: Option<RoutingDecisionMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated_files: Option<Vec<crate::database::repositories::files::FileRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_updates: Option<Vec<crate::ai::memory::MemoryUpdateSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_updated: Option<bool>,
 }
 
 impl AIResponse {
@@ -147,6 +151,8 @@ impl AIResponse {
             fallback: None,
             routing: None,
             generated_files: None,
+            memory_updates: None,
+            notes_updated: None,
         }
     }
 
@@ -171,6 +177,23 @@ impl AIResponse {
     ) -> Self {
         if !files.is_empty() {
             self.generated_files = Some(files);
+        }
+        self
+    }
+
+    pub fn with_memory_updates(
+        mut self,
+        updates: Vec<crate::ai::memory::MemoryUpdateSummary>,
+    ) -> Self {
+        if !updates.is_empty() {
+            self.memory_updates = Some(updates);
+        }
+        self
+    }
+
+    pub fn with_notes_updated(mut self, updated: bool) -> Self {
+        if updated {
+            self.notes_updated = Some(true);
         }
         self
     }

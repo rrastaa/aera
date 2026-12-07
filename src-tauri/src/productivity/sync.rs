@@ -1036,7 +1036,7 @@ pub async fn sync_google_calendar(
                 &cal.summary,
                 cal.background_color.as_deref(),
                 Some(&local_cal_id),
-                false,
+                cal.primary,
                 if read_only { "import_only" } else { "two_way" },
             )?;
         }

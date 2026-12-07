@@ -30,7 +30,11 @@ import {
   AlertCircle,
 } from "lucide-react";
 
-import type { AIResponseMode, RoutingDecisionMetadata } from "../services/ai";
+import type {
+  AIResponseMode,
+  MemoryUpdateSummary,
+  RoutingDecisionMetadata,
+} from "../services/ai";
 import {
   cancelAIStream,
   generateAIResponse,
@@ -104,6 +108,7 @@ interface ChatMessage {
   routing?: RoutingDecisionMetadata;
   attachments?: FileRecord[];
   generatedFiles?: FileRecord[];
+  memoryUpdates?: MemoryUpdateSummary[];
   isStreaming?: boolean;
   isError?: boolean;
   thinkingPrompt?: string;
@@ -214,6 +219,7 @@ export default function Chat({
 
   // State untuk salin pesan & edit pesan user
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [expandedMemoryMsgId, setExpandedMemoryMsgId] = useState<string | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState("");
   const [editError, setEditError] = useState("");
@@ -771,6 +777,13 @@ export default function Chat({
         window.dispatchEvent(new CustomEvent("files-updated"));
       }
 
+      if (response.memory_updates && response.memory_updates.length > 0) {
+        window.dispatchEvent(new CustomEvent("memories-updated"));
+      }
+      if (response.notes_updated) {
+        emitProductivityUpdated(["notes"]);
+      }
+
       window.dispatchEvent(new CustomEvent("conversation-updated"));
 
       setMessages((previous) =>
@@ -785,6 +798,7 @@ export default function Chat({
                 mode: targetMode,
                 routing: response.routing,
                 generatedFiles: response.generated_files,
+                memoryUpdates: response.memory_updates,
                 isStreaming: false,
               }
             : msg,
@@ -1554,6 +1568,64 @@ export default function Chat({
                         )}
                       </div>
                     )}
+
+                    {/* Subtle expandable Memory updated badge below assistant bubble */}
+                    {message.role === "assistant" &&
+                      !message.isStreaming &&
+                      !message.isError &&
+                      message.memoryUpdates &&
+                      message.memoryUpdates.length > 0 && (
+                        <div className="mt-1 flex flex-col items-start gap-1.5 px-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedMemoryMsgId((curr) =>
+                                curr === message.id ? null : message.id,
+                              )
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[rgba(var(--aera-accent-rgb),0.26)] bg-[rgba(var(--aera-accent-rgb),0.09)] px-2.5 py-0.5 text-[10.5px] font-medium text-[#b9d0ff] transition-colors hover:border-[rgba(var(--aera-accent-rgb),0.5)] hover:bg-[rgba(var(--aera-accent-rgb),0.16)]"
+                            title="Click to inspect what AERA saved to Memory"
+                          >
+                            <Brain size={11} className="text-accent" />
+                            <span>
+                              {message.memoryUpdates.length === 1
+                                ? "Memory updated"
+                                : `${message.memoryUpdates.length} memories updated`}
+                            </span>
+                          </button>
+
+                          {expandedMemoryMsgId === message.id && (
+                            <div className="w-full max-w-[440px] rounded-xl border border-white/[0.09] bg-[#0e1729]/95 px-3 py-2 text-[11px] text-[#c7d6f2] shadow-lg">
+                              <div className="mb-1 text-[10px] font-semibold tracking-wider text-text-muted uppercase">
+                                Saved to Personal Memory
+                              </div>
+                              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                                {message.memoryUpdates.map((upd) => (
+                                  <li
+                                    key={`${upd.action}-${upd.id}`}
+                                    className="flex items-start gap-2 leading-snug"
+                                  >
+                                    <span className="mt-0.5 shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 text-[9.5px] font-semibold text-accent uppercase">
+                                      {upd.action === "deleted"
+                                        ? "removed"
+                                        : upd.category}
+                                    </span>
+                                    <span
+                                      className={
+                                        upd.action === "deleted"
+                                          ? "text-text-muted line-through"
+                                          : "text-[#e3ecff]"
+                                      }
+                                    >
+                                      {upd.content}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                     {/* Subtle actual-model routing transparency indicator */}
                     {message.role === "assistant" &&

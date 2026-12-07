@@ -514,3 +514,47 @@ pub struct WeeklyTrendPoint {
     pub created_count: i64,
     pub completed_count: i64,
 }
+
+// ============================================================
+// TASK NOTES
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskNote {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub project_id: Option<String>,
+    pub accent_color: Option<String>,
+    pub is_pinned: bool,
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateNoteInput {
+    pub title: String,
+    pub content: Option<String>,
+    pub project_id: Option<String>,
+    pub accent_color: Option<String>,
+    pub is_pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateNoteInput {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub project_id: Option<Option<String>>,
+    pub accent_color: Option<Option<String>>,
+    pub is_pinned: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NoteFilter {
+    pub search: Option<String>,
+    pub project_id: Option<String>,
+    pub only_pinned: Option<bool>,
+    pub include_archived: Option<bool>,
+}

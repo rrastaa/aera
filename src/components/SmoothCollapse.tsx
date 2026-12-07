@@ -43,7 +43,7 @@ export default function SmoothCollapse({
       if (inner) {
         inner.style.transition = "";
         inner.style.opacity = open ? "1" : "0";
-        inner.style.transform = "translate3d(0, 0, 0)";
+        inner.style.transform = "";
       }
       return;
     }
@@ -70,7 +70,7 @@ export default function SmoothCollapse({
       inner.style.transition = "";
       inner.style.willChange = "";
       inner.style.opacity = "1";
-      inner.style.transform = "translate3d(0, 0, 0)";
+      inner.style.transform = "";
     };
 
     const finishClose = () => {
