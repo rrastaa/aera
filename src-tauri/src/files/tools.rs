@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,8 +30,35 @@ pub struct FileToolContext {
     pub provider_used: Option<String>,
 }
 
-/// Returns all 12 typed file intelligence & generation tools integrated with AERA's tool system.
+/// Returns all 13 typed file intelligence & generation tools integrated with AERA's tool system.
 pub fn file_tool_definitions() -> Vec<ToolDefinition> {
+    let slide_table_schema = json!({
+        "type": "object",
+        "properties": {
+            "headers": { "type": "array", "items": { "type": "string" } },
+            "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
+        }
+    });
+    let slide_item_schema = json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+            "title": { "type": "string" },
+            "subtitle": { "type": "string" },
+            "layout": { "type": "string", "enum": ["cover", "title_and_bullets", "two_column", "section_header", "image_right", "image_left", "full_image"] },
+            "bullets": { "type": "array", "items": { "type": "string" } },
+            "second_column_bullets": { "type": "array", "items": { "type": "string" } },
+            "background_color": { "type": "string" },
+            "background_image_file_id": { "type": "string" },
+            "image_file_id": { "type": "string" },
+            "image_caption": { "type": "string" },
+            "source_template_slide": { "type": "integer", "minimum": 1 },
+            "slot_texts": { "type": "array", "items": { "type": "string" } },
+            "notes": { "type": "string" },
+            "table": slide_table_schema
+        }
+    });
+
     vec![
         ToolDefinition {
             name: "inspect_attachment",
@@ -46,7 +74,7 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "analyze_document",
-            description: "Read a bounded section or specific page/slide/line range of a PDF, DOCX, PPTX, RTF, TXT, Markdown, or code file with provenance.",
+            description: "Read a bounded section or specific page/slide/line range of a PDF, DOCX, PPTX, RTF, TXT, Markdown, or code file with provenance (includes PDF color palette & font metadata).",
             risk_level: ToolRiskLevel::Read,
             parameters_schema: json!({
                 "type": "object",
@@ -56,6 +84,34 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
                     "page_start": { "type": "integer", "minimum": 1 },
                     "page_end": { "type": "integer", "minimum": 1 },
                     "max_chars": { "type": "integer", "minimum": 500, "maximum": 40000 }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "inspect_pdf_visuals",
+            description: "Inspect a PDF's exact page background hex colors, foreground/accent hex colors, embedded font families, and optionally extract embedded illustrations/images (or rendered page snapshots) as reusable image file_ids for PowerPoint slides.",
+            risk_level: ToolRiskLevel::Read,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["file_id"],
+                "properties": {
+                    "file_id": { "type": "string" },
+                    "page_start": { "type": "integer", "minimum": 1 },
+                    "page_end": { "type": "integer", "minimum": 1 },
+                    "extract_images": { "type": "boolean", "description": "Extract embedded raster images/illustrations from the PDF as reusable image file_ids (default true)." },
+                    "render_pages_as_images": { "type": "boolean", "description": "Save rendered PNG snapshots of the requested PDF pages as reusable image file_ids (default false)." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "inspect_pptx_template",
+            description: "Inspect every slide of an uploaded PowerPoint (.pptx) template to discover its decorative shapes, vector groups, custom geometry, pictures, theme fonts, and editable text slots so create_presentation can clone slide shapes cleanly via template_file_id + source_template_slide.",
+            risk_level: ToolRiskLevel::Read,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["file_id"],
+                "properties": {
+                    "file_id": { "type": "string" }
                 }
             }),
         },
@@ -178,7 +234,7 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "create_presentation",
-            description: "Generate a downloadable widescreen PowerPoint (.pptx) presentation deck with structured slides, bullet points, tables, and speaker notes.",
+            description: "Generate a downloadable widescreen PowerPoint (.pptx) presentation deck with customizable background/title/text/accent hex colors (defaults to clean white #FFFFFF), custom font_family, slide layouts, embedded images/illustrations, native OOXML tables, speaker notes, and optional uploaded .pptx template cloning.",
             risk_level: ToolRiskLevel::LowRiskMutation,
             parameters_schema: json!({
                 "type": "object",
@@ -187,25 +243,18 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
                     "title": { "type": "string" },
                     "subtitle": { "type": "string" },
                     "filename": { "type": "string" },
+                    "theme": { "type": "string", "enum": ["white", "light", "dark", "minimal", "corporate", "warm"], "description": "Preset theme (defaults to 'white' with #FFFFFF background)." },
+                    "background_color": { "type": "string", "description": "Deck background hex color, e.g. '#FFFFFF' (white) or '#0D1421' (dark)." },
+                    "title_color": { "type": "string", "description": "Optional slide title hex color (auto-contrasted if omitted)." },
+                    "text_color": { "type": "string", "description": "Optional body/bullet text hex color (auto-contrasted if omitted)." },
+                    "accent_color": { "type": "string", "description": "Optional accent hex color for bars, bullets, dividers, and table headers, e.g. '#2563EB'." },
+                    "font_family": { "type": "string", "description": "Optional font family applied to theme and all text runs, e.g. 'Calibri', 'Arial', 'Montserrat', 'Plus Jakarta Sans', 'Inter'." },
+                    "show_accent_shapes": { "type": "boolean", "description": "Render clean decorative accent bars/dividers (defaults to true on standalone decks)." },
+                    "template_file_id": { "type": "string", "description": "Optional file_id of an uploaded .pptx file to clone its SlideMaster, SlideLayouts, Theme, and branding." },
+                    "background_image_file_id": { "type": "string", "description": "Optional file_id of a PNG/JPG image used as full-bleed slide background." },
                     "slides": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["title"],
-                            "properties": {
-                                "title": { "type": "string" },
-                                "subtitle": { "type": "string" },
-                                "bullets": { "type": "array", "items": { "type": "string" } },
-                                "notes": { "type": "string" },
-                                "table": {
-                                    "type": "object",
-                                    "properties": {
-                                        "headers": { "type": "array", "items": { "type": "string" } },
-                                        "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
-                                    }
-                                }
-                            }
-                        }
+                        "items": slide_item_schema
                     }
                 }
             }),
@@ -374,6 +423,238 @@ pub fn execute_file_tool(
                         Err(e) => (err_result(name, ToolRiskLevel::Read, &e), None),
                     }
                 }
+                Err(e) => (err_result(name, ToolRiskLevel::Read, &e), None),
+            }
+        }
+        "inspect_pdf_visuals" => {
+            let Some(file_id) = call.arguments.get("file_id").and_then(Value::as_str) else {
+                return (
+                    err_result(
+                        name,
+                        ToolRiskLevel::Read,
+                        "Missing required argument 'file_id'.",
+                    ),
+                    None,
+                );
+            };
+            let page_start = call
+                .arguments
+                .get("page_start")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).max(1))
+                .unwrap_or(1);
+            let page_end = call
+                .arguments
+                .get("page_end")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).max(page_start))
+                .unwrap_or(page_start + 5);
+            let extract_images = call
+                .arguments
+                .get("extract_images")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let render_pages_as_images = call
+                .arguments
+                .get("render_pages_as_images")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let (rec, bytes) = match storage::read_file_bytes(db, app_data_dir, file_id) {
+                Ok(pair) => pair,
+                Err(e) => return (err_result(name, ToolRiskLevel::Read, &e), None),
+            };
+            if !rec.extension.eq_ignore_ascii_case("pdf")
+                && !rec.mime_type.eq_ignore_ascii_case("application/pdf")
+            {
+                return (
+                    err_result(
+                        name,
+                        ToolRiskLevel::Read,
+                        &format!("File '{}' is not a PDF document.", rec.display_name),
+                    ),
+                    None,
+                );
+            }
+
+            let typo = adapters::inspect_pdf_fonts_and_images(&bytes).unwrap_or_default();
+            let pages: Vec<usize> = (page_start..=page_end).take(10).collect();
+            let stored_path = storage::get_stored_file_path(db, app_data_dir, file_id)
+                .ok()
+                .map(|(_, p)| p);
+            let path_str = stored_path.as_deref().and_then(|p| p.to_str());
+            let fallback_b64 = if path_str.is_none() {
+                Some(adapters::encode_base64(&bytes))
+            } else {
+                None
+            };
+
+            let visual_res = crate::native::macos_bridge::inspect_and_render_pdf(
+                path_str,
+                fallback_b64.as_deref(),
+                &pages,
+                1280,
+                render_pages_as_images,
+            );
+
+            let stem = Path::new(&rec.display_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pdf");
+
+            let mut page_summaries = Vec::new();
+            let mut primary_bg = "#FFFFFF".to_string();
+            let mut primary_is_light = true;
+            let mut primary_accent: Option<String> = None;
+
+            if let Ok(vis) = &visual_res {
+                for (idx, p) in vis.rendered_pages.iter().enumerate() {
+                    if idx == 0 {
+                        primary_bg = p.dominant_bg_hex.clone();
+                        primary_is_light = p.is_light_background;
+                        primary_accent = p.accent_colors.first().cloned();
+                    }
+                    let mut rendered_file_id: Option<String> = None;
+                    if render_pages_as_images {
+                        if let Some(b64) = p.png_base64.as_deref() {
+                            if let Ok(png_bytes) =
+                                base64::engine::general_purpose::STANDARD.decode(b64)
+                            {
+                                let fname = format!("{stem}-page-{}.png", p.page_number);
+                                if let Ok(stored) = storage::store_uploaded_file(
+                                    db,
+                                    app_data_dir,
+                                    &fname,
+                                    Some("image/png"),
+                                    &png_bytes,
+                                    ctx.conversation_id.as_deref(),
+                                    ctx.message_id.as_deref(),
+                                ) {
+                                    rendered_file_id = Some(stored.record.id);
+                                }
+                            }
+                        }
+                    }
+                    page_summaries.push(json!({
+                        "page_number": p.page_number,
+                        "width": p.width,
+                        "height": p.height,
+                        "dominant_bg_hex": p.dominant_bg_hex,
+                        "is_light_background": p.is_light_background,
+                        "accent_colors": p.accent_colors,
+                        "rendered_page_file_id": rendered_file_id,
+                    }));
+                }
+            }
+
+            let mut extracted_assets = Vec::new();
+            if extract_images {
+                if let Ok(imgs) = adapters::extract_pdf_embedded_images(&bytes, 12) {
+                    for img in imgs {
+                        let fname = format!("{stem}-illustration-{}.{}", img.index, img.extension);
+                        if let Ok(stored) = storage::store_uploaded_file(
+                            db,
+                            app_data_dir,
+                            &fname,
+                            Some(&img.mime_type),
+                            &img.bytes,
+                            ctx.conversation_id.as_deref(),
+                            ctx.message_id.as_deref(),
+                        ) {
+                            extracted_assets.push(json!({
+                                "file_id": stored.record.id,
+                                "filename": stored.record.display_name,
+                                "page_hint": img.page_hint,
+                                "width": img.width,
+                                "height": img.height,
+                                "mime_type": img.mime_type,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let suggested_font = typo
+                .fonts
+                .first()
+                .map(|f| normalize_pdf_font_to_family(f))
+                .unwrap_or_else(|| "Calibri".to_string());
+
+            (
+                ok_result(
+                    name,
+                    ToolRiskLevel::Read,
+                    format!(
+                        "Inspected PDF visuals for '{}' (dominant_bg={}, fonts={}, extracted_images={})",
+                        rec.display_name,
+                        primary_bg,
+                        typo.fonts.len(),
+                        extracted_assets.len()
+                    ),
+                    json!({
+                        "file_id": rec.id,
+                        "filename": rec.display_name,
+                        "embedded_fonts": typo.fonts,
+                        "embedded_image_count": typo.embedded_image_count,
+                        "pages": page_summaries,
+                        "extracted_images": extracted_assets,
+                        "suggested_pptx_style": {
+                            "background_color": primary_bg,
+                            "is_light_background": primary_is_light,
+                            "accent_color": primary_accent.unwrap_or_else(|| if primary_is_light { "#2563EB".to_string() } else { "#6B9CFF".to_string() }),
+                            "font_family": suggested_font,
+                        }
+                    }),
+                    vec!["files".to_string()],
+                ),
+                None,
+            )
+        }
+        "inspect_pptx_template" => {
+            let Some(file_id) = call.arguments.get("file_id").and_then(Value::as_str) else {
+                return (
+                    err_result(
+                        name,
+                        ToolRiskLevel::Read,
+                        "Missing required argument 'file_id'.",
+                    ),
+                    None,
+                );
+            };
+            let (rec, bytes) = match storage::read_file_bytes(db, app_data_dir, file_id) {
+                Ok(pair) => pair,
+                Err(e) => return (err_result(name, ToolRiskLevel::Read, &e), None),
+            };
+            if !rec.extension.eq_ignore_ascii_case("pptx") {
+                return (
+                    err_result(
+                        name,
+                        ToolRiskLevel::Read,
+                        &format!("File '{}' is not a .pptx presentation.", rec.display_name),
+                    ),
+                    None,
+                );
+            }
+            match adapters::inspect_pptx_template(&bytes) {
+                Ok(tpl) => (
+                    ok_result(
+                        name,
+                        ToolRiskLevel::Read,
+                        format!(
+                            "Inspected PPTX template '{}' ({} slide(s))",
+                            rec.display_name, tpl.slide_count
+                        ),
+                        json!({
+                            "file_id": rec.id,
+                            "filename": rec.display_name,
+                            "slide_count": tpl.slide_count,
+                            "theme_fonts": tpl.theme_fonts,
+                            "slides": tpl.slides,
+                        }),
+                        vec!["files".to_string()],
+                    ),
+                    None,
+                ),
                 Err(e) => (err_result(name, ToolRiskLevel::Read, &e), None),
             }
         }
@@ -796,6 +1077,32 @@ fn err_result(name: &str, risk_level: ToolRiskLevel, err: &str) -> ToolExecution
     }
 }
 
+fn normalize_pdf_font_to_family(raw_font: &str) -> String {
+    let trimmed = raw_font.trim();
+    let base = trimmed.split(',').next().unwrap_or(trimmed);
+    let base = base.split('-').next().unwrap_or(base).trim();
+    let stripped = base
+        .strip_suffix("PSMT")
+        .or_else(|| base.strip_suffix("MT"))
+        .unwrap_or(base)
+        .trim();
+    if stripped.is_empty() {
+        "Calibri".to_string()
+    } else {
+        // Insert spaces in CamelCase font family names like "PlusJakartaSans" -> "Plus Jakarta Sans",
+        // while keeping acronyms/standard names like "Calibri", "Arial", "Helvetica", "Inter" intact.
+        let mut family = String::with_capacity(stripped.len() + 4);
+        let chars: Vec<char> = stripped.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            if i > 0 && ch.is_ascii_uppercase() && chars[i - 1].is_ascii_lowercase() {
+                family.push(' ');
+            }
+            family.push(ch);
+        }
+        family
+    }
+}
+
 /// Builds the system-prompt section describing the conversation's file workspace and AI-directed file tools.
 pub fn build_file_workspace_system_prompt(
     conversation_files: &[ConversationFileEntry],
@@ -807,11 +1114,15 @@ pub fn build_file_workspace_system_prompt(
             "pdf",
             "docx",
             "word",
+            "ppt",
             "pptx",
             "powerpoint",
             "slide",
             "presentasi",
             "presentation",
+            "template",
+            "background",
+            "warna",
             "xlsx",
             "excel",
             "spreadsheet",
@@ -886,6 +1197,8 @@ pub fn build_file_workspace_system_prompt(
          Available file tools:\n\
          - inspect_attachment: {{\"file_id\": \"...\"}}\n\
          - analyze_document: {{\"file_id\": \"...\", \"page_start\": 1, \"page_end\": 5, \"max_chars\": 15000}}\n\
+         - inspect_pdf_visuals: {{\"file_id\": \"...\", \"page_start\": 1, \"page_end\": 6, \"extract_images\": true, \"render_pages_as_images\": false}}\n\
+         - inspect_pptx_template: {{\"file_id\": \"...\"}}\n\
          - search_document: {{\"file_id\": \"...\", \"query\": \"keyword\"}}\n\
          - compare_documents: {{\"file_id_a\": \"...\", \"file_id_b\": \"...\"}}\n\
          - inspect_spreadsheet: {{\"file_id\": \"...\", \"sample_rows\": 15}}\n\
@@ -893,9 +1206,13 @@ pub fn build_file_workspace_system_prompt(
          - create_document: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"report.docx\", \"format\": \"docx|pdf|md|txt\", \"sections\": [{{\"heading\": \"...\", \"level\": 2, \"paragraphs\": [\"...\"], \"bullets\": [\"...\"], \"table\": {{\"headers\": [...], \"rows\": [[...]]}}}}]}}\n\
          - export_pdf: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"summary.pdf\", \"sections\": [...]}}\n\
          - create_spreadsheet: {{\"title\": \"...\", \"filename\": \"data.xlsx\", \"format\": \"xlsx|csv\", \"sheets\": [{{\"name\": \"Summary\", \"headers\": [...], \"rows\": [[...]]}}]}}\n\
-         - create_presentation: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"deck.pptx\", \"slides\": [{{\"title\": \"...\", \"subtitle\": \"...\", \"bullets\": [\"...\"], \"notes\": \"...\"}}]}}\n\
+         - create_presentation: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"deck.pptx\", \"theme\": \"white|dark|minimal|corporate|warm\", \"background_color\": \"#FFFFFF\", \"title_color\": \"#0F172A\", \"text_color\": \"#334155\", \"accent_color\": \"#2563EB\", \"font_family\": \"Calibri\", \"template_file_id\": \"optional-uploaded-pptx-id\", \"background_image_file_id\": \"optional-bg-image-id\", \"slides\": [{{\"title\": \"...\", \"subtitle\": \"...\", \"layout\": \"cover|title_and_bullets|two_column|section_header|image_right|image_left|full_image\", \"source_template_slide\": 1, \"slot_texts\": [\"optional explicit text per template slot\"], \"bullets\": [\"...\"], \"second_column_bullets\": [\"...\"], \"image_file_id\": \"optional-image-id\", \"image_caption\": \"...\", \"table\": {{\"headers\": [...], \"rows\": [[...]]}}, \"notes\": \"...\"}}]}}\n\
          - generate_image: {{\"prompt\": \"detailed visual prompt in English\", \"aspect_ratio\": \"1:1|16:9|9:16|4:3|3:4\", \"style\": \"optional style\", \"filename\": \"image.png\"}}\n\
          - list_generated_files: {{}}\n\n\
+         PDF VISUALS & POWERPOINT STYLING CAPABILITIES:\n\
+         1. PDF Color, Font & Visual Perception: Attached PDFs automatically include rendered visual page previews AND deterministic `[PDF Visual, Color & Typography Metadata]` (dominant page background hex such as `#FFFFFF`, accent/foreground hex colors, embedded font names, and embedded image count). You can also call `inspect_pdf_visuals` on any attached PDF to get per-page hex palettes, font families, and extract embedded illustrations (`extract_images: true`) or rendered page snapshots (`render_pages_as_images: true`) as reusable image `file_id`s.\n\
+         2. Full PowerPoint Styling & Templates: `create_presentation` defaults to a clean white background (`#FFFFFF`) and natively supports any custom hex `background_color` (including guaranteed pure white `#FFFFFF`), `title_color`, `text_color`, `accent_color`, custom `font_family`, slide `layout` variants, native OOXML tables, embedding extracted or AI-generated illustrations (`image_file_id` / `background_image_file_id`), and cloning an uploaded `.pptx` master template (`template_file_id`).\n\
+         3. Matching a Reference PDF or PPTX Template (Slide-Level Shape Cloning): When the user uploads a `.pptx` template and asks to match its shapes/design, call `inspect_pptx_template` to see each template slide's decorative shapes and text slots, then pass `template_file_id` + per-slide `source_template_slide` (and optional `slot_texts` for multi-card slides) into `create_presentation`. AERA clones 100% of the template slide's original shapes, vector groups, custom geometry, cards, and media intact while replacing text slots with matching font/color styles — and automatically repeats content template slides when the new deck has more slides than the template. For PDF references, inspect visual metadata / call `inspect_pdf_visuals` and pass matched `background_color`, `accent_color`, `font_family`, and extracted/generated `image_file_id`s. NEVER claim that AERA cannot control PPT background color, fonts, shapes, or illustrations, or that PDF reading lacks color/visual information.\n\n\
          When generating a file or image (e.g. a presentation, Word doc, PDF, Excel workbook, or AI image/illustration), plan rich, complete content or visual prompt and emit the <aera_tool_call> block together with a concise explanation for the user."
     ))
 }

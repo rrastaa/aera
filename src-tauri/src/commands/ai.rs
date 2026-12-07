@@ -357,10 +357,13 @@ fn prepare_multimodal_attachments(
                 rec.display_name, rec.mime_type, rec.size_bytes, rec.id
             ))
         } else if is_pdf && inline_base64.is_some() {
-            // Native PDF binary is already attached; include concise metadata header only
+            // Native PDF binary is attached; also include deterministic pixel color & font summary
+            let visual_note = file_adapters::summarize_pdf_visual_metadata(&bytes, &[1, 2, 3])
+                .map(|s| format!("\n{s}"))
+                .unwrap_or_default();
             Some(format!(
-                "[Attached PDF sent natively: {} ({} bytes, pages={:?}, file_id={})]",
-                rec.display_name, rec.size_bytes, rec.page_count, rec.id
+                "[Attached PDF sent natively: {} ({} bytes, pages={:?}, file_id={})]{}",
+                rec.display_name, rec.size_bytes, rec.page_count, rec.id, visual_note
             ))
         } else {
             file_adapters::extract_document_representation(
@@ -380,6 +383,11 @@ fn prepare_multimodal_attachments(
             })
         };
 
+        let should_render_pdf_vision_pages = is_pdf
+            && inline_base64.is_none()
+            && capabilities.image_input
+            && bytes.len() <= 25 * 1024 * 1024;
+
         out.push(AIFileAttachment {
             file_id: rec.id.clone(),
             filename: rec.display_name.clone(),
@@ -388,6 +396,56 @@ fn prepare_multimodal_attachments(
             inline_base64,
             adapted_text,
         });
+
+        // For vision models without native PDF binary input (e.g. OpenAI / TokenMurah vision),
+        // render up to the first 4 PDF pages via macOS PDFKit so the model genuinely sees colors, layout & illustrations.
+        if should_render_pdf_vision_pages {
+            let stored_path = file_storage::get_stored_file_path(database, dir, &rec.id)
+                .ok()
+                .map(|(_, p)| p);
+            let path_str = stored_path.as_deref().and_then(|p| p.to_str());
+            let fallback_b64 = if path_str.is_none() {
+                Some(file_adapters::encode_base64(&bytes))
+            } else {
+                None
+            };
+            if let Ok(vis) = crate::native::macos_bridge::inspect_and_render_pdf(
+                path_str,
+                fallback_b64.as_deref(),
+                &[1, 2, 3, 4],
+                1080,
+                true,
+            ) {
+                for page in vis.rendered_pages {
+                    if let Some(png_b64) = page.png_base64 {
+                        let accents = if page.accent_colors.is_empty() {
+                            "none".to_string()
+                        } else {
+                            page.accent_colors.join(", ")
+                        };
+                        out.push(AIFileAttachment {
+                            file_id: format!("{}#page-{}", rec.id, page.page_number),
+                            filename: format!(
+                                "{} (Page {} visual preview)",
+                                rec.display_name, page.page_number
+                            ),
+                            mime_type: "image/png".to_string(),
+                            category: "image".to_string(),
+                            inline_base64: Some(png_b64),
+                            adapted_text: Some(format!(
+                                "[Rendered visual preview of PDF '{}' Page {} ({}x{} px, dominant_bg={}, accents={})]",
+                                rec.display_name,
+                                page.page_number,
+                                page.width,
+                                page.height,
+                                page.dominant_bg_hex,
+                                accents
+                            )),
+                        });
+                    }
+                }
+            }
+        }
     }
     out
 }

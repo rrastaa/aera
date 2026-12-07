@@ -1071,6 +1071,149 @@ export default function Chat({
     }
   }
 
+  // Mengecek apakah kursor berada tepat di baris visual paling atas atau paling bawah
+  // (mendukung baris baru eksplisit `\n` maupun teks panjang yang otomatis ter-wrap)
+  function isCursorOnVisualEdgeLine(
+    textarea: HTMLTextAreaElement,
+    edge: "top" | "bottom",
+  ): boolean {
+    const value = textarea.value;
+    const selStart = textarea.selectionStart ?? 0;
+    const selEnd = textarea.selectionEnd ?? 0;
+    if (selStart !== selEnd) return false;
+    if (value.length === 0) return true;
+
+    if (edge === "top" && value.slice(0, selStart).includes("\n")) {
+      return false;
+    }
+    if (edge === "bottom" && value.slice(selStart).includes("\n")) {
+      return false;
+    }
+
+    const style = window.getComputedStyle(textarea);
+    const mirror = document.createElement("div");
+    const copyProps = [
+      "paddingTop",
+      "paddingRight",
+      "paddingBottom",
+      "paddingLeft",
+      "borderTopWidth",
+      "borderRightWidth",
+      "borderBottomWidth",
+      "borderLeftWidth",
+      "fontFamily",
+      "fontSize",
+      "fontWeight",
+      "fontStyle",
+      "letterSpacing",
+      "lineHeight",
+      "wordSpacing",
+      "textIndent",
+      "tabSize",
+    ] as const;
+
+    mirror.style.position = "fixed";
+    mirror.style.top = "-9999px";
+    mirror.style.left = "-9999px";
+    mirror.style.visibility = "hidden";
+    mirror.style.pointerEvents = "none";
+    mirror.style.whiteSpace = "pre-wrap";
+    mirror.style.wordWrap = "break-word";
+    mirror.style.overflowWrap = "break-word";
+    mirror.style.boxSizing = "border-box";
+    mirror.style.width = `${textarea.clientWidth}px`;
+    for (const prop of copyProps) {
+      mirror.style[prop] = style[prop];
+    }
+
+    const startMarker = document.createElement("span");
+    startMarker.textContent = "\u200b";
+    const caretMarker = document.createElement("span");
+    caretMarker.textContent = "\u200b";
+    const endMarker = document.createElement("span");
+    endMarker.textContent = "\u200b";
+
+    mirror.appendChild(startMarker);
+    mirror.appendChild(document.createTextNode(value.slice(0, selStart)));
+    mirror.appendChild(caretMarker);
+    mirror.appendChild(document.createTextNode(value.slice(selStart)));
+    mirror.appendChild(endMarker);
+
+    document.body.appendChild(mirror);
+    try {
+      const startTop = startMarker.getBoundingClientRect().top;
+      const caretTop = caretMarker.getBoundingClientRect().top;
+      const endTop = endMarker.getBoundingClientRect().top;
+      if (edge === "top") {
+        return Math.abs(caretTop - startTop) <= 2;
+      }
+      return Math.abs(endTop - caretTop) <= 2;
+    } finally {
+      document.body.removeChild(mirror);
+    }
+  }
+
+  // Mendukung paste gambar/screenshot langsung dari clipboard (Cmd+V) sebagai lampiran chat
+  function handlePaste(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+    if (!conversationId || isLoading) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+
+    const rawImages: File[] = [];
+    const seen = new Set<string>();
+    const pushIfImage = (file: File | null) => {
+      if (!file || !file.type.startsWith("image/")) return;
+      const key = `${file.name}:${file.size}:${file.type}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      rawImages.push(file);
+    };
+
+    if (clipboard.items && clipboard.items.length > 0) {
+      for (const item of Array.from(clipboard.items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          pushIfImage(item.getAsFile());
+        }
+      }
+    }
+    if (clipboard.files && clipboard.files.length > 0) {
+      for (const file of Array.from(clipboard.files)) {
+        pushIfImage(file);
+      }
+    }
+
+    if (rawImages.length === 0) return;
+
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[-:T]/g, "")
+      .slice(0, 14);
+    const normalizedImages = rawImages.map((file, idx) => {
+      const ext = file.type.includes("jpeg") || file.type.includes("jpg")
+        ? "jpg"
+        : file.type.includes("webp")
+          ? "webp"
+          : "png";
+      const hasCustomName =
+        file.name &&
+        file.name.trim().length > 0 &&
+        file.name.toLowerCase() !== "image.png" &&
+        file.name.toLowerCase() !== "blob";
+      if (hasCustomName) return file;
+      const suffix = rawImages.length > 1 ? `-${idx + 1}` : "";
+      return new File([file], `pasted-image-${stamp}${suffix}.${ext}`, {
+        type: file.type || "image/png",
+      });
+    });
+
+    const plainText = clipboard.getData("text/plain")?.trim() ?? "";
+    // Cegah browser menempelkan nama file/placeholder aneh jika clipboard hanya berisi gambar
+    if (!plainText || normalizedImages.some((f) => f.name === plainText)) {
+      event.preventDefault();
+    }
+    void handleFilesSelected(normalizedImages);
+  }
+
   // Mengirim pesan saat pengguna menekan Enter, serta navigasi history ArrowUp/ArrowDown seperti terminal
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -1087,41 +1230,49 @@ export default function Chat({
     const target = event.currentTarget;
 
     if (event.key === "ArrowUp") {
-      const atStart =
-        target.selectionStart === 0 && target.selectionEnd === 0;
-      const isSingleLine = !input.includes("\n");
-      if (!atStart && !isSingleLine && historyIndex === null) return;
+      if (!isCursorOnVisualEdgeLine(target, "top")) return;
 
       event.preventDefault();
+      let nextValue: string | null = null;
       if (historyIndex === null) {
         draftInputRef.current = input;
         const nextIdx = userHistory.length - 1;
         setHistoryIndex(nextIdx);
-        setInput(userHistory[nextIdx]);
+        nextValue = userHistory[nextIdx];
+        setInput(nextValue);
       } else if (historyIndex > 0) {
         const nextIdx = historyIndex - 1;
         setHistoryIndex(nextIdx);
-        setInput(userHistory[nextIdx]);
+        nextValue = userHistory[nextIdx];
+        setInput(nextValue);
+      }
+      if (nextValue !== null) {
+        requestAnimationFrame(() => {
+          textareaRef.current?.setSelectionRange(0, 0);
+        });
       }
       return;
     }
 
     if (event.key === "ArrowDown" && historyIndex !== null) {
-      const atEnd =
-        target.selectionStart === input.length &&
-        target.selectionEnd === input.length;
-      const isSingleLine = !input.includes("\n");
-      if (!atEnd && !isSingleLine) return;
+      if (!isCursorOnVisualEdgeLine(target, "bottom")) return;
 
       event.preventDefault();
+      let nextValue: string;
       if (historyIndex < userHistory.length - 1) {
         const nextIdx = historyIndex + 1;
         setHistoryIndex(nextIdx);
-        setInput(userHistory[nextIdx]);
+        nextValue = userHistory[nextIdx];
+        setInput(nextValue);
       } else {
         setHistoryIndex(null);
-        setInput(draftInputRef.current);
+        nextValue = draftInputRef.current;
+        setInput(nextValue);
       }
+      requestAnimationFrame(() => {
+        const len = nextValue.length;
+        textareaRef.current?.setSelectionRange(len, len);
+      });
     }
   }
 
@@ -1988,6 +2139,7 @@ export default function Chat({
               }
             }}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder="Message Aera..."
             rows={1}
             disabled={isLoading}

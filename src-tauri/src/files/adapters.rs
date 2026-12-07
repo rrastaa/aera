@@ -77,6 +77,32 @@ pub struct ExtractedPdfImage {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptxTemplateTextSlot {
+    pub slot_index: usize,
+    pub shape_name: String,
+    pub role_hint: String,
+    pub sample_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptxTemplateSlideInfo {
+    pub slide_number: usize,
+    pub decorative_shape_count: usize,
+    pub has_vector_groups: bool,
+    pub has_custom_geometry: bool,
+    pub picture_count: usize,
+    pub text_slots: Vec<PptxTemplateTextSlot>,
+    pub layout_role_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptxTemplateInspection {
+    pub slide_count: usize,
+    pub theme_fonts: Vec<String>,
+    pub slides: Vec<PptxTemplateSlideInfo>,
+}
+
 /// Lightweight metadata & dimension inspection performed when storing a file.
 pub fn quick_inspect_bytes(extension: &str, mime_type: &str, bytes: &[u8]) -> QuickInspection {
     let ext = extension.to_lowercase();
@@ -348,7 +374,9 @@ fn extract_pdf_pages(
     let mut out = String::new();
     if max_chars >= 600 {
         let sample_pages: Vec<usize> = (start_p..=end_p).take(4).collect();
-        if let Some(visual_header) = summarize_pdf_visual_metadata_with_doc(&doc, bytes, &sample_pages) {
+        if let Some(visual_header) =
+            summarize_pdf_visual_metadata_with_doc(&doc, bytes, &sample_pages)
+        {
             out.push_str(&visual_header);
             out.push_str("\n\n");
         }
@@ -442,7 +470,9 @@ fn inspect_pdf_fonts_and_images_from_doc(doc: &lopdf::Document) -> PdfTypography
                 };
                 if let Some(lopdf::Object::Name(name_bytes)) = resolved {
                     if let Some(cleaned) = clean_pdf_font_name(name_bytes) {
-                        if !fonts.iter().any(|f| f.eq_ignore_ascii_case(&cleaned)) && fonts.len() < 24 {
+                        if !fonts.iter().any(|f| f.eq_ignore_ascii_case(&cleaned))
+                            && fonts.len() < 24
+                        {
                             fonts.push(cleaned);
                         }
                     }
@@ -720,7 +750,10 @@ pub fn extract_pdf_embedded_images(
 
         if pixels.len() == expected_unfiltered {
             if channels == 3 {
-                if let Ok(smask_id) = stream.dict.get(b"SMask").and_then(lopdf::Object::as_reference)
+                if let Ok(smask_id) = stream
+                    .dict
+                    .get(b"SMask")
+                    .and_then(lopdf::Object::as_reference)
                 {
                     if let Ok(lopdf::Object::Stream(smask_stream)) = doc.get_object(smask_id) {
                         if let Ok(alpha) = smask_stream.decompressed_content() {
@@ -740,7 +773,8 @@ pub fn extract_pdf_embedded_images(
                     }
                 }
             }
-            if let Some(png_bytes) = encode_raw_pixels_to_png(w, h, final_channels, &pixels, false) {
+            if let Some(png_bytes) = encode_raw_pixels_to_png(w, h, final_channels, &pixels, false)
+            {
                 extracted.push(ExtractedPdfImage {
                     index: extracted.len() + 1,
                     page_hint,
@@ -1061,6 +1095,27 @@ fn extract_pptx_slides(
     };
 
     let mut out = String::new();
+    if max_chars >= 600 {
+        if let Ok(tpl) = inspect_pptx_template(bytes) {
+            out.push_str("[PPTX Template & Shape Metadata]\n");
+            if !tpl.theme_fonts.is_empty() {
+                out.push_str(&format!("- Theme Fonts: {}\n", tpl.theme_fonts.join(", ")));
+            }
+            for s in tpl.slides.iter().take(12) {
+                out.push_str(&format!(
+                    "- Template Slide {}: role={}, decorative_shapes={}, vector_groups={}, custom_geom={}, pictures={}, text_slots={}\n",
+                    s.slide_number,
+                    s.layout_role_hint,
+                    s.decorative_shape_count,
+                    s.has_vector_groups,
+                    s.has_custom_geometry,
+                    s.picture_count,
+                    s.text_slots.len()
+                ));
+            }
+            out.push('\n');
+        }
+    }
     for (num, xml) in &slide_entries {
         if *num < start_s || *num > end_s {
             continue;
@@ -1088,6 +1143,197 @@ fn extract_pptx_slides(
         Some(total_slides),
         &format!("PPTX slides {start_s}-{end_s} of {total_slides}"),
     ))
+}
+
+fn find_xml_attr_val(fragment: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = fragment.find(&needle)? + needle.len();
+    let end = fragment[start..].find('"')? + start;
+    Some(decode_xml_entities(&fragment[start..end]))
+}
+
+/// Inspects each slide of an uploaded `.pptx` to discover its decorative shapes, vector groups,
+/// custom geometry, pictures, and editable text slots so AI can clone slide shapes accurately.
+pub fn inspect_pptx_template(bytes: &[u8]) -> Result<PptxTemplateInspection, String> {
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid PPTX archive: {e}"))?;
+
+    let mut slide_entries: BTreeMap<usize, String> = BTreeMap::new();
+    let mut theme_fonts: Vec<String> = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if let Some(num_str) = name
+            .strip_prefix("ppt/slides/slide")
+            .and_then(|s| s.strip_suffix(".xml"))
+        {
+            if let Ok(num) = num_str.parse::<usize>() {
+                let mut xml = String::new();
+                let _ = entry.read_to_string(&mut xml);
+                slide_entries.insert(num, xml);
+            }
+        } else if name.starts_with("ppt/theme/theme") && name.ends_with(".xml") {
+            let mut xml = String::new();
+            let _ = entry.read_to_string(&mut xml);
+            let mut pos = 0usize;
+            while let Some(rel) = xml[pos..].find("<a:latin ") {
+                let abs = pos + rel;
+                let Some(gt) = xml[abs..].find('>') else {
+                    break;
+                };
+                if let Some(tf) = find_xml_attr_val(&xml[abs..=abs + gt], "typeface") {
+                    let clean = tf.trim().to_string();
+                    if !clean.is_empty()
+                        && !clean.starts_with('+')
+                        && !theme_fonts.iter().any(|f| f.eq_ignore_ascii_case(&clean))
+                        && theme_fonts.len() < 10
+                    {
+                        theme_fonts.push(clean);
+                    }
+                }
+                pos = abs + gt + 1;
+            }
+        }
+    }
+
+    let mut slides = Vec::new();
+    for (slide_num, xml) in &slide_entries {
+        let has_vector_groups = xml.contains("<p:grpSp>") || xml.contains("<p:grpSp ");
+        let has_custom_geometry = xml.contains("<a:custGeom");
+        let picture_count = xml.matches("<p:pic>").count() + xml.matches("<p:pic ").count();
+        let connector_count = xml.matches("<p:cxnSp>").count() + xml.matches("<p:cxnSp ").count();
+
+        let mut decorative_shape_count = connector_count + picture_count;
+        let mut text_slots: Vec<PptxTemplateTextSlot> = Vec::new();
+
+        // Scan every `<p:sp>...</p:sp>` (non-nested in PresentationML)
+        let mut pos = 0usize;
+        while let Some(rel) = xml[pos..].find("<p:sp") {
+            let abs = pos + rel;
+            let next_ch = xml.as_bytes().get(abs + 5).copied();
+            if !matches!(next_ch, Some(b'>') | Some(b' ')) {
+                pos = abs + 5;
+                continue;
+            }
+            let Some(end_rel) = xml[abs..].find("</p:sp>") else {
+                break;
+            };
+            let sp_xml = &xml[abs..abs + end_rel + "</p:sp>".len()];
+            pos = abs + end_rel + "</p:sp>".len();
+
+            let shape_name = sp_xml
+                .find("<p:cNvPr ")
+                .and_then(|idx| {
+                    let gt = sp_xml[idx..].find('>')?;
+                    find_xml_attr_val(&sp_xml[idx..=idx + gt], "name")
+                })
+                .unwrap_or_else(|| "Shape".to_string());
+
+            let ph_type = sp_xml.find("<p:ph").and_then(|idx| {
+                let gt = sp_xml[idx..].find('>')?;
+                find_xml_attr_val(&sp_xml[idx..=idx + gt], "type")
+            });
+
+            // Footer / slide number / date placeholders are kept intact rather than overwritten
+            if matches!(
+                ph_type.as_deref(),
+                Some("sldNum") | Some("dt") | Some("ftr")
+            ) {
+                decorative_shape_count += 1;
+                continue;
+            }
+
+            let text = collect_xml_paragraphs(sp_xml, "a:p", "a:t");
+            let trimmed_text = text.trim();
+            let is_text_placeholder = matches!(
+                ph_type.as_deref(),
+                Some("title") | Some("ctrTitle") | Some("subTitle") | Some("body")
+            );
+            let is_footer_name = shape_name.to_ascii_lowercase().contains("footer")
+                || shape_name.to_ascii_lowercase().contains("slide number");
+
+            if is_footer_name && !is_text_placeholder {
+                decorative_shape_count += 1;
+                continue;
+            }
+
+            if !trimmed_text.is_empty() || is_text_placeholder {
+                // Determine role hint via placeholder type, font size, or shape name
+                let max_sz = {
+                    let mut best = 0u32;
+                    let mut p = 0usize;
+                    while let Some(r) = sp_xml[p..].find("sz=\"") {
+                        let a = p + r + 4;
+                        if let Some(q) = sp_xml[a..].find('"') {
+                            if let Ok(v) = sp_xml[a..a + q].parse::<u32>() {
+                                best = best.max(v);
+                            }
+                            p = a + q + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    best
+                };
+
+                let role_hint = match ph_type.as_deref() {
+                    Some("title") | Some("ctrTitle") => "title",
+                    Some("subTitle") => "subtitle",
+                    Some("body") => "body",
+                    _ if shape_name.to_ascii_lowercase().contains("title") => "title",
+                    _ if shape_name.to_ascii_lowercase().contains("sub") => "subtitle",
+                    _ if text_slots.is_empty() && max_sz >= 2400 => "title",
+                    _ => "body",
+                }
+                .to_string();
+
+                let sample_text: String = trimmed_text
+                    .replace('\n', " / ")
+                    .chars()
+                    .take(120)
+                    .collect();
+
+                text_slots.push(PptxTemplateTextSlot {
+                    slot_index: text_slots.len() + 1,
+                    shape_name,
+                    role_hint,
+                    sample_text,
+                });
+            } else {
+                decorative_shape_count += 1;
+            }
+        }
+
+        let layout_role_hint = if *slide_num == 1 && text_slots.len() <= 2 {
+            "cover"
+        } else if text_slots.is_empty() {
+            "visual"
+        } else if text_slots.len() >= 4 {
+            "multi_slot"
+        } else if text_slots.len() == 1 {
+            "section"
+        } else {
+            "content"
+        }
+        .to_string();
+
+        slides.push(PptxTemplateSlideInfo {
+            slide_number: *slide_num,
+            decorative_shape_count,
+            has_vector_groups,
+            has_custom_geometry,
+            picture_count,
+            text_slots,
+            layout_role_hint,
+        });
+    }
+
+    Ok(PptxTemplateInspection {
+        slide_count: slides.len(),
+        theme_fonts,
+        slides,
+    })
 }
 
 fn collect_xml_paragraphs(xml: &str, para_tag: &str, text_tag: &str) -> String {
