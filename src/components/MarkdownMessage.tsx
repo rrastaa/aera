@@ -163,11 +163,18 @@ function mapWidgetIcon(tag: string): string {
   }
 }
 
-// Membersihkan markup UI ChatGPT/DIL (`<box>`, `<row>`, `<AsyncImage>`, `{@body ...}`) di luar fenced code block
-// agar tetap terbaca rapi atau dirender sebagai kuis interaktif tanpa pernah mengubah isi ```code``` block nyata.
+function extractXmlAttrValue(tag: string, attrName: string): string {
+  const regex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+  const match = regex.exec(tag);
+  return (match?.[1] ?? match?.[2] ?? "").trim();
+}
+
+// Membersihkan markup UI ChatGPT/DIL (`<box>`, `<row>`, `<AsyncImage>`, `<Entity>`, `<Link>`, `{@body ...}`)
+// di luar fenced code block dan inline code agar tetap terbaca rapi atau dirender sebagai kuis interaktif
+// tanpa pernah mengubah isi ```code``` block atau `inline code` nyata.
 function sanitizeNonCodeProse(segment: string): string {
   const hasWidgetMarkup =
-    /<(?:box|row|text|badge|icon|divider|AsyncImage|radio-group|radio|title)\b/i.test(
+    /<(?:box|row|col|stack|card|grid|text|badge|pill|chip|icon|divider|AsyncImage|Entity|Link|radio-group|radio|title|button|avatar|citation|cite)\b/i.test(
       segment,
     ) || /\{(?:@body|#each|#if)\b/.test(segment);
 
@@ -175,7 +182,13 @@ function sanitizeNonCodeProse(segment: string): string {
     return segment;
   }
 
-  let out = segment;
+  // Lindungi `inline code` agar contoh kode JSX/HTML di dalam backtick tidak tersentuh
+  const inlineCodes: string[] = [];
+  let out = segment.replace(/`[^`\n]+`/g, (match) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(match);
+    return `\uE000CODE${idx}\uE001`;
+  });
 
   // 1. Tangani blok kuis DIL: `{@body const questions = [...]} ... <box ...>{#each questions ...}...</box>`
   const questionsMatch =
@@ -204,24 +217,78 @@ function sanitizeNonCodeProse(segment: string): string {
     }
   }
 
-  // 2. Bersihkan sisa ekspresi DIL/Svelte dan komponen visual yang tidak didukung Markdown standar
+  // 2. Bersihkan ekspresi DIL/Svelte dan konversi komponen visual menjadi Markdown standar yang bersih
   out = out
     .replace(/\{@body[\s\S]*?\}/g, "")
     .replace(/\{(?:\/?(?:each|if)|:else(?:\s+if[^}]*)?)[^}]*\}/g, "")
     .replace(/<AsyncImage\b[^>]*\/?>/gi, "")
+    .replace(/<avatar\b[^>]*\/?>/gi, "")
+    .replace(/<Entity\b[^>]*>([\s\S]*?)<\/Entity>/gi, (tag, inner: string) => {
+      const val = extractXmlAttrValue(tag, "value");
+      return inner.trim() || val;
+    })
+    .replace(/<Entity\b[^>]*\/?>/gi, (tag) => extractXmlAttrValue(tag, "value"))
+    .replace(/<Link\b[^>]*>([\s\S]*?)<\/Link>/gi, (tag, inner: string) => {
+      const href = extractXmlAttrValue(tag, "href") || extractXmlAttrValue(tag, "url");
+      const label = inner.trim() || extractXmlAttrValue(tag, "title") || href;
+      const safe = href ? sanitizeHref(href) : "";
+      return safe ? `[${label}](${safe})` : label;
+    })
+    .replace(/<Link\b[^>]*\/?>/gi, (tag) => {
+      const href = extractXmlAttrValue(tag, "href") || extractXmlAttrValue(tag, "url");
+      const label = extractXmlAttrValue(tag, "title") || extractXmlAttrValue(tag, "label") || href;
+      const safe = href ? sanitizeHref(href) : "";
+      return safe ? `[${label}](${safe})` : label;
+    })
     .replace(/<divider\b[^>]*\/?>/gi, "\n\n---\n\n")
     .replace(/<icon\b[^>]*\/?>/gi, (tag) => mapWidgetIcon(tag))
-    .replace(/<badge\b[^>]*>([\s\S]*?)<\/badge>/gi, " `$1` ")
-    .replace(/<title\b[^>]*>([\s\S]*?)<\/title>/gi, "\n\n**$1**\n\n")
-    .replace(/<\/?(?:box|row|text|radio-group|radio|button)\b[^>]*\/?>/gi, "\n\n");
+    .replace(/<(?:badge|pill|chip)\b[^>]*>([\s\S]*?)<\/(?:badge|pill|chip)>/gi, " `$1` ")
+    .replace(/<title\b[^>]*>([\s\S]*?)<\/title>/gi, "**$1**")
+    .replace(/<text\b[^>]*>([\s\S]*?)<\/text>/gi, "$1");
 
-  // 3. Hapus indentasi berlebih pada baris yang tadinya berada di dalam `<box>/<row>`
-  // supaya parser CommonMark tidak mengubah paragraf biasa menjadi code block `text`.
-  out = out
+  // 3. Gabungkan `<row>...</row>` sederhana (seperti skor pertandingan) menjadi 1 baris horizontal rapi
+  out = out.replace(/<row\b[^>]*>([\s\S]*?)<\/row>/gi, (full, inner: string) => {
+    if (/<(?:box|row|col|stack|card|grid)\b/i.test(inner) || /\|[-:]+\|/.test(inner)) {
+      return full;
+    }
+    const items = inner
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return items.length > 0 ? `\n\n${items.join("  ")}\n\n` : "\n";
+  });
+
+  // 4. Hapus tag pembungkus layout yang tersisa
+  out = out.replace(
+    /<\/?(?:box|row|col|stack|card|grid|radio-group|radio|button|citation|cite)\b[^>]*\/?>/gi,
+    "\n",
+  );
+
+  // 5. Hapus indentasi berlebih dari dalam `<box>/<row>` & pastikan ada baris kosong sebelum tabel GFM
+  const lines = out
     .split("\n")
-    .map((line) => line.replace(/^[ \t]+(?![-*+]\s|\d+\.\s)/, "").trimEnd())
+    .map((line) => line.replace(/^[ \t]+(?![-*+]\s|\d+\.\s)/, "").trimEnd());
+
+  const normalizedLines: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const curr = lines[i];
+    const next = lines[i + 1] ?? "";
+    const prev = normalizedLines[normalizedLines.length - 1] ?? "";
+    const isTableHeader =
+      curr.startsWith("|") && /^\|\s*[-:]+/.test(next);
+    if (isTableHeader && prev !== "" && !prev.startsWith("|")) {
+      normalizedLines.push("");
+    }
+    normalizedLines.push(curr);
+  }
+
+  out = normalizedLines
     .join("\n")
-    .replace(/\n{3,}/g, "\n\n");
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  // Kembalikan inline code yang dilindungi
+  out = out.replace(/\uE000CODE(\d+)\uE001/g, (_, idx: string) => inlineCodes[Number(idx)] ?? "");
 
   return out;
 }
