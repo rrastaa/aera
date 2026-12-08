@@ -1032,13 +1032,40 @@ public func aera_start_floating_window_drag() -> Bool {
     return true
 }
 
+@_cdecl("aera_clipboard_file_paths")
+public func aera_clipboard_file_paths() -> UnsafeMutablePointer<CChar>? {
+    var paths: [String] = []
+    let readPasteboard = {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            for url in urls where url.isFileURL {
+                let p = url.path
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: p, isDirectory: &isDir), !isDir.boolValue {
+                    paths.append(p)
+                }
+            }
+        }
+    }
+    if Thread.isMainThread {
+        readPasteboard()
+    } else {
+        DispatchQueue.main.sync(execute: readPasteboard)
+    }
+    return makeCString(["ok": true, "paths": paths])
+}
+
 // MARK: - Native macOS Voice Engine (AVAudioEngine + SFSpeechRecognizer + AVSpeechSynthesizer)
 
 private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     static let shared = AeraVoiceEngine()
 
     private let lock = NSLock()
-    private let audioEngine = AVAudioEngine()
+    private let audioQueue = DispatchQueue(label: "com.aera.voice.audio")
+    private var audioEngine: AVAudioEngine?
     private let synthesizer = AVSpeechSynthesizer()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -1054,7 +1081,7 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
     private var lastError: String? = nil
     private var lastSpeechActivity: Date = Date.distantPast
     private var activeLocale: String = "id-ID"
-    private var isTapInstalled: Bool = false
+    private var sessionToken: UInt64 = 0
     private var speakTick: Double = 0.0
 
     private override init() {
@@ -1115,18 +1142,41 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         return permissionsStatus()
     }
 
-    private func teardownAudioLocked() {
-        if isTapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            isTapInstalled = false
-        }
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
-        recognitionRequest?.endAudio()
+    // Detach audio engine & speech objects under lock, then tear them down OUTSIDE lock to prevent
+    // AB-BA deadlock between CoreAudio's real-time render thread and audioEngine.stop().
+    private func detachAudioHandlesLocked() -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) {
+        sessionToken &+= 1
+        let engine = audioEngine
+        let req = recognitionRequest
+        let task = recognitionTask
+        audioEngine = nil
         recognitionRequest = nil
-        recognitionTask?.cancel()
         recognitionTask = nil
+        return (engine, req, task)
+    }
+
+    private func teardownAudioHandles(
+        _ handles: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)
+    ) {
+        let (engine, req, task) = handles
+        if let engine = engine {
+            engine.inputNode.removeTap(onBus: 0)
+            if engine.isRunning {
+                engine.stop()
+            }
+            engine.reset()
+        }
+        req?.endAudio()
+        task?.cancel()
+    }
+
+    private func teardownAudioAsync(
+        _ handles: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)
+    ) {
+        if handles.0 == nil && handles.1 == nil && handles.2 == nil { return }
+        audioQueue.async {
+            self.teardownAudioHandles(handles)
+        }
     }
 
     func startListening(localeId: String) -> [String: Any] {
@@ -1139,108 +1189,147 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             ]
         }
 
-        lock.lock()
-        defer { lock.unlock() }
+        // Serialize audio engine start/stop on audioQueue so concurrent calls never race
+        return audioQueue.sync {
+            lock.lock()
+            let prevHandles = detachAudioHandlesLocked()
+            let shouldStopTTS = synthesizer.isSpeaking
+            lock.unlock()
 
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        teardownAudioLocked()
+            if shouldStopTTS {
+                synthesizer.stopSpeaking(at: .immediate)
+            }
+            teardownAudioHandles(prevHandles)
 
-        activeLocale = localeId.isEmpty ? "id-ID" : localeId
-        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: activeLocale))
-            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-            ?? SFSpeechRecognizer()
-        guard let recognizer = recognizer, recognizer.isAvailable else {
-            lastError = "macOS Speech Recognizer is currently unavailable."
-            state = "idle"
-            return ["ok": false, "error": lastError ?? "Recognizer unavailable"]
-        }
-        speechRecognizer = recognizer
+            let resolvedLocale = localeId.isEmpty ? "id-ID" : localeId
+            let recognizer = SFSpeechRecognizer(locale: Locale(identifier: resolvedLocale))
+                ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+                ?? SFSpeechRecognizer()
+            guard let recognizer = recognizer, recognizer.isAvailable else {
+                lock.lock()
+                lastError = "macOS Speech Recognizer is currently unavailable."
+                state = "idle"
+                lock.unlock()
+                return ["ok": false, "error": "macOS Speech Recognizer is currently unavailable."]
+            }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        recognitionRequest = request
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+            let hwFormat = inputNode.inputFormat(forBus: 0)
+            let outFormat = inputNode.outputFormat(forBus: 0)
+            let validHw = hwFormat.sampleRate > 0 && hwFormat.channelCount > 0
+            let validOut = outFormat.sampleRate > 0 && outFormat.channelCount > 0
+            guard validHw || validOut else {
+                lock.lock()
+                lastError = "No active microphone input device detected."
+                state = "idle"
+                lock.unlock()
+                return ["ok": false, "error": "No active microphone input device detected."]
+            }
 
-        partialTranscript = ""
-        finalTranscript = ""
-        utteranceReady = false
-        speechFinished = false
-        lastError = nil
-        lastSpeechActivity = Date.distantPast
-        audioLevel = 0.0
-        waveform = Array(repeating: 0.08, count: 16)
-        state = "listening"
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
 
-        audioEngine.reset()
-        let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 && format.channelCount > 0 else {
-            lastError = "No active microphone input device detected."
-            state = "idle"
-            return ["ok": false, "error": lastError ?? "No microphone"]
-        }
+            lock.lock()
+            sessionToken &+= 1
+            let myToken = sessionToken
+            activeLocale = resolvedLocale
+            speechRecognizer = recognizer
+            audioEngine = engine
+            recognitionRequest = request
+            partialTranscript = ""
+            finalTranscript = ""
+            utteranceReady = false
+            speechFinished = false
+            lastError = nil
+            lastSpeechActivity = Date.distantPast
+            audioLevel = 0.0
+            waveform = Array(repeating: 0.08, count: 16)
+            state = "listening"
+            lock.unlock()
 
-        // Pass `format: nil` so CoreAudio automatically uses the hardware's active input format without NSException
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            guard let self = self else { return }
-            self.recognitionRequest?.append(buffer)
-            self.processAudioBuffer(buffer)
-        }
-        isTapInstalled = true
+            // Remove any stale tap defensively, then install tap with hardware format (nil = native format)
+            inputNode.removeTap(onBus: 0)
+            let tapFormat: AVAudioFormat? = validOut ? outFormat : nil
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self, weak request] buffer, _ in
+                request?.append(buffer)
+                self?.processAudioBuffer(buffer, expectedToken: myToken)
+            }
 
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
-            teardownAudioLocked()
-            lastError = "Failed to start microphone audio engine: \(error.localizedDescription)"
-            state = "idle"
-            return ["ok": false, "error": lastError ?? "Audio start error"]
-        }
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                lock.lock()
+                let handles = detachAudioHandlesLocked()
+                lastError = "Failed to start microphone audio engine: \(error.localizedDescription)"
+                state = "idle"
+                lock.unlock()
+                teardownAudioHandles(handles)
+                return ["ok": false, "error": "Failed to start microphone audio engine: \(error.localizedDescription)"]
+            }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self = self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
+            let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                guard let self = self else { return }
+                var handlesToTeardown: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)? = nil
 
-            if let result = result {
-                let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty {
-                    self.partialTranscript = text
-                    self.lastSpeechActivity = Date()
-                    if self.state == "listening" {
-                        self.state = "user_speaking"
-                    }
-                    if result.isFinal {
-                        self.finalTranscript = text
-                        self.utteranceReady = true
-                        self.teardownAudioLocked()
-                        self.state = "paused"
+                self.lock.lock()
+                if self.sessionToken != myToken {
+                    self.lock.unlock()
+                    return
+                }
+
+                if let result = result {
+                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        self.partialTranscript = text
+                        self.lastSpeechActivity = Date()
+                        if self.state == "listening" {
+                            self.state = "user_speaking"
+                        }
+                        if result.isFinal {
+                            self.finalTranscript = text
+                            self.utteranceReady = true
+                            handlesToTeardown = self.detachAudioHandlesLocked()
+                            self.state = "paused"
+                        }
                     }
                 }
-            }
-            if let error = error {
-                // Ignore cancellation errors triggered during normal pause/stop
-                let nsErr = error as NSError
-                if self.state == "listening" || self.state == "user_speaking" {
-                    if !self.partialTranscript.isEmpty {
-                        self.finalTranscript = self.partialTranscript
-                        self.utteranceReady = true
-                        self.teardownAudioLocked()
-                        self.state = "paused"
-                    } else if nsErr.code != 216 && nsErr.code != 203 && nsErr.code != 1110 {
-                        self.lastError = error.localizedDescription
+                if let error = error {
+                    let nsErr = error as NSError
+                    if self.state == "listening" || self.state == "user_speaking" {
+                        if !self.partialTranscript.isEmpty {
+                            self.finalTranscript = self.partialTranscript
+                            self.utteranceReady = true
+                            handlesToTeardown = self.detachAudioHandlesLocked()
+                            self.state = "paused"
+                        } else if nsErr.code != 216 && nsErr.code != 203 && nsErr.code != 1110 {
+                            self.lastError = error.localizedDescription
+                        }
                     }
                 }
-            }
-        }
+                self.lock.unlock()
 
-        return ["ok": true, "state": "listening"]
+                if let handles = handlesToTeardown {
+                    self.teardownAudioAsync(handles)
+                }
+            }
+
+            lock.lock()
+            if sessionToken == myToken {
+                recognitionTask = task
+            } else {
+                task.cancel()
+            }
+            lock.unlock()
+
+            return ["ok": true, "state": "listening"]
+        }
     }
 
-    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData?[0] else { return }
+    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, expectedToken: UInt64) {
+        guard buffer.format.commonFormat == .pcmFormatFloat32,
+              let channelData = buffer.floatChannelData?[0] else { return }
         let frameCount = Int(buffer.frameLength)
         if frameCount <= 0 { return }
 
@@ -1265,15 +1354,18 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         let rms = sqrt(sumSq / Float(frameCount))
         let normalized = min(1.0, max(0.0, Double(rms) * 7.2))
 
-        lock.lock()
-        audioLevel = audioLevel * 0.45 + normalized * 0.55
-        for b in 0..<bandCount {
-            waveform[b] = waveform[b] * 0.45 + bands[b] * 0.55
-        }
-        if normalized > 0.06 {
-            lastSpeechActivity = Date()
-            if state == "listening" {
-                state = "user_speaking"
+        // Non-blocking try() on CoreAudio real-time thread so it can NEVER deadlock with audioEngine.stop()!
+        guard lock.try() else { return }
+        if sessionToken == expectedToken {
+            audioLevel = audioLevel * 0.45 + normalized * 0.55
+            for b in 0..<bandCount {
+                waveform[b] = waveform[b] * 0.45 + bands[b] * 0.55
+            }
+            if normalized > 0.06 {
+                lastSpeechActivity = Date()
+                if state == "listening" {
+                    state = "user_speaking"
+                }
             }
         }
         lock.unlock()
@@ -1281,23 +1373,22 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
 
     func pauseListening() -> [String: Any] {
         lock.lock()
-        defer { lock.unlock() }
-        teardownAudioLocked()
+        let handles = detachAudioHandlesLocked()
         if state == "listening" || state == "user_speaking" {
             state = "paused"
         }
+        let nextState = state
         audioLevel = 0.0
         waveform = Array(repeating: 0.08, count: 16)
-        return ["ok": true, "state": state]
+        lock.unlock()
+        teardownAudioAsync(handles)
+        return ["ok": true, "state": nextState]
     }
 
     func stopSession() -> [String: Any] {
         lock.lock()
-        defer { lock.unlock() }
-        teardownAudioLocked()
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        let handles = detachAudioHandlesLocked()
+        let shouldStopTTS = synthesizer.isSpeaking
         state = "idle"
         audioLevel = 0.0
         waveform = Array(repeating: 0.08, count: 16)
@@ -1306,6 +1397,11 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         utteranceReady = false
         speechFinished = false
         lastError = nil
+        lock.unlock()
+        teardownAudioAsync(handles)
+        if shouldStopTTS {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
         return ["ok": true, "state": "idle"]
     }
 
@@ -1316,14 +1412,17 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         }
 
         lock.lock()
-        teardownAudioLocked()
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        let handles = detachAudioHandlesLocked()
+        let shouldStopTTS = synthesizer.isSpeaking
         speechFinished = false
         state = "speaking"
         speakTick = 0.0
         lock.unlock()
+
+        teardownAudioAsync(handles)
+        if shouldStopTTS {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
 
         let utterance = AVSpeechUtterance(string: cleaned)
         let preferredLocale = localeId.isEmpty ? activeLocale : localeId
@@ -1341,21 +1440,22 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
 
     func stopSpeaking() -> [String: Any] {
         lock.lock()
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        let shouldStopTTS = synthesizer.isSpeaking
         if state == "speaking" {
             state = "paused"
             speechFinished = true
         }
         lock.unlock()
+        if shouldStopTTS {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
         return ["ok": true]
     }
 
     func pollState() -> [String: Any] {
-        lock.lock()
-        defer { lock.unlock() }
+        var handlesToTeardown: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)? = nil
 
+        lock.lock()
         // Auto-finalize utterance after 1.35s of silence once user has spoken words
         if (state == "listening" || state == "user_speaking")
             && !partialTranscript.isEmpty
@@ -1363,7 +1463,7 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             && Date().timeIntervalSince(lastSpeechActivity) >= 1.35 {
             finalTranscript = partialTranscript
             utteranceReady = true
-            teardownAudioLocked()
+            handlesToTeardown = detachAudioHandlesLocked()
             state = "paused"
         }
 
@@ -1390,7 +1490,7 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             speechFinished = false
         }
 
-        return [
+        let snapshot: [String: Any] = [
             "ok": true,
             "state": state,
             "audio_level": audioLevel,
@@ -1402,6 +1502,13 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             "speech_finished": finishedNow,
             "error": lastError as Any
         ]
+        lock.unlock()
+
+        if let handles = handlesToTeardown {
+            teardownAudioAsync(handles)
+        }
+
+        return snapshot
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

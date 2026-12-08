@@ -449,6 +449,11 @@ fn floating_bar_start_drag(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn clipboard_get_file_paths() -> Vec<String> {
+    native::macos_bridge::clipboard_file_paths()
+}
+
+#[tauri::command]
 fn floating_bar_open_in_main(conversation_id: String, app: tauri::AppHandle) -> Result<(), String> {
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.show();
@@ -863,6 +868,7 @@ pub fn run() {
             floating_bar_set_layout,
             floating_bar_hide,
             floating_bar_start_drag,
+            clipboard_get_file_paths,
             floating_bar_open_in_main,
             voice_get_permissions,
             voice_request_permissions,

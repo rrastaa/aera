@@ -85,6 +85,7 @@ mod ffi {
         fn aera_floating_panel_blur_generation() -> u64;
         fn aera_floating_panel_escape_generation() -> u64;
         fn aera_start_floating_window_drag() -> bool;
+        fn aera_clipboard_file_paths() -> *mut c_char;
         fn aera_voice_permissions_status() -> *mut c_char;
         fn aera_voice_request_permissions() -> *mut c_char;
         fn aera_voice_start_listening(locale: *const c_char) -> *mut c_char;
@@ -213,6 +214,9 @@ mod ffi {
     }
     pub fn start_floating_window_drag() -> bool {
         unsafe { aera_start_floating_window_drag() }
+    }
+    pub fn clipboard_file_paths() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_clipboard_file_paths)
     }
     pub fn voice_permissions_status() -> Result<serde_json::Value, String> {
         call_no_arg(aera_voice_permissions_status)
@@ -709,6 +713,25 @@ pub fn start_floating_window_drag() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+pub fn clipboard_file_paths() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::clipboard_file_paths()
+            .ok()
+            .and_then(|v| v.get("paths").and_then(Value::as_array).cloned())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 

@@ -37,6 +37,10 @@ export async function startFloatingBarDrag(): Promise<void> {
   await invoke("floating_bar_start_drag");
 }
 
+export async function getClipboardFilePaths(): Promise<string[]> {
+  return await invoke<string[]>("clipboard_get_file_paths");
+}
+
 export async function openConversationInMain(conversationId: string): Promise<void> {
   await invoke("floating_bar_open_in_main", { conversationId });
 }

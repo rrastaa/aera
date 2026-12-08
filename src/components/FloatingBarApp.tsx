@@ -12,6 +12,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Paperclip,
   Pause,
   Pin,
   Play,
@@ -54,6 +55,15 @@ import {
 } from "../services/productivity";
 import { emitProductivityUpdated } from "../services/productivityEvents";
 import {
+  formatFileSize,
+  getFilePreview,
+  linkFilesToMessage,
+  uploadBrowserFile,
+  uploadFileFromPath,
+  type FileRecord,
+} from "../services/files";
+import {
+  getClipboardFilePaths,
   getVoicePermissions,
   hideFloatingBar,
   openConversationInMain,
@@ -78,6 +88,17 @@ interface FloatingMessage {
   isError?: boolean;
   liveStatus?: string | null;
   thinkingPrompt?: string;
+  attachments?: { id: string; name: string; category: string }[];
+}
+
+interface PendingFloatingAttachment {
+  localId: string;
+  filename: string;
+  sizeBytes: number;
+  status: "uploading" | "ready" | "error";
+  file?: FileRecord;
+  previewUrl?: string;
+  error?: string;
 }
 
 const FLOATING_CONV_STORAGE_KEY = "aera:floatingBar:conversationId";
@@ -120,6 +141,7 @@ export default function FloatingBarApp() {
   const [messages, setMessages] = useState<FloatingMessage[]>([]);
   const [input, setInput] = useState("");
   const [miniInput, setMiniInput] = useState("");
+  const [pendingAttachments, setPendingAttachments] = useState<PendingFloatingAttachment[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [activeLiveStatus, setActiveLiveStatus] = useState<string | null>(null);
   const [pendingProposals, setPendingProposals] = useState<AIProposal[]>([]);
@@ -430,12 +452,18 @@ export default function FloatingBarApp() {
     let height = 132;
     const proposalBonus = pendingProposals.length > 0 ? Math.min(148, pendingProposals.length * 98) : 0;
     const pickerBonus = convPickerOpen ? 168 : 0;
+    const attachmentBonus = pendingAttachments.length > 0 ? 46 : 0;
 
     if (mode === "minimized") {
       width = 368;
       if (miniView === "notes") {
         height = (activeNoteId === "list" ? 310 : 340) + pickerBonus;
-      } else if (messages.length === 0 && pendingProposals.length === 0 && !convPickerOpen) {
+      } else if (
+        messages.length === 0 &&
+        pendingProposals.length === 0 &&
+        !convPickerOpen &&
+        pendingAttachments.length === 0
+      ) {
         height = 128;
       } else {
         const recent = messages.slice(-3);
@@ -444,7 +472,7 @@ export default function FloatingBarApp() {
           return sum + Math.max(2, Math.ceil(chars / 42) + 1);
         }, 0);
         const chatPx = messages.length > 0 ? Math.min(200, Math.max(82, estLines * 19 + 20)) : 0;
-        height = Math.min(480, 128 + chatPx + proposalBonus + pickerBonus);
+        height = Math.min(490, 128 + chatPx + proposalBonus + pickerBonus + attachmentBonus);
       }
     } else if (mode === "notes") {
       width = 580;
@@ -455,7 +483,12 @@ export default function FloatingBarApp() {
     } else {
       // Adaptive Text Mode: grows upward above input bar based on message count & content length
       width = 640;
-      if (messages.length === 0 && pendingProposals.length === 0 && !convPickerOpen) {
+      if (
+        messages.length === 0 &&
+        pendingProposals.length === 0 &&
+        !convPickerOpen &&
+        pendingAttachments.length === 0
+      ) {
         height = 132;
       } else {
         const estimatedLines = messages.reduce((sum, m) => {
@@ -463,13 +496,23 @@ export default function FloatingBarApp() {
           return sum + Math.max(2, Math.ceil(chars / 68) + 2);
         }, 0);
         const contentPx = messages.length > 0 ? Math.min(360, Math.max(120, estimatedLines * 22 + 32)) : 0;
-        height = Math.min(580, 128 + contentPx + proposalBonus + pickerBonus);
+        height = Math.min(590, 128 + contentPx + proposalBonus + pickerBonus + attachmentBonus);
       }
     }
 
     ignoreBlurUntilRef.current = Date.now() + 260;
     void setFloatingBarLayout(mode, width, height, mode !== "minimized");
-  }, [isVisible, mode, miniView, messages, lastVoiceTurn, pendingProposals.length, convPickerOpen, activeNoteId]);
+  }, [
+    isVisible,
+    mode,
+    miniView,
+    messages,
+    lastVoiceTurn,
+    pendingProposals.length,
+    convPickerOpen,
+    activeNoteId,
+    pendingAttachments.length,
+  ]);
 
   // Auto-scroll chat area (both Expanded Text Mode and Minimized Mini Widget) to latest streaming chunk
   useEffect(() => {
@@ -501,6 +544,212 @@ export default function FloatingBarApp() {
     [conversationId],
   );
 
+  const attachBrowserFiles = useCallback(
+    async (incoming: File[]) => {
+      if (incoming.length === 0) return;
+      for (const rawFile of incoming) {
+        const ext =
+          rawFile.type === "image/png"
+            ? "png"
+            : rawFile.type === "image/jpeg"
+              ? "jpg"
+              : rawFile.type === "image/webp"
+                ? "webp"
+                : "bin";
+        const file =
+          rawFile.name && rawFile.name.trim().length > 0
+            ? rawFile
+            : new File([rawFile], `pasted-${Date.now()}.${ext}`, {
+                type: rawFile.type || "application/octet-stream",
+              });
+
+        const localId = crypto.randomUUID();
+        const isImg = file.type.startsWith("image/");
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+
+        setPendingAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            filename: file.name,
+            sizeBytes: file.size,
+            status: "uploading",
+            previewUrl,
+          },
+        ]);
+
+        try {
+          const res = await uploadBrowserFile(file, conversationId, null);
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "ready",
+                    filename: res.file.display_name,
+                    file: res.file,
+                    sizeBytes: res.file.size_bytes,
+                  }
+                : item,
+            ),
+          );
+          window.dispatchEvent(new CustomEvent("files-updated"));
+        } catch (err) {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "error", error: String(err) }
+                : item,
+            ),
+          );
+        }
+      }
+    },
+    [conversationId],
+  );
+
+  const attachFilePaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      for (const rawPath of paths) {
+        const localId = crypto.randomUUID();
+        const filename = rawPath.split(/[/\\]/).pop() || rawPath;
+
+        setPendingAttachments((prev) => [
+          ...prev,
+          {
+            localId,
+            filename,
+            sizeBytes: 0,
+            status: "uploading",
+          },
+        ]);
+
+        try {
+          const res = await uploadFileFromPath(rawPath, conversationId, null);
+          let previewUrl: string | undefined;
+          if (res.file.category === "image") {
+            try {
+              const prev = await getFilePreview(res.file.id);
+              if (prev.data_url) previewUrl = prev.data_url;
+            } catch {
+              // ignore preview error
+            }
+          }
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "ready",
+                    filename: res.file.display_name,
+                    file: res.file,
+                    sizeBytes: res.file.size_bytes,
+                    previewUrl,
+                  }
+                : item,
+            ),
+          );
+          window.dispatchEvent(new CustomEvent("files-updated"));
+        } catch (err) {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "error", error: String(err) }
+                : item,
+            ),
+          );
+        }
+      }
+    },
+    [conversationId],
+  );
+
+  function removePendingAttachment(localId: string) {
+    setPendingAttachments((prev) => {
+      const target = prev.find((p) => p.localId === localId);
+      if (target?.previewUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((p) => p.localId !== localId);
+    });
+  }
+
+  const handlePasteEvent = useCallback(
+    (
+      e: ClipboardEvent | React.ClipboardEvent,
+      targetField?: "expanded" | "minimized",
+    ) => {
+      const dt = e.clipboardData;
+      const files: File[] = [];
+      if (dt?.files && dt.files.length > 0) {
+        for (const f of Array.from(dt.files)) {
+          files.push(f);
+        }
+      } else if (dt?.items && dt.items.length > 0) {
+        for (const item of Array.from(dt.items)) {
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+
+      if (files.length > 0) {
+        e.preventDefault();
+        void attachBrowserFiles(files);
+        return;
+      }
+
+      // macOS Finder Cmd+C puts file URLs on NSPasteboard.general while WKWebView may only paste filename text
+      const pastedText = dt?.getData("text/plain") ?? "";
+      void getClipboardFilePaths()
+        .then((paths) => {
+          if (paths.length === 0) return;
+          const basenames = paths.map((p) => p.split(/[/\\]/).pop() || p);
+          const trimmedText = pastedText.trim();
+          const looksLikeFinderFilename =
+            trimmedText.length > 0 &&
+            (basenames.includes(trimmedText) ||
+              trimmedText === basenames.join("\n") ||
+              trimmedText === basenames.join("\r\n"));
+
+          if (looksLikeFinderFilename && targetField) {
+            const stripFn = (prev: string) =>
+              prev.endsWith(pastedText)
+                ? prev.slice(0, prev.length - pastedText.length)
+                : prev.replace(pastedText, "");
+            if (targetField === "expanded") {
+              setInput(stripFn);
+            } else {
+              setMiniInput(stripFn);
+            }
+          }
+          void attachFilePaths(paths);
+        })
+        .catch(() => {});
+    },
+    [attachBrowserFiles, attachFilePaths],
+  );
+
+  // Global Cmd+V file paste when Floating Bar or Minimized Bar is focused (even outside textarea)
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (!isVisibleRef.current) return;
+      const inNotes =
+        modeRef.current === "notes" ||
+        (modeRef.current === "minimized" && miniViewRef.current === "notes");
+      if (inNotes) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) {
+        return; // Handled directly by textarea onPaste
+      }
+      handlePasteEvent(e);
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [handlePasteEvent]);
+
   // Core AI streaming send pipeline (shared across Text Mode, Voice Mode, and Mini Widget!)
   const sendMessageToAera = useCallback(
     async (
@@ -508,10 +757,16 @@ export default function FloatingBarApp() {
       options?: {
         speakReply?: boolean;
         responseMode?: AIResponseMode;
+        attachments?: FileRecord[];
       },
     ) => {
-      const prompt = rawText.trim();
+      const attachedFiles = options?.attachments ?? [];
+      const prompt =
+        rawText.trim() ||
+        (attachedFiles.length > 0 ? "Please inspect the attached file(s)." : "");
       if (!prompt || isLoadingRef.current) return;
+
+      const attachmentFileIds = attachedFiles.map((f) => f.id);
 
       setIsLoading(true);
       setActiveLiveStatus("Thinking");
@@ -535,6 +790,15 @@ export default function FloatingBarApp() {
           options?.responseMode ?? "quick",
         );
 
+        if (attachmentFileIds.length > 0) {
+          await linkFilesToMessage(
+            attachmentFileIds,
+            convId,
+            savedUser.id,
+            "attachment",
+          ).catch(() => {});
+        }
+
         if (isFirst) {
           const title =
             prompt.length > 52 ? `${prompt.slice(0, 49)}...` : prompt;
@@ -543,7 +807,16 @@ export default function FloatingBarApp() {
 
         setMessages((prev) => [
           ...prev,
-          { id: savedUser.id, role: "user", content: prompt },
+          {
+            id: savedUser.id,
+            role: "user",
+            content: prompt,
+            attachments: attachedFiles.map((f) => ({
+              id: f.id,
+              name: f.display_name,
+              category: f.category,
+            })),
+          },
           {
             id: placeholderId,
             role: "assistant",
@@ -581,7 +854,7 @@ export default function FloatingBarApp() {
               liveStatus: m?.liveStatus ?? null,
             }));
           },
-          undefined,
+          attachmentFileIds.length > 0 ? attachmentFileIds : undefined,
           (status) => {
             setActiveLiveStatus(status);
             upsertAssistant((m) => ({
@@ -903,6 +1176,12 @@ export default function FloatingBarApp() {
     setConversationId(null);
     setMessages([]);
     setPendingProposals([]);
+    setPendingAttachments((prev) => {
+      prev.forEach((p) => {
+        if (p.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(p.previewUrl);
+      });
+      return [];
+    });
     setLastVoiceTurn(null);
     try {
       window.localStorage.removeItem(FLOATING_CONV_STORAGE_KEY);
@@ -912,15 +1191,38 @@ export default function FloatingBarApp() {
     window.setTimeout(() => inputRef.current?.focus(), 40);
   }
 
+  function consumeReadyAttachments(): FileRecord[] {
+    const ready = pendingAttachments
+      .filter((a) => a.status === "ready" && a.file)
+      .map((a) => a.file as FileRecord);
+    if (ready.length > 0) {
+      setPendingAttachments((prev) => {
+        prev.forEach((p) => {
+          if (p.status === "ready" && p.previewUrl?.startsWith("blob:")) {
+            URL.revokeObjectURL(p.previewUrl);
+          }
+        });
+        return prev.filter((p) => p.status !== "ready");
+      });
+    }
+    return ready;
+  }
+
   function handleTextSubmit() {
     const trimmed = input.trim();
-    if (!trimmed || isLoading) return;
+    const readyFiles = consumeReadyAttachments();
+    if ((!trimmed && readyFiles.length === 0) || isLoading) return;
     setInput("");
     if (autoMinimizeOnSend) {
       setLastExpandedMode("text");
+      setMiniView("chat");
       setMode("minimized");
     }
-    void sendMessageToAera(trimmed, { speakReply: false, responseMode: "quick" });
+    void sendMessageToAera(trimmed, {
+      speakReply: false,
+      responseMode: "quick",
+      attachments: readyFiles,
+    });
   }
 
   function handleDragMouseDown(e: React.MouseEvent) {
@@ -935,12 +1237,17 @@ export default function FloatingBarApp() {
 
   function submitMiniInput() {
     const trimmed = miniInput.trim();
-    if (!trimmed || isLoading) return;
+    const readyFiles = consumeReadyAttachments();
+    if ((!trimmed && readyFiles.length === 0) || isLoading) return;
     setMiniInput("");
     if (miniInputRef.current) {
       miniInputRef.current.style.height = "auto";
     }
-    void sendMessageToAera(trimmed, { speakReply: false, responseMode: "quick" });
+    void sendMessageToAera(trimmed, {
+      speakReply: false,
+      responseMode: "quick",
+      attachments: readyFiles,
+    });
   }
 
   function handleMiniSubmit(e: React.FormEvent) {
@@ -952,6 +1259,64 @@ export default function FloatingBarApp() {
     if (activeStreamIdRef.current) {
       void cancelAIStream(activeStreamIdRef.current);
     }
+  }
+
+  const hasReadyAttachments = pendingAttachments.some(
+    (a) => a.status === "ready" && Boolean(a.file),
+  );
+
+  function renderPendingAttachments(compact = false) {
+    if (pendingAttachments.length === 0) return null;
+    return (
+      <div
+        className={`flex shrink-0 flex-wrap items-center gap-1.5 ${
+          compact ? "pt-0.5" : "border-t border-white/[0.06] bg-white/[0.015] px-3.5 pt-2 pb-1"
+        }`}
+      >
+        {pendingAttachments.map((att) => (
+          <div
+            key={att.localId}
+            className={`inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${
+              att.status === "error"
+                ? "border-[rgba(255,125,141,0.4)] bg-[rgba(255,125,141,0.12)] text-[#ffb0ba]"
+                : "border-white/[0.1] bg-white/[0.06] text-[#dce7fa]"
+            }`}
+            title={att.error || `${att.filename} (${formatFileSize(att.sizeBytes)})`}
+          >
+            {att.previewUrl ? (
+              <img
+                src={att.previewUrl}
+                alt={att.filename}
+                className="h-4 w-4 shrink-0 rounded object-cover"
+              />
+            ) : (
+              <Paperclip size={11} className="shrink-0 text-accent" />
+            )}
+            <span className="truncate">{att.filename}</span>
+            {att.status === "uploading" ? (
+              <span className="shrink-0 text-[10px] text-[#8ea1c2]">...</span>
+            ) : att.status === "error" ? (
+              <span className="shrink-0 text-[10px] text-[#ff9aa8]">err</span>
+            ) : (
+              !compact &&
+              att.sizeBytes > 0 && (
+                <span className="shrink-0 text-[10px] text-[#8ea1c2]">
+                  {formatFileSize(att.sizeBytes)}
+                </span>
+              )
+            )}
+            <button
+              type="button"
+              onClick={() => removePendingAttachment(att.localId)}
+              className="ml-0.5 shrink-0 cursor-pointer text-[#8ea1c2] hover:text-white"
+              title="Remove attachment"
+            >
+              <X size={11} />
+            </button>
+          </div>
+        ))}
+      </div>
+    );
   }
 
   function renderPendingProposals(compact = false) {
@@ -1602,7 +1967,22 @@ export default function FloatingBarApp() {
                               }`}
                             >
                               {isUser ? (
-                                msg.content
+                                <div className="flex flex-col gap-1">
+                                  {msg.attachments && msg.attachments.length > 0 && (
+                                    <div className="flex flex-wrap gap-1">
+                                      {msg.attachments.map((att) => (
+                                        <span
+                                          key={att.id}
+                                          className="inline-flex max-w-[180px] items-center gap-1 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] text-[#dce7fa]"
+                                        >
+                                          <Paperclip size={9} className="shrink-0" />
+                                          <span className="truncate">{att.name}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <span>{msg.content}</span>
+                                </div>
                               ) : (
                                 <MarkdownMessage content={stripToolCallTags(msg.content)} />
                               )}
@@ -1626,12 +2006,16 @@ export default function FloatingBarApp() {
               {/* Approval Cards in Minimized Mode */}
               {renderPendingProposals(true)}
 
-              {/* Mini Quick Input (Enter to send, Cmd+Enter / Shift+Enter for new line) */}
+              {/* Pasted File Attachment Chips in Minimized Mode */}
+              {renderPendingAttachments(true)}
+
+              {/* Mini Quick Input (Enter to send, Cmd+Enter / Shift+Enter for new line, Cmd+V to paste files) */}
               <form onSubmit={handleMiniSubmit} className="flex shrink-0 items-end gap-1.5">
                 <textarea
                   ref={miniInputRef}
                   rows={1}
                   value={miniInput}
+                  onPaste={(e) => handlePasteEvent(e, "minimized")}
                   onChange={(e) => {
                     setMiniInput(e.target.value);
                     const el = e.currentTarget;
@@ -1661,7 +2045,7 @@ export default function FloatingBarApp() {
                       }
                     }
                   }}
-                  placeholder="Ask Aera quickly... (⌘↵ newline)"
+                  placeholder="Ask Aera quickly... (⌘V file, ⌘↵ newline)"
                   disabled={isLoading}
                   className="max-h-[76px] min-h-[32px] flex-1 resize-none rounded-[10px] border border-white/[0.09] bg-white/[0.045] px-2.5 py-1.5 font-sans text-[12px] leading-[1.45] text-[#edf2fa] outline-none placeholder:text-white/35 focus:border-[#7298ff]"
                 />
@@ -1677,7 +2061,7 @@ export default function FloatingBarApp() {
                 ) : (
                   <button
                     type="submit"
-                    disabled={!miniInput.trim()}
+                    disabled={!miniInput.trim() && !hasReadyAttachments}
                     className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] bg-[#527ff0] text-white disabled:opacity-40"
                     title="Send"
                   >
@@ -2027,7 +2411,22 @@ export default function FloatingBarApp() {
                         }`}
                       >
                         {isUser ? (
-                          msg.content
+                          <div className="flex flex-col gap-1">
+                            {msg.attachments && msg.attachments.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {msg.attachments.map((att) => (
+                                  <span
+                                    key={att.id}
+                                    className="inline-flex max-w-[220px] items-center gap-1 rounded-md bg-white/10 px-1.5 py-0.5 text-[10.5px] text-[#dce7fa]"
+                                  >
+                                    <Paperclip size={10} className="shrink-0" />
+                                    <span className="truncate">{att.name}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <span>{msg.content}</span>
+                          </div>
                         ) : (
                           <MarkdownMessage content={stripToolCallTags(msg.content)} />
                         )}
@@ -2053,12 +2452,16 @@ export default function FloatingBarApp() {
           <div className="px-3.5 pt-2 pb-1">{renderPendingProposals(false)}</div>
         )}
 
+        {/* Pasted File Attachment Chips in Expanded Text Mode */}
+        {renderPendingAttachments(false)}
+
         {/* Spotlight-style Input Bar at Bottom */}
         <div className="flex shrink-0 items-end gap-2 border-t border-white/[0.06] bg-white/[0.025] px-3.5 py-2.5">
           <textarea
             ref={inputRef}
             rows={1}
             value={input}
+            onPaste={(e) => handlePasteEvent(e, "expanded")}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
@@ -2069,7 +2472,7 @@ export default function FloatingBarApp() {
                 closeFloatingBar();
               }
             }}
-            placeholder="Just ask Aera... (Enter to send, Shift+Enter for new line)"
+            placeholder="Just ask Aera... (⌘V to paste files, Enter to send)"
             disabled={isLoading}
             className="max-h-[96px] min-h-[36px] flex-1 resize-none border-none bg-transparent py-1.5 font-sans text-[13.5px] leading-5 text-[#f1f5fd] outline-none placeholder:text-white/38"
             autoComplete="off"
@@ -2089,7 +2492,7 @@ export default function FloatingBarApp() {
             <button
               type="button"
               onClick={handleTextSubmit}
-              disabled={!input.trim()}
+              disabled={!input.trim() && !hasReadyAttachments}
               className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-[#527ff0] text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
               title="Send message"
             >
