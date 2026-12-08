@@ -4,6 +4,9 @@ import UserNotifications
 import PDFKit
 import AppKit
 import CoreGraphics
+import QuartzCore
+import AVFoundation
+import Speech
 
 // Shared EventKit store for Calendar and Reminders
 private let sharedEventStore = EKEventStore()
@@ -715,4 +718,775 @@ public func aera_pdf_inspect_and_render(_ payloadPtr: UnsafePointer<CChar>?) -> 
         "page_count": totalPages,
         "rendered_pages": renderedList
     ])
+}
+
+// MARK: - Floating Bar NSWindow Configuration (macOS Always-On-Top Across All Spaces)
+
+// MARK: - True macOS NSPanel for Spotlight-Style Full-Screen Floating Bar
+
+private final class AeraFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        AeraFloatingPanelController.shared.handleEscapePressed()
+    }
+}
+
+private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @unchecked Sendable {
+    static let shared = AeraFloatingPanelController()
+
+    private var panel: AeraFloatingPanel?
+    private var blurGeneration: UInt64 = 0
+    private var escapeGeneration: UInt64 = 0
+    private var hideToken: UInt64 = 0
+    private var currentAnchor: String = "text"
+    private var customMinimizedOrigin: NSPoint? = nil
+    private var customExpandedBottomCenter: NSPoint? = nil
+    private let lock = NSLock()
+
+    func attachWebviewWindow(_ tauriWindow: NSWindow) {
+        if panel != nil {
+            tauriWindow.orderOut(nil)
+            return
+        }
+        guard let contentView = tauriWindow.contentView else { return }
+
+        let p = AeraFloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 136),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 2)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = false
+        p.hidesOnDeactivate = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.isMovableByWindowBackground = false
+        p.delegate = self
+
+        // Transfer the live Tauri WKWebView hierarchy into our real NSPanel,
+        // leaving a non-nil placeholder NSView on tauriWindow so `tao` never panics on contentView().unwrap()!
+        tauriWindow.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        contentView.frame = NSRect(x: 0, y: 0, width: 640, height: 136)
+        contentView.autoresizingMask = [.width, .height]
+        p.contentView = contentView
+        tauriWindow.orderOut(nil)
+
+        panel = p
+    }
+
+    func showAndPosition(anchor: String, width: Double, height: Double, shouldFocus: Bool) -> Bool {
+        guard let p = panel else { return false }
+        currentAnchor = anchor
+
+        let referencePt: NSPoint
+        if anchor == "minimized", let saved = customMinimizedOrigin {
+            referencePt = saved
+        } else if anchor != "minimized", let savedCenter = customExpandedBottomCenter {
+            referencePt = savedCenter
+        } else {
+            referencePt = NSEvent.mouseLocation
+        }
+
+        let screen = NSScreen.screens.first { NSMouseInRect(referencePt, $0.frame, false) }
+            ?? NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let sf = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let w = max(280.0, min(width, sf.width - 40.0))
+        let h = max(76.0, min(height, sf.height - 110.0))
+
+        let x: Double
+        let y: Double
+        if anchor == "minimized" {
+            if let saved = customMinimizedOrigin {
+                x = max(sf.minX + 8.0, min(saved.x, sf.maxX - w - 8.0))
+                y = max(sf.minY + 8.0, min(saved.y, sf.maxY - h - 8.0))
+            } else {
+                x = sf.maxX - w - 20.0
+                y = sf.minY + 24.0
+            }
+        } else {
+            if let savedCenter = customExpandedBottomCenter {
+                x = max(sf.minX + 8.0, min(savedCenter.x - w / 2.0, sf.maxX - w - 8.0))
+                y = max(sf.minY + 8.0, min(savedCenter.y, sf.maxY - h - 8.0))
+            } else {
+                // Bottom-Center Dock Style: bottom edge anchored 78pt above screen bottom; grows upward!
+                x = sf.minX + (sf.width - w) / 2.0
+                y = sf.minY + 78.0
+            }
+        }
+
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 2)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        hideToken &+= 1
+        let targetFrame = NSRect(x: x, y: y, width: w, height: h)
+        let wasVisible = p.isVisible && p.alphaValue > 0.05
+
+        if !wasVisible {
+            let startFrame = NSRect(x: x, y: y - 14.0, width: w, height: h)
+            p.alphaValue = 0.0
+            p.setFrame(startFrame, display: false)
+            p.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                ctx.allowsImplicitAnimation = true
+                p.animator().alphaValue = 1.0
+                p.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            let cur = p.frame
+            let moved = abs(cur.origin.x - targetFrame.origin.x) > 0.5
+                || abs(cur.origin.y - targetFrame.origin.y) > 0.5
+                || abs(cur.size.width - targetFrame.size.width) > 0.5
+                || abs(cur.size.height - targetFrame.size.height) > 0.5
+            p.orderFrontRegardless()
+            if moved || p.alphaValue < 0.99 {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.22
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    ctx.allowsImplicitAnimation = true
+                    p.animator().alphaValue = 1.0
+                    p.animator().setFrame(targetFrame, display: true)
+                }
+            }
+        }
+
+        if shouldFocus {
+            p.makeKeyAndOrderFront(nil)
+            // Make WKWebView first responder so typing works immediately over Full-Screen apps without Space switch!
+            if let cv = p.contentView {
+                p.makeFirstResponder(cv)
+            }
+        }
+        return true
+    }
+
+    func startDrag() {
+        guard let p = panel else { return }
+        guard (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+
+        let dragEvent: NSEvent?
+        if let cur = NSApp.currentEvent, cur.type == .leftMouseDown, cur.window === p {
+            dragEvent = cur
+        } else {
+            let screenPt = NSEvent.mouseLocation
+            let winPt = p.convertPoint(fromScreen: screenPt)
+            dragEvent = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: winPt,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: p.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1.0
+            )
+        }
+        guard let event = dragEvent else { return }
+        p.performDrag(with: event)
+
+        let f = p.frame
+        if currentAnchor == "minimized" {
+            customMinimizedOrigin = NSPoint(x: f.origin.x, y: f.origin.y)
+        } else {
+            customExpandedBottomCenter = NSPoint(x: f.midX, y: f.origin.y)
+        }
+    }
+
+    func hide() {
+        guard let p = panel, p.isVisible else { return }
+        hideToken &+= 1
+        let myToken = hideToken
+        let startFrame = p.frame
+        let endFrame = NSRect(
+            x: startFrame.origin.x,
+            y: startFrame.origin.y - 12.0,
+            width: startFrame.size.width,
+            height: startFrame.size.height
+        )
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.19
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
+            ctx.allowsImplicitAnimation = true
+            p.animator().alphaValue = 0.0
+            p.animator().setFrame(endFrame, display: true)
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self, self.hideToken == myToken else { return }
+                p.orderOut(nil)
+                p.alphaValue = 1.0
+                p.setFrame(startFrame, display: false)
+            }
+        })
+    }
+
+    func handleEscapePressed() {
+        lock.lock()
+        escapeGeneration &+= 1
+        lock.unlock()
+        hide()
+    }
+
+    func currentBlurGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return blurGeneration
+    }
+
+    func currentEscapeGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return escapeGeneration
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        lock.lock()
+        blurGeneration &+= 1
+        lock.unlock()
+    }
+}
+
+@_cdecl("aera_configure_floating_window")
+public func aera_configure_floating_window(_ nsWindowPtr: UnsafeMutableRawPointer?) -> Bool {
+    guard let ptr = nsWindowPtr else { return false }
+    let window = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
+    let apply = {
+        AeraFloatingPanelController.shared.attachWebviewWindow(window)
+    }
+    if Thread.isMainThread {
+        apply()
+    } else {
+        DispatchQueue.main.sync(execute: apply)
+    }
+    return true
+}
+
+@_cdecl("aera_show_floating_window")
+public func aera_show_floating_window(
+    _ nsWindowPtr: UnsafeMutableRawPointer?,
+    _ anchorPtr: UnsafePointer<CChar>?,
+    _ width: Double,
+    _ height: Double,
+    _ shouldFocus: Bool
+) -> Bool {
+    let anchor = anchorPtr.map { String(cString: $0) } ?? "text"
+    var result = false
+    let apply = {
+        if let ptr = nsWindowPtr {
+            let window = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
+            AeraFloatingPanelController.shared.attachWebviewWindow(window)
+        }
+        result = AeraFloatingPanelController.shared.showAndPosition(
+            anchor: anchor,
+            width: width,
+            height: height,
+            shouldFocus: shouldFocus
+        )
+    }
+    if Thread.isMainThread {
+        apply()
+    } else {
+        DispatchQueue.main.sync(execute: apply)
+    }
+    return result
+}
+
+@_cdecl("aera_hide_floating_window")
+public func aera_hide_floating_window() -> Bool {
+    let apply = {
+        AeraFloatingPanelController.shared.hide()
+    }
+    if Thread.isMainThread {
+        apply()
+    } else {
+        DispatchQueue.main.sync(execute: apply)
+    }
+    return true
+}
+
+@_cdecl("aera_floating_panel_blur_generation")
+public func aera_floating_panel_blur_generation() -> UInt64 {
+    return AeraFloatingPanelController.shared.currentBlurGeneration()
+}
+
+@_cdecl("aera_floating_panel_escape_generation")
+public func aera_floating_panel_escape_generation() -> UInt64 {
+    return AeraFloatingPanelController.shared.currentEscapeGeneration()
+}
+
+@_cdecl("aera_start_floating_window_drag")
+public func aera_start_floating_window_drag() -> Bool {
+    DispatchQueue.main.async {
+        AeraFloatingPanelController.shared.startDrag()
+    }
+    return true
+}
+
+// MARK: - Native macOS Voice Engine (AVAudioEngine + SFSpeechRecognizer + AVSpeechSynthesizer)
+
+private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    static let shared = AeraVoiceEngine()
+
+    private let lock = NSLock()
+    private let audioEngine = AVAudioEngine()
+    private let synthesizer = AVSpeechSynthesizer()
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var speechRecognizer: SFSpeechRecognizer?
+
+    private var state: String = "idle" // idle | listening | user_speaking | paused | speaking
+    private var audioLevel: Double = 0.0
+    private var waveform: [Double] = Array(repeating: 0.08, count: 16)
+    private var partialTranscript: String = ""
+    private var finalTranscript: String = ""
+    private var utteranceReady: Bool = false
+    private var speechFinished: Bool = false
+    private var lastError: String? = nil
+    private var lastSpeechActivity: Date = Date.distantPast
+    private var activeLocale: String = "id-ID"
+    private var isTapInstalled: Bool = false
+    private var speakTick: Double = 0.0
+
+    private override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func permissionsStatus() -> [String: Any] {
+        let micStatus: String
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: micStatus = "authorized"
+        case .denied: micStatus = "denied"
+        case .restricted: micStatus = "restricted"
+        case .notDetermined: micStatus = "not_determined"
+        @unknown default: micStatus = "unknown"
+        }
+
+        let speechStatus: String
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: speechStatus = "authorized"
+        case .denied: speechStatus = "denied"
+        case .restricted: speechStatus = "restricted"
+        case .notDetermined: speechStatus = "not_determined"
+        @unknown default: speechStatus = "unknown"
+        }
+
+        return [
+            "ok": true,
+            "microphone": micStatus,
+            "speech": speechStatus,
+            "ready": (micStatus == "authorized" && speechStatus == "authorized")
+        ]
+    }
+
+    func requestPermissions() -> [String: Any] {
+        // Guard against macOS TCC SIGABRT if Info.plist usage descriptions are missing from the binary
+        let hasMicDesc = Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
+        let hasSpeechDesc = Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil
+        if !hasMicDesc || !hasSpeechDesc {
+            return [
+                "ok": true,
+                "microphone": "denied",
+                "speech": "denied",
+                "ready": false,
+                "error": "Missing macOS Info.plist privacy descriptions. Rebuild the app cleanly."
+            ]
+        }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            let sem = DispatchSemaphore(value: 0)
+            AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+            _ = sem.wait(timeout: .now() + 25)
+        }
+        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            let sem = DispatchSemaphore(value: 0)
+            SFSpeechRecognizer.requestAuthorization { _ in sem.signal() }
+            _ = sem.wait(timeout: .now() + 25)
+        }
+        return permissionsStatus()
+    }
+
+    private func teardownAudioLocked() {
+        if isTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            isTapInstalled = false
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
+
+    func startListening(localeId: String) -> [String: Any] {
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        let sp = SFSpeechRecognizer.authorizationStatus()
+        if mic != .authorized || sp != .authorized {
+            return [
+                "ok": false,
+                "error": "Microphone and Speech Recognition permissions are required for Voice Mode."
+            ]
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        teardownAudioLocked()
+
+        activeLocale = localeId.isEmpty ? "id-ID" : localeId
+        let recognizer = SFSpeechRecognizer(locale: Locale(identifier: activeLocale))
+            ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+            ?? SFSpeechRecognizer()
+        guard let recognizer = recognizer, recognizer.isAvailable else {
+            lastError = "macOS Speech Recognizer is currently unavailable."
+            state = "idle"
+            return ["ok": false, "error": lastError ?? "Recognizer unavailable"]
+        }
+        speechRecognizer = recognizer
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        recognitionRequest = request
+
+        partialTranscript = ""
+        finalTranscript = ""
+        utteranceReady = false
+        speechFinished = false
+        lastError = nil
+        lastSpeechActivity = Date.distantPast
+        audioLevel = 0.0
+        waveform = Array(repeating: 0.08, count: 16)
+        state = "listening"
+
+        audioEngine.reset()
+        let inputNode = audioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 && format.channelCount > 0 else {
+            lastError = "No active microphone input device detected."
+            state = "idle"
+            return ["ok": false, "error": lastError ?? "No microphone"]
+        }
+
+        // Pass `format: nil` so CoreAudio automatically uses the hardware's active input format without NSException
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.recognitionRequest?.append(buffer)
+            self.processAudioBuffer(buffer)
+        }
+        isTapInstalled = true
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            teardownAudioLocked()
+            lastError = "Failed to start microphone audio engine: \(error.localizedDescription)"
+            state = "idle"
+            return ["ok": false, "error": lastError ?? "Audio start error"]
+        }
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self = self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+
+            if let result = result {
+                let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    self.partialTranscript = text
+                    self.lastSpeechActivity = Date()
+                    if self.state == "listening" {
+                        self.state = "user_speaking"
+                    }
+                    if result.isFinal {
+                        self.finalTranscript = text
+                        self.utteranceReady = true
+                        self.teardownAudioLocked()
+                        self.state = "paused"
+                    }
+                }
+            }
+            if let error = error {
+                // Ignore cancellation errors triggered during normal pause/stop
+                let nsErr = error as NSError
+                if self.state == "listening" || self.state == "user_speaking" {
+                    if !self.partialTranscript.isEmpty {
+                        self.finalTranscript = self.partialTranscript
+                        self.utteranceReady = true
+                        self.teardownAudioLocked()
+                        self.state = "paused"
+                    } else if nsErr.code != 216 && nsErr.code != 203 && nsErr.code != 1110 {
+                        self.lastError = error.localizedDescription
+                    }
+                }
+            }
+        }
+
+        return ["ok": true, "state": "listening"]
+    }
+
+    private func processAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+        guard let channelData = buffer.floatChannelData?[0] else { return }
+        let frameCount = Int(buffer.frameLength)
+        if frameCount <= 0 { return }
+
+        var sumSq: Float = 0
+        let bandCount = 16
+        let framesPerBand = max(1, frameCount / bandCount)
+        var bands = Array(repeating: 0.08, count: bandCount)
+
+        for b in 0..<bandCount {
+            let start = b * framesPerBand
+            let end = min(frameCount, start + framesPerBand)
+            var bSum: Float = 0
+            for i in start..<end {
+                let s = channelData[i]
+                bSum += s * s
+                sumSq += s * s
+            }
+            let bRms = sqrt(bSum / Float(max(1, end - start)))
+            bands[b] = min(1.0, max(0.08, Double(bRms) * 7.5))
+        }
+
+        let rms = sqrt(sumSq / Float(frameCount))
+        let normalized = min(1.0, max(0.0, Double(rms) * 7.2))
+
+        lock.lock()
+        audioLevel = audioLevel * 0.45 + normalized * 0.55
+        for b in 0..<bandCount {
+            waveform[b] = waveform[b] * 0.45 + bands[b] * 0.55
+        }
+        if normalized > 0.06 {
+            lastSpeechActivity = Date()
+            if state == "listening" {
+                state = "user_speaking"
+            }
+        }
+        lock.unlock()
+    }
+
+    func pauseListening() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        teardownAudioLocked()
+        if state == "listening" || state == "user_speaking" {
+            state = "paused"
+        }
+        audioLevel = 0.0
+        waveform = Array(repeating: 0.08, count: 16)
+        return ["ok": true, "state": state]
+    }
+
+    func stopSession() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        teardownAudioLocked()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        state = "idle"
+        audioLevel = 0.0
+        waveform = Array(repeating: 0.08, count: 16)
+        partialTranscript = ""
+        finalTranscript = ""
+        utteranceReady = false
+        speechFinished = false
+        lastError = nil
+        return ["ok": true, "state": "idle"]
+    }
+
+    func speakText(_ rawText: String, localeId: String) -> [String: Any] {
+        let cleaned = sanitizeForSpeech(rawText)
+        guard !cleaned.isEmpty else {
+            return ["ok": false, "error": "Empty speech text"]
+        }
+
+        lock.lock()
+        teardownAudioLocked()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        speechFinished = false
+        state = "speaking"
+        speakTick = 0.0
+        lock.unlock()
+
+        let utterance = AVSpeechUtterance(string: cleaned)
+        let preferredLocale = localeId.isEmpty ? activeLocale : localeId
+        if let voice = AVSpeechSynthesisVoice(language: preferredLocale)
+            ?? AVSpeechSynthesisVoice(language: "id-ID")
+            ?? AVSpeechSynthesisVoice(language: "en-US") {
+            utterance.voice = voice
+        }
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.03
+        utterance.pitchMultiplier = 1.0
+        synthesizer.speak(utterance)
+
+        return ["ok": true, "state": "speaking"]
+    }
+
+    func stopSpeaking() -> [String: Any] {
+        lock.lock()
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        if state == "speaking" {
+            state = "paused"
+            speechFinished = true
+        }
+        lock.unlock()
+        return ["ok": true]
+    }
+
+    func pollState() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        // Auto-finalize utterance after 1.35s of silence once user has spoken words
+        if (state == "listening" || state == "user_speaking")
+            && !partialTranscript.isEmpty
+            && lastSpeechActivity != Date.distantPast
+            && Date().timeIntervalSince(lastSpeechActivity) >= 1.35 {
+            finalTranscript = partialTranscript
+            utteranceReady = true
+            teardownAudioLocked()
+            state = "paused"
+        }
+
+        // Gentle organic waveform motion while AVSpeechSynthesizer is speaking
+        if state == "speaking" && synthesizer.isSpeaking {
+            speakTick += 0.35
+            var bars: [Double] = []
+            for i in 0..<16 {
+                let wave = abs(sin(speakTick + Double(i) * 0.52) * cos(speakTick * 0.65 - Double(i) * 0.25))
+                bars.append(min(0.95, max(0.14, 0.22 + wave * 0.68)))
+            }
+            waveform = bars
+            audioLevel = 0.38 + abs(sin(speakTick)) * 0.35
+        }
+
+        let readyNow = utteranceReady
+        let finalNow = finalTranscript
+        if utteranceReady {
+            utteranceReady = false
+        }
+
+        let finishedNow = speechFinished
+        if speechFinished {
+            speechFinished = false
+        }
+
+        return [
+            "ok": true,
+            "state": state,
+            "audio_level": audioLevel,
+            "waveform": waveform,
+            "partial_transcript": partialTranscript,
+            "final_transcript": finalNow,
+            "utterance_ready": readyNow,
+            "is_speaking": synthesizer.isSpeaking,
+            "speech_finished": finishedNow,
+            "error": lastError as Any
+        ]
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        lock.lock()
+        if state == "speaking" {
+            state = "paused"
+        }
+        audioLevel = 0.0
+        waveform = Array(repeating: 0.08, count: 16)
+        speechFinished = true
+        lock.unlock()
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        lock.lock()
+        if state == "speaking" {
+            state = "paused"
+        }
+        audioLevel = 0.0
+        waveform = Array(repeating: 0.08, count: 16)
+        speechFinished = true
+        lock.unlock()
+    }
+
+    private func sanitizeForSpeech(_ raw: String) -> String {
+        var s = raw
+        // Strip fenced code blocks so TTS does not read raw code syntax aloud
+        if let regex = try? NSRegularExpression(pattern: "```[\\s\\S]*?```", options: []) {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+        }
+        // Convert markdown links [label](url) -> label
+        if let regex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^\\)]+\\)", options: []) {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        }
+        for token in ["**", "__", "##", "#", "`", "*", "> "] {
+            s = s.replacingOccurrences(of: token, with: "")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+@_cdecl("aera_voice_permissions_status")
+public func aera_voice_permissions_status() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.permissionsStatus())
+}
+
+@_cdecl("aera_voice_request_permissions")
+public func aera_voice_request_permissions() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.requestPermissions())
+}
+
+@_cdecl("aera_voice_start_listening")
+public func aera_voice_start_listening(_ localePtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    let locale = localePtr.map { String(cString: $0) } ?? "id-ID"
+    return makeCString(AeraVoiceEngine.shared.startListening(localeId: locale))
+}
+
+@_cdecl("aera_voice_pause_listening")
+public func aera_voice_pause_listening() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.pauseListening())
+}
+
+@_cdecl("aera_voice_stop_session")
+public func aera_voice_stop_session() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.stopSession())
+}
+
+@_cdecl("aera_voice_poll_state")
+public func aera_voice_poll_state() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.pollState())
+}
+
+@_cdecl("aera_voice_speak_text")
+public func aera_voice_speak_text(_ payloadPtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let raw = payloadPtr.map({ String(cString: $0) }),
+          let data = raw.data(using: .utf8),
+          let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let text = dict["text"] as? String else {
+        return makeCString(["ok": false, "error": "Missing text"])
+    }
+    let locale = (dict["locale"] as? String) ?? "id-ID"
+    return makeCString(AeraVoiceEngine.shared.speakText(text, localeId: locale))
+}
+
+@_cdecl("aera_voice_stop_speaking")
+public func aera_voice_stop_speaking() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.stopSpeaking())
 }

@@ -73,7 +73,7 @@ const pageInfo: Record<Page, { title: string; description: string }> = {
     description: "A space to think, explore, and get things done.",
   },
   tasks: {
-    title: "Tasks",
+    title: "Tasks and Notes",
     description: "Keep track of what needs to get done.",
   },
   scheduling: {
@@ -209,12 +209,25 @@ useEffect(() => {
       handleConversationUpdate
   );
 
+  let unlistenOpenConv: (() => void) | null = null;
+  void listen<string>("aera:open-conversation", (event) => {
+    const convId = event.payload;
+    if (convId) {
+      setActivePage("chat");
+      setActiveConversationId(convId);
+      void loadConversations(false);
+    }
+  }).then((fn) => {
+    unlistenOpenConv = fn;
+  });
+
   // Hapus listener ketika komponen dilepas
   return () => {
       window.removeEventListener(
           "conversation-updated",
           handleConversationUpdate
       );
+      unlistenOpenConv?.();
   };
 }, []);
 

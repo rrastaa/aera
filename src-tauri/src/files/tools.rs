@@ -260,6 +260,21 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "run_pptx_python",
+            description: "Generate a custom, visually rich PowerPoint (.pptx) presentation by writing and executing a Python 3 script using `python-pptx` (and optional `PIL`/`Pillow`) inside an isolated sandbox — ideal for flowcharts, diagrams with arrows, timelines, KPI cards, infographics, and custom slide layouts matching a PDF reference.",
+            risk_level: ToolRiskLevel::LowRiskMutation,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["title", "python_code"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "python_code": { "type": "string", "description": "Complete Python 3 script using `python-pptx` (and optional `PIL`). Must call `prs.save(OUTPUT_PATH)` using the pre-defined `OUTPUT_PATH` variable." },
+                    "asset_file_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional AERA file_ids (images or uploaded .pptx templates) staged into the sandbox and exposed via pre-defined dict `ASSETS[file_id]`." }
+                }
+            }),
+        },
+        ToolDefinition {
             name: "export_pdf",
             description: "Export AI-structured report, summary, or document content directly as a formatted multi-page PDF file.",
             risk_level: ToolRiskLevel::LowRiskMutation,
@@ -1008,6 +1023,46 @@ pub fn execute_file_tool(
                 Err(e) => (err_result(name, ToolRiskLevel::LowRiskMutation, &e), None),
             }
         }
+        "run_pptx_python" => {
+            let spec: crate::files::python_pptx::PythonPptxSpec =
+                match serde_json::from_value(call.arguments.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return (
+                            err_result(
+                                name,
+                                ToolRiskLevel::LowRiskMutation,
+                                &format!("Invalid run_pptx_python arguments: {e}"),
+                            ),
+                            None,
+                        );
+                    }
+                };
+            match crate::files::python_pptx::generate_presentation_with_python(
+                db,
+                app_data_dir,
+                &spec,
+                ctx.conversation_id.as_deref(),
+                ctx.message_id.as_deref(),
+                ctx.model_used.as_deref(),
+                ctx.provider_used.as_deref(),
+            ) {
+                Ok(outcome) => (
+                    ok_result(
+                        name,
+                        ToolRiskLevel::LowRiskMutation,
+                        format!(
+                            "Generated '{}' ({})",
+                            outcome.file.display_name, outcome.validation_summary
+                        ),
+                        serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                        vec!["files".to_string()],
+                    ),
+                    Some(outcome.file),
+                ),
+                Err(e) => (err_result(name, ToolRiskLevel::LowRiskMutation, &e), None),
+            }
+        }
         "list_generated_files" => {
             let conv_id = call
                 .arguments
@@ -1207,12 +1262,15 @@ pub fn build_file_workspace_system_prompt(
          - export_pdf: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"summary.pdf\", \"sections\": [...]}}\n\
          - create_spreadsheet: {{\"title\": \"...\", \"filename\": \"data.xlsx\", \"format\": \"xlsx|csv\", \"sheets\": [{{\"name\": \"Summary\", \"headers\": [...], \"rows\": [[...]]}}]}}\n\
          - create_presentation: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"deck.pptx\", \"theme\": \"white|dark|minimal|corporate|warm\", \"background_color\": \"#FFFFFF\", \"title_color\": \"#0F172A\", \"text_color\": \"#334155\", \"accent_color\": \"#2563EB\", \"font_family\": \"Calibri\", \"template_file_id\": \"optional-uploaded-pptx-id\", \"background_image_file_id\": \"optional-bg-image-id\", \"slides\": [{{\"title\": \"...\", \"subtitle\": \"...\", \"layout\": \"cover|title_and_bullets|two_column|section_header|image_right|image_left|full_image\", \"source_template_slide\": 1, \"slot_texts\": [\"optional explicit text per template slot\"], \"bullets\": [\"...\"], \"second_column_bullets\": [\"...\"], \"image_file_id\": \"optional-image-id\", \"image_caption\": \"...\", \"table\": {{\"headers\": [...], \"rows\": [[...]]}}, \"notes\": \"...\"}}]}}\n\
+         - run_pptx_python: {{\"title\": \"...\", \"filename\": \"custom-deck.pptx\", \"asset_file_ids\": [\"optional-image-or-pptx-file-id\"], \"python_code\": \"from pptx import Presentation\\nfrom pptx.util import Inches, Pt\\n...\\nprs.save(OUTPUT_PATH)\"}}\n\
          - generate_image: {{\"prompt\": \"detailed visual prompt in English\", \"aspect_ratio\": \"1:1|16:9|9:16|4:3|3:4\", \"style\": \"optional style\", \"filename\": \"image.png\"}}\n\
          - list_generated_files: {{}}\n\n\
          PDF VISUALS & POWERPOINT STYLING CAPABILITIES:\n\
          1. PDF Color, Font & Visual Perception: Attached PDFs automatically include rendered visual page previews AND deterministic `[PDF Visual, Color & Typography Metadata]` (dominant page background hex such as `#FFFFFF`, accent/foreground hex colors, embedded font names, and embedded image count). You can also call `inspect_pdf_visuals` on any attached PDF to get per-page hex palettes, font families, and extract embedded illustrations (`extract_images: true`) or rendered page snapshots (`render_pages_as_images: true`) as reusable image `file_id`s.\n\
-         2. Full PowerPoint Styling & Templates: `create_presentation` defaults to a clean white background (`#FFFFFF`) and natively supports any custom hex `background_color` (including guaranteed pure white `#FFFFFF`), `title_color`, `text_color`, `accent_color`, custom `font_family`, slide `layout` variants, native OOXML tables, embedding extracted or AI-generated illustrations (`image_file_id` / `background_image_file_id`), and cloning an uploaded `.pptx` master template (`template_file_id`).\n\
-         3. Matching a Reference PDF or PPTX Template (Slide-Level Shape Cloning): When the user uploads a `.pptx` template and asks to match its shapes/design, call `inspect_pptx_template` to see each template slide's decorative shapes and text slots, then pass `template_file_id` + per-slide `source_template_slide` (and optional `slot_texts` for multi-card slides) into `create_presentation`. AERA clones 100% of the template slide's original shapes, vector groups, custom geometry, cards, and media intact while replacing text slots with matching font/color styles — and automatically repeats content template slides when the new deck has more slides than the template. For PDF references, inspect visual metadata / call `inspect_pdf_visuals` and pass matched `background_color`, `accent_color`, `font_family`, and extracted/generated `image_file_id`s. NEVER claim that AERA cannot control PPT background color, fonts, shapes, or illustrations, or that PDF reading lacks color/visual information.\n\n\
+         2. Full PowerPoint Styling & Templates (`create_presentation` vs `run_pptx_python`): \n\
+            - Prefer `run_pptx_python` whenever the user wants visually rich, custom-designed slides (flowcharts/diagrams with arrows, timelines, KPI cards, multi-box infographics, custom vector shapes, or faithfully recreating a reference PDF's visual design & layout). In `run_pptx_python`, `OUTPUT_PATH` (string) and `ASSETS` (dict mapping each `asset_file_ids` entry to its local path) are pre-defined; always set widescreen 16:9 (`prs.slide_width = Inches(13.333); prs.slide_height = Inches(7.5)`), use blank layout (`prs.slide_layouts[6]`), ensure crisp typography with zero overlapping text, and call `prs.save(OUTPUT_PATH)`. If a script fails, AERA returns the Python traceback so you can fix and retry automatically.\n\
+            - Prefer `create_presentation` for fast structured decks (defaults to clean white `#FFFFFF` with full custom hex colors, `font_family`, layouts, native tables, and embedded images) OR when cloning an uploaded `.pptx` template via `template_file_id` + `source_template_slide`.\n\
+         3. Matching a Reference PDF or PPTX Template: When the user uploads a `.pptx` template and asks to match its shapes/design, call `inspect_pptx_template` to see each template slide's decorative shapes and text slots, then pass `template_file_id` + per-slide `source_template_slide` (and optional `slot_texts` for multi-card slides) into `create_presentation` (or open `ASSETS[tpl_id]` with `Presentation(ASSETS[tpl_id])` in `run_pptx_python`). For PDF references, inspect visual metadata / call `inspect_pdf_visuals` and recreate the matched palette, typography, diagrams, and extracted/generated illustrations cleanly. NEVER claim that AERA cannot control PPT background color, fonts, shapes, diagrams, or illustrations, or that PDF reading lacks color/visual information.\n\n\
          When generating a file or image (e.g. a presentation, Word doc, PDF, Excel workbook, or AI image/illustration), plan rich, complete content or visual prompt and emit the <aera_tool_call> block together with a concise explanation for the user."
     ))
 }

@@ -350,6 +350,22 @@
   animation: aera-sparkle-glow 1.8s ease-in-out infinite;
 }
 
+@keyframes aera-floating-pop-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.aera-floating-enter {
+  will-change: transform, opacity;
+  animation: aera-floating-pop-in 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .aera-shimmer-text {
     animation: none;
@@ -361,7 +377,8 @@
   }
 
   .aera-phase-enter,
-  .aera-sparkle-pulse {
+  .aera-sparkle-pulse,
+  .aera-floating-enter {
     animation: none;
   }
 }

@@ -10,5 +10,9 @@
     <string>AERA accesses your Apple Reminders only when you optionally connect Apple Reminders to import or synchronize tasks.</string>
     <key>NSRemindersUsageDescription</key>
     <string>AERA accesses your Apple Reminders only when you optionally connect Apple Reminders to import or synchronize tasks.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>AERA uses your microphone only while an active Floating Bar Voice session is listening.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>AERA uses Apple Speech Recognition to transcribe your voice during an active Voice Mode session.</string>
 </dict>
 </plist>

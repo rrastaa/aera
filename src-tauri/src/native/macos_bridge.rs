@@ -73,6 +73,26 @@ mod ffi {
         fn aera_ek_start_change_observer() -> bool;
         fn aera_ek_change_generation() -> u64;
         fn aera_pdf_inspect_and_render(payload: *const c_char) -> *mut c_char;
+        fn aera_configure_floating_window(ns_window_ptr: *mut std::ffi::c_void) -> bool;
+        fn aera_show_floating_window(
+            ns_window_ptr: *mut std::ffi::c_void,
+            anchor: *const c_char,
+            width: f64,
+            height: f64,
+            should_focus: bool,
+        ) -> bool;
+        fn aera_hide_floating_window() -> bool;
+        fn aera_floating_panel_blur_generation() -> u64;
+        fn aera_floating_panel_escape_generation() -> u64;
+        fn aera_start_floating_window_drag() -> bool;
+        fn aera_voice_permissions_status() -> *mut c_char;
+        fn aera_voice_request_permissions() -> *mut c_char;
+        fn aera_voice_start_listening(locale: *const c_char) -> *mut c_char;
+        fn aera_voice_pause_listening() -> *mut c_char;
+        fn aera_voice_stop_session() -> *mut c_char;
+        fn aera_voice_poll_state() -> *mut c_char;
+        fn aera_voice_speak_text(payload: *const c_char) -> *mut c_char;
+        fn aera_voice_stop_speaking() -> *mut c_char;
     }
 
     pub fn pdf_inspect_and_render(payload: &str) -> Result<serde_json::Value, String> {
@@ -158,6 +178,65 @@ mod ffi {
     }
     pub fn un_cancel_notification(id: &str) -> Result<serde_json::Value, String> {
         call_with_str(aera_un_cancel_notification, id)
+    }
+    pub fn configure_floating_window(ns_window_ptr: *mut std::ffi::c_void) -> bool {
+        unsafe { aera_configure_floating_window(ns_window_ptr) }
+    }
+    pub fn show_floating_window(
+        ns_window_ptr: *mut std::ffi::c_void,
+        anchor: &str,
+        width: f64,
+        height: f64,
+        should_focus: bool,
+    ) -> bool {
+        let Ok(c_anchor) = CString::new(anchor) else {
+            return false;
+        };
+        unsafe {
+            aera_show_floating_window(
+                ns_window_ptr,
+                c_anchor.as_ptr(),
+                width,
+                height,
+                should_focus,
+            )
+        }
+    }
+    pub fn hide_floating_window() -> bool {
+        unsafe { aera_hide_floating_window() }
+    }
+    pub fn floating_panel_blur_generation() -> u64 {
+        unsafe { aera_floating_panel_blur_generation() }
+    }
+    pub fn floating_panel_escape_generation() -> u64 {
+        unsafe { aera_floating_panel_escape_generation() }
+    }
+    pub fn start_floating_window_drag() -> bool {
+        unsafe { aera_start_floating_window_drag() }
+    }
+    pub fn voice_permissions_status() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_permissions_status)
+    }
+    pub fn voice_request_permissions() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_request_permissions)
+    }
+    pub fn voice_start_listening(locale: &str) -> Result<serde_json::Value, String> {
+        call_with_str(aera_voice_start_listening, locale)
+    }
+    pub fn voice_pause_listening() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_pause_listening)
+    }
+    pub fn voice_stop_session() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_stop_session)
+    }
+    pub fn voice_poll_state() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_poll_state)
+    }
+    pub fn voice_speak_text(payload: &str) -> Result<serde_json::Value, String> {
+        call_with_str(aera_voice_speak_text, payload)
+    }
+    pub fn voice_stop_speaking() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_stop_speaking)
     }
 }
 
@@ -556,5 +635,291 @@ pub fn eventkit_change_generation() -> u64 {
     #[cfg(not(target_os = "macos"))]
     {
         0
+    }
+}
+
+pub fn configure_floating_window(ns_window_ptr: *mut std::ffi::c_void) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::configure_floating_window(ns_window_ptr)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ns_window_ptr;
+        false
+    }
+}
+
+pub fn show_floating_window(
+    ns_window_ptr: *mut std::ffi::c_void,
+    anchor: &str,
+    width: f64,
+    height: f64,
+    should_focus: bool,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::show_floating_window(ns_window_ptr, anchor, width, height, should_focus)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ns_window_ptr, anchor, width, height, should_focus);
+        false
+    }
+}
+
+pub fn hide_floating_window() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::hide_floating_window()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn floating_panel_blur_generation() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::floating_panel_blur_generation()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+pub fn floating_panel_escape_generation() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::floating_panel_escape_generation()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+pub fn start_floating_window_drag() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::start_floating_window_drag()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeVoicePermissions {
+    pub microphone: String,
+    pub speech: String,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeVoiceState {
+    pub state: String,
+    pub audio_level: f64,
+    pub waveform: Vec<f64>,
+    pub partial_transcript: String,
+    pub final_transcript: String,
+    pub utterance_ready: bool,
+    pub is_speaking: bool,
+    pub speech_finished: bool,
+    pub error: Option<String>,
+}
+
+pub fn voice_permissions_status() -> Result<NativeVoicePermissions, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_permissions_status()?;
+        Ok(NativeVoicePermissions {
+            microphone: v
+                .get("microphone")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            speech: v
+                .get("speech")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            ready: v.get("ready").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(NativeVoicePermissions {
+            microphone: "unsupported".to_string(),
+            speech: "unsupported".to_string(),
+            ready: false,
+        })
+    }
+}
+
+pub fn voice_request_permissions() -> Result<NativeVoicePermissions, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_request_permissions()?;
+        Ok(NativeVoicePermissions {
+            microphone: v
+                .get("microphone")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            speech: v
+                .get("speech")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            ready: v.get("ready").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Native Voice Mode requires macOS.".to_string())
+    }
+}
+
+pub fn voice_start_listening(locale: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_start_listening(locale)?;
+        if !v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(v
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Failed starting microphone listening")
+                .to_string());
+        }
+        Ok(v.get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("listening")
+            .to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = locale;
+        Err("Native Voice Mode requires macOS.".to_string())
+    }
+}
+
+pub fn voice_pause_listening() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_pause_listening()?;
+        Ok(v.get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("paused")
+            .to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("paused".to_string())
+    }
+}
+
+pub fn voice_stop_session() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ffi::voice_stop_session()?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+pub fn voice_poll_state() -> Result<NativeVoiceState, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_poll_state()?;
+        Ok(NativeVoiceState {
+            state: v
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_string(),
+            audio_level: v.get("audio_level").and_then(Value::as_f64).unwrap_or(0.0),
+            waveform: v
+                .get("waveform")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_else(|| vec![0.08; 16]),
+            partial_transcript: v
+                .get("partial_transcript")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            final_transcript: v
+                .get("final_transcript")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            utterance_ready: v
+                .get("utterance_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            is_speaking: v
+                .get("is_speaking")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            speech_finished: v
+                .get("speech_finished")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            error: v.get("error").and_then(Value::as_str).map(str::to_string),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(NativeVoiceState {
+            state: "idle".to_string(),
+            audio_level: 0.0,
+            waveform: vec![0.08; 16],
+            partial_transcript: String::new(),
+            final_transcript: String::new(),
+            utterance_ready: false,
+            is_speaking: false,
+            speech_finished: false,
+            error: None,
+        })
+    }
+}
+
+pub fn voice_speak_text(text: &str, locale: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let payload = serde_json::json!({ "text": text, "locale": locale }).to_string();
+        let v = ffi::voice_speak_text(&payload)?;
+        if !v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(v
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Failed speaking text")
+                .to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text, locale);
+        Ok(())
+    }
+}
+
+pub fn voice_stop_speaking() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ffi::voice_stop_speaking()?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
     }
 }

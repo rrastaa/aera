@@ -46,5 +46,20 @@ fn compile_swift_bridge() {
     println!("cargo:rustc-link-lib=framework=PDFKit");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=AVFoundation");
+    println!("cargo:rustc-link-lib=framework=Speech");
     println!("cargo:rustc-link-lib=framework=Foundation");
+
+    // In `tauri dev` (debug profile), embed Info.plist directly into the Mach-O binary so macOS TCC
+    // sees NSMicrophoneUsageDescription & NSSpeechRecognitionUsageDescription without SIGABRT crash.
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        let info_plist = manifest_dir.join("Info.plist");
+        if info_plist.exists() {
+            println!("cargo:rerun-if-changed={}", info_plist.display());
+            println!(
+                "cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+                info_plist.display()
+            );
+        }
+    }
 }

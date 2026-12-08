@@ -113,6 +113,7 @@ interface ChatMessage {
   isError?: boolean;
   thinkingPrompt?: string;
   thinkingMode?: AIResponseMode;
+  liveStatus?: string | null;
 }
 
 interface PendingAttachmentItem {
@@ -715,6 +716,14 @@ export default function Chat({
             ensureRevealLoop();
           },
           attachmentFileIds,
+          (status) => {
+            if (activeConversationRef.current !== targetConversationId) return;
+            setMessages((previous) =>
+              previous.map((msg) =>
+                msg.id === placeholderId ? { ...msg, liveStatus: status } : msg,
+              ),
+            );
+          },
         );
       } catch (streamError) {
         const errText = String(streamError);
@@ -743,8 +752,12 @@ export default function Chat({
 
       if (activeConversationRef.current !== targetConversationId) return;
 
-      const cleanFinalContent = stripToolCallTags(response.content);
+      const rawCleanFinal = stripToolCallTags(response.content);
       const cleanAccumulated = stripToolCallTags(accumulatedContent);
+      const cleanFinalContent =
+        rawCleanFinal ||
+        cleanAccumulated ||
+        "Maaf, model tidak mengembalikan teks jawaban untuk pesan ini. Coba ulangi atau ganti ke mode Conversation/Deep.";
       // Jika AI menjalankan tool (mis. web_search / generate_image), hasil akhir menggantikan teks sementara
       if (cleanFinalContent && cleanFinalContent !== cleanAccumulated) {
         accumulatedContent = cleanFinalContent;
@@ -1511,6 +1524,10 @@ export default function Chat({
                 message.role === "assistant" &&
                 Boolean(message.isStreaming) &&
                 !message.content;
+              const isActivelyWorking =
+                message.role === "assistant" &&
+                Boolean(message.isStreaming) &&
+                Boolean(message.liveStatus);
 
               return (
                 <div
@@ -1522,7 +1539,9 @@ export default function Chat({
                   {!isUser && (
                     <div
                       className={`grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[10px] bg-[rgba(100,143,255,0.13)] text-[#a9c0ff] ${
-                        isThinkingPlaceholder ? "aera-sparkle-pulse" : ""
+                        isThinkingPlaceholder || isActivelyWorking
+                          ? "aera-sparkle-pulse"
+                          : ""
                       }`}
                       aria-hidden="true"
                     >
@@ -1600,26 +1619,37 @@ export default function Chat({
                       <ThinkingStatus
                         promptText={message.thinkingPrompt ?? ""}
                         mode={message.thinkingMode ?? mode}
+                        liveStatus={message.liveStatus}
                       />
                     ) : (
-                      <div
-                        className={`max-w-full min-w-0 rounded-[14px] border px-[15px] py-3 text-[13px] leading-[1.7] [overflow-wrap:anywhere] ${
-                          message.isError
-                            ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
-                            : isUser
-                              ? "border-[rgba(114,152,255,0.2)] bg-[rgba(83,124,220,0.16)] whitespace-pre-wrap text-[#e8edf8]"
-                              : "border-[#26334d] bg-[#121a2b] text-[#e8edf8]"
-                        }`}
-                      >
-                        {message.role === "assistant" ? (
-                          <MarkdownMessage
-                            content={stripToolCallTags(message.content)}
-                            onSelectOptions={handleSelectOptions}
+                      <>
+                        <div
+                          className={`max-w-full min-w-0 rounded-[14px] border px-[15px] py-3 text-[13px] leading-[1.7] [overflow-wrap:anywhere] ${
+                            message.isError
+                              ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
+                              : isUser
+                                ? "border-[rgba(114,152,255,0.2)] bg-[rgba(83,124,220,0.16)] whitespace-pre-wrap text-[#e8edf8]"
+                                : "border-[#26334d] bg-[#121a2b] text-[#e8edf8]"
+                          }`}
+                        >
+                          {message.role === "assistant" ? (
+                            <MarkdownMessage
+                              content={stripToolCallTags(message.content)}
+                              onSelectOptions={handleSelectOptions}
+                            />
+                          ) : (
+                            message.content
+                          )}
+                        </div>
+                        {isActivelyWorking && (
+                          <ThinkingStatus
+                            promptText={message.thinkingPrompt ?? ""}
+                            mode={message.thinkingMode ?? mode}
+                            liveStatus={message.liveStatus}
+                            compact
                           />
-                        ) : (
-                          message.content
                         )}
-                      </div>
+                      </>
                     )}
 
                     {/* Attached file cards (user messages) */}

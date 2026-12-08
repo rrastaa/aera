@@ -4,6 +4,8 @@ import type { AIResponseMode } from "../services/ai";
 interface ThinkingStatusProps {
   promptText: string;
   mode: AIResponseMode;
+  liveStatus?: string | null;
+  compact?: boolean;
 }
 
 // Menentukan urutan fase berpikir kontekstual berdasarkan isi prompt dan mode respons aktif
@@ -67,6 +69,8 @@ function resolveThinkingPhases(
 export default function ThinkingStatus({
   promptText,
   mode,
+  liveStatus,
+  compact = false,
 }: ThinkingStatusProps) {
   const phases = useMemo(
     () => resolveThinkingPhases(promptText, mode),
@@ -76,7 +80,7 @@ export default function ThinkingStatus({
 
   useEffect(() => {
     setPhaseIndex(0);
-    if (phases.length <= 1) return;
+    if (liveStatus || phases.length <= 1) return;
 
     const intervalMs = mode === "quick" ? 1200 : mode === "deep" ? 1850 : 1550;
     const timer = window.setInterval(() => {
@@ -86,20 +90,27 @@ export default function ThinkingStatus({
     }, intervalMs);
 
     return () => window.clearInterval(timer);
-  }, [phases, mode]);
+  }, [phases, mode, liveStatus]);
 
-  const currentPhase = phases[phaseIndex] ?? phases[0];
+  const currentPhase = liveStatus?.trim() || phases[phaseIndex] || phases[0];
+  const label = currentPhase.endsWith("...") ? currentPhase : `${currentPhase}...`;
 
   return (
     <div
-      className="relative z-10 flex min-h-[30px] items-center select-none"
+      className={`relative z-10 flex items-center select-none ${
+        compact ? "min-h-[22px] pt-1 pl-0.5" : "min-h-[30px]"
+      }`}
       role="status"
       aria-live="polite"
-      aria-label={`${currentPhase}...`}
+      aria-label={label}
     >
-      <span key={currentPhase} className="aera-phase-enter">
-        <span className="aera-shimmer-text text-[13px] font-medium tracking-[0.01em]">
-          {currentPhase}...
+      <span key={label} className="aera-phase-enter">
+        <span
+          className={`aera-shimmer-text font-medium tracking-[0.01em] ${
+            compact ? "text-[12px]" : "text-[13px]"
+          }`}
+        >
+          {label}
         </span>
       </span>
     </div>

@@ -154,6 +154,7 @@ export default function TasksPage() {
     "tasks",
     (v): v is TasksPageTab => v === "tasks" || v === "notes",
   );
+  const [isNoteEditorOpen, setIsNoteEditorOpen] = useState(false);
   const [notesCount, setNotesCount] = useState<number>(0);
   const [view, setView] = usePersistentState<SmartView>(
     "tasks:view",
@@ -508,7 +509,8 @@ export default function TasksPage() {
 
   return (
     <div className="flex max-w-[1040px] flex-col gap-4 [[data-fullscreen=true]_&]:max-w-none">
-      {/* Top-Level Segmented Switch: Tasks | Notes */}
+      {/* Top-Level Segmented Switch: Tasks | Notes (hidden when Apple Notes-style full-page editor is open) */}
+      {!(activeTab === "notes" && isNoteEditorOpen) && (
       <div className="flex items-center justify-between gap-3">
         <div
           role="tablist"
@@ -519,7 +521,10 @@ export default function TasksPage() {
             type="button"
             role="tab"
             aria-selected={activeTab === "tasks"}
-            onClick={() => setActiveTab("tasks")}
+            onClick={() => {
+              setIsNoteEditorOpen(false);
+              setActiveTab("tasks");
+            }}
             className={`inline-flex cursor-pointer items-center gap-2 rounded-[9px] px-3.5 py-1.5 text-[12px] font-semibold transition-all duration-150 ${
               activeTab === "tasks"
                 ? "border border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#edf2fa] shadow-sm"
@@ -552,10 +557,12 @@ export default function TasksPage() {
           </button>
         </div>
       </div>
+      )}
 
       {activeTab === "notes" ? (
         <NotesTab
           projects={projects}
+          onEditorOpenChange={setIsNoteEditorOpen}
           onNoteConvertedToTask={() => {
             void loadData();
           }}

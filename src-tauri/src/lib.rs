@@ -327,6 +327,184 @@ fn set_window_zoom(zoom: f64, app: tauri::AppHandle) -> Result<f64, String> {
     Ok(clamped)
 }
 
+// --- Floating Bar (Text Mode Option+A, Voice Mode Option+Cmd+A, Minimized Mini Widget) ---
+
+#[cfg(not(target_os = "macos"))]
+fn position_floating_bar_window(win: &tauri::WebviewWindow, anchor: &str, width: f64, height: f64) {
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+
+    let (mon_x, mon_y, mon_w, mon_h) = if let Some(m) = monitor {
+        let sf = m.scale_factor();
+        let pos = m.position().to_logical::<f64>(sf);
+        let size = m.size().to_logical::<f64>(sf);
+        (pos.x, pos.y, size.width, size.height)
+    } else {
+        (0.0, 0.0, 1440.0, 900.0)
+    };
+
+    let w = width.clamp(280.0, (mon_w - 40.0).max(320.0));
+    let h = height.clamp(76.0, (mon_h - 110.0).max(200.0));
+
+    let (x, y) = if anchor == "minimized" {
+        let right_margin = 20.0;
+        let bottom_margin = 24.0;
+        (
+            mon_x + mon_w - w - right_margin,
+            mon_y + mon_h - h - bottom_margin,
+        )
+    } else {
+        // Bottom-Center Dock Style (tepat di atas macOS Dock, tumbuh ke atas)
+        let bottom_margin = 78.0;
+        (mon_x + (mon_w - w) / 2.0, mon_y + mon_h - h - bottom_margin)
+    };
+
+    let _ = win.set_size(LogicalSize::new(w, h));
+    let _ = win.set_position(LogicalPosition::new(x, y));
+}
+
+fn trigger_floating_bar(app: &tauri::AppHandle, mode: &str) {
+    let Some(win) = app.get_webview_window("floating-bar") else {
+        return;
+    };
+
+    let (w, h) = if mode == "voice" {
+        (420.0, 320.0)
+    } else {
+        (640.0, 136.0)
+    };
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        let _ = native::macos_bridge::show_floating_window(ns_win, mode, w, h, true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        position_floating_bar_window(&win, mode, w, h);
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let _ = win.emit(
+        "aera:floating-bar-activate",
+        serde_json::json!({ "mode": mode }),
+    );
+}
+
+#[tauri::command]
+fn floating_bar_set_layout(
+    mode: String,
+    width: f64,
+    height: f64,
+    focus: bool,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("floating-bar") else {
+        return Err("Floating Bar window not initialized.".to_string());
+    };
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        let _ = native::macos_bridge::show_floating_window(ns_win, &mode, width, height, focus);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        position_floating_bar_window(&win, &mode, width, height);
+        if !win.is_visible().unwrap_or(false) {
+            let _ = win.show();
+        }
+        if focus {
+            let _ = win.set_focus();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn floating_bar_hide(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = native::macos_bridge::hide_floating_window();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(win) = app.get_webview_window("floating-bar") {
+        let _ = win.hide();
+    }
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn floating_bar_start_drag(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = native::macos_bridge::start_floating_window_drag();
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(win) = app.get_webview_window("floating-bar") {
+        let _ = win.start_dragging();
+    }
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+fn floating_bar_open_in_main(conversation_id: String, app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_focus();
+        let _ = main_win.emit("aera:open-conversation", conversation_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn voice_get_permissions() -> Result<native::macos_bridge::NativeVoicePermissions, String> {
+    native::macos_bridge::voice_permissions_status()
+}
+
+#[tauri::command]
+async fn voice_request_permissions() -> Result<native::macos_bridge::NativeVoicePermissions, String>
+{
+    tauri::async_runtime::spawn_blocking(native::macos_bridge::voice_request_permissions)
+        .await
+        .map_err(|e| format!("Voice permission task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn voice_start_listening(locale: Option<String>) -> Result<String, String> {
+    let loc = locale.unwrap_or_else(|| "id-ID".to_string());
+    tauri::async_runtime::spawn_blocking(move || native::macos_bridge::voice_start_listening(&loc))
+        .await
+        .map_err(|e| format!("Voice start task failed: {e}"))?
+}
+
+#[tauri::command]
+fn voice_pause_listening() -> Result<String, String> {
+    native::macos_bridge::voice_pause_listening()
+}
+
+#[tauri::command]
+fn voice_stop_session() -> Result<(), String> {
+    native::macos_bridge::voice_stop_session()
+}
+
+#[tauri::command]
+fn voice_poll_state() -> Result<native::macos_bridge::NativeVoiceState, String> {
+    native::macos_bridge::voice_poll_state()
+}
+
+#[tauri::command]
+fn voice_speak_text(text: String, locale: Option<String>) -> Result<(), String> {
+    native::macos_bridge::voice_speak_text(&text, locale.as_deref().unwrap_or("id-ID"))
+}
+
+#[tauri::command]
+fn voice_stop_speaking() -> Result<(), String> {
+    native::macos_bridge::voice_stop_speaking()
+}
+
 // Menyelaraskan posisi, ukuran, dan visibilitas floating sidebar terhadap main window
 fn sync_sidebar_to_main(app_handle: &tauri::AppHandle) {
     let Some(main_win) = app_handle.get_webview_window("main") else {
@@ -378,6 +556,24 @@ fn sync_sidebar_to_main(app_handle: &tauri::AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let mods = shortcut.mods;
+                    if shortcut.key == Code::KeyA {
+                        if mods.contains(Modifiers::ALT) && mods.contains(Modifiers::SUPER) {
+                            trigger_floating_bar(app, "voice");
+                        } else if mods.contains(Modifiers::ALT) {
+                            trigger_floating_bar(app, "text");
+                        }
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
 
@@ -569,6 +765,67 @@ pub fn run() {
                 macos_hover::start_tracker(app.handle().clone());
             }
 
+            // Buat Floating Bar window (Text Mode Option+A, Voice Mode Option+Cmd+A, Minimized Mini Widget)
+            if let Ok(fb_win) = WebviewWindowBuilder::new(
+                app,
+                "floating-bar",
+                WebviewUrl::App("index.html?window=floating-bar".into()),
+            )
+            .title("Aera Floating Bar")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .resizable(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .accept_first_mouse(true)
+            .inner_size(640.0, 136.0)
+            .build()
+            {
+                #[cfg(target_os = "macos")]
+                if let Ok(ns_win) = fb_win.ns_window() {
+                    let _ = native::macos_bridge::configure_floating_window(ns_win);
+                }
+
+                // Pantau resign-key & Escape (cancelOperation) NSPanel agar blur auto-minimize & Esc menutup panel
+                #[cfg(target_os = "macos")]
+                {
+                    let blur_handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        let mut last_gen = native::macos_bridge::floating_panel_blur_generation();
+                        let mut last_esc = native::macos_bridge::floating_panel_escape_generation();
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(80));
+                            let cur = native::macos_bridge::floating_panel_blur_generation();
+                            if cur != last_gen {
+                                last_gen = cur;
+                                if let Some(win) = blur_handle.get_webview_window("floating-bar") {
+                                    let _ = win.emit("aera:floating-bar-blur", ());
+                                }
+                            }
+                            let cur_esc = native::macos_bridge::floating_panel_escape_generation();
+                            if cur_esc != last_esc {
+                                last_esc = cur_esc;
+                                if let Some(win) = blur_handle.get_webview_window("floating-bar") {
+                                    let _ = win.emit("aera:floating-bar-escape", ());
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+
+            // Daftarkan global shortcut: Option + A (Text Mode) & Option + Command + A (Voice Mode)
+            {
+                use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+                let text_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyA);
+                let voice_shortcut =
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyA);
+                let _ = app.global_shortcut().register(text_shortcut);
+                let _ = app.global_shortcut().register(voice_shortcut);
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -578,12 +835,21 @@ pub fn run() {
                         sync_sidebar_to_main(window.app_handle());
                     }
                     WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                        let _ = native::macos_bridge::voice_stop_session();
                         if let Some(sidebar_win) = window.app_handle().get_webview_window("sidebar")
                         {
                             let _ = sidebar_win.close();
                         }
+                        if let Some(fb_win) = window.app_handle().get_webview_window("floating-bar")
+                        {
+                            let _ = fb_win.close();
+                        }
                     }
                     _ => {}
+                }
+            } else if window.label() == "floating-bar" {
+                if let WindowEvent::Focused(false) = event {
+                    let _ = window.emit("aera:floating-bar-blur", ());
                 }
             }
         })
@@ -594,6 +860,18 @@ pub fn run() {
             get_main_window_bounds,
             set_main_window_bounds,
             set_window_zoom,
+            floating_bar_set_layout,
+            floating_bar_hide,
+            floating_bar_start_drag,
+            floating_bar_open_in_main,
+            voice_get_permissions,
+            voice_request_permissions,
+            voice_start_listening,
+            voice_pause_listening,
+            voice_stop_session,
+            voice_poll_state,
+            voice_speak_text,
+            voice_stop_speaking,
             commands::database::get_database_status,
             commands::conversation::create_conversation,
             commands::conversation::list_conversations,

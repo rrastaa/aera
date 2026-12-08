@@ -90,6 +90,7 @@ export interface AIResponse {
 
 export type StreamEvent =
   | { type: "chunk"; delta: string }
+  | { type: "status"; status: string }
   | { type: "done"; response: AIResponse }
   | { type: "error"; message: string };
 
@@ -113,12 +114,15 @@ export async function generateAIResponseStream(
   mode: AIResponseMode,
   onChunk: (delta: string) => void,
   attachmentFileIds?: string[],
+  onStatus?: (status: string) => void,
 ): Promise<AIResponse> {
   const channel = new Channel<StreamEvent>();
 
   channel.onmessage = (event) => {
     if (event.type === "chunk") {
       onChunk(event.delta);
+    } else if (event.type === "status") {
+      onStatus?.(event.status);
     }
   };
 

@@ -166,6 +166,11 @@ fn build_gemini_payload_with_attachments(
             continue;
         }
 
+        // Lewati pesan kosong dari riwayat agar tidak meracuni konteks turn Gemini (`{"role":"model","parts":[{"text":""}]}`)
+        if msg.content.trim().is_empty() {
+            continue;
+        }
+
         let gemini_role = match msg.role.as_str() {
             "assistant" | "model" => "model",
             _ => "user",

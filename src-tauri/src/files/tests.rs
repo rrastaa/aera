@@ -1337,3 +1337,60 @@ fn pdf_visual_color_font_and_image_inspection_works_end_to_end() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn python_pptx_script_validator_blocks_unsafe_imports_and_registers_tool() {
+    use crate::files::python_pptx;
+
+    // Blocks dangerous imports and calls
+    assert!(
+        python_pptx::validate_python_pptx_script("import subprocess\nprs.save(OUTPUT_PATH)")
+            .is_err()
+    );
+    assert!(
+        python_pptx::validate_python_pptx_script(
+            "from urllib import request\nprs.save(OUTPUT_PATH)"
+        )
+        .is_err()
+    );
+    assert!(
+        python_pptx::validate_python_pptx_script(
+            "import os\nos.system('rm -rf /')\nprs.save(OUTPUT_PATH)"
+        )
+        .is_err()
+    );
+    assert!(
+        python_pptx::validate_python_pptx_script("shutil.rmtree('/tmp')\nprs.save(OUTPUT_PATH)")
+            .is_err()
+    );
+    assert!(
+        python_pptx::validate_python_pptx_script("eval('1+1')\nprs.save(OUTPUT_PATH)").is_err()
+    );
+    assert!(
+        python_pptx::validate_python_pptx_script(
+            "from pptx import Presentation\nprs = Presentation()"
+        )
+        .is_err()
+    );
+
+    // Accepts clean python-pptx + Pillow presentation script
+    let valid_script = r#"
+from pptx import Presentation
+from pptx.util import Inches, Pt
+from pptx.dml.color import RGBColor
+from PIL import Image
+
+prs = Presentation()
+prs.slide_width = Inches(13.333)
+prs.slide_height = Inches(7.5)
+slide = prs.slides.add_slide(prs.slide_layouts[6])
+prs.save(OUTPUT_PATH)
+"#;
+    assert!(python_pptx::validate_python_pptx_script(valid_script).is_ok());
+
+    // Tool is registered and documented in workspace prompt
+    assert!(tools::is_file_tool_name("run_pptx_python"));
+    let prompt =
+        tools::build_file_workspace_system_prompt(&[], "buatkan ppt diagram alur").unwrap();
+    assert!(prompt.contains("run_pptx_python"));
+}

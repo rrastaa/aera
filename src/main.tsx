@@ -5,8 +5,9 @@ import ReactDOM from "react-dom/client";
 // Global AERA design system
 import "./App.css";
 
-// Main application & floating sidebar window components
+// Main application, floating sidebar & floating bar window components
 import App from "./App";
+import FloatingBarApp from "./components/FloatingBarApp";
 import SidebarWindow from "./components/SidebarWindow";
 
 // Tampilkan scrollbar hanya saat elemen sedang aktif di-scroll (hilang saat diam)
@@ -42,6 +43,12 @@ const windowKind = new URLSearchParams(window.location.search).get("window");
 // Mount React application into the root element
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {windowKind === "sidebar" ? <SidebarWindow /> : <App />}
+    {windowKind === "sidebar" ? (
+      <SidebarWindow />
+    ) : windowKind === "floating-bar" ? (
+      <FloatingBarApp />
+    ) : (
+      <App />
+    )}
   </React.StrictMode>,
 );

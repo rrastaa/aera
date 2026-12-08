@@ -450,10 +450,63 @@ fn prepare_multimodal_attachments(
     out
 }
 
+fn describe_tool_activity(tool_name: &str, arguments: &serde_json::Value) -> String {
+    match tool_name {
+        "web_search" => {
+            if let Some(q) = arguments
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let short: String = q.chars().take(42).collect();
+                format!("Searching the web for \"{short}\"")
+            } else {
+                "Searching the web".to_string()
+            }
+        }
+        "fetch_webpage" => {
+            if let Some(url) = arguments.get("url").and_then(|v| v.as_str()) {
+                let host = url
+                    .trim()
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches("www.");
+                if !host.is_empty() {
+                    return format!("Reading {host}");
+                }
+            }
+            "Reading website".to_string()
+        }
+        "inspect_pdf_visuals" => "Inspecting PDF visuals & colors".to_string(),
+        "inspect_pptx_template" => "Inspecting presentation template".to_string(),
+        "analyze_document" | "inspect_attachment" | "get_file_metadata" => {
+            "Analyzing document".to_string()
+        }
+        "search_document" => "Searching document".to_string(),
+        "compare_documents" => "Comparing documents".to_string(),
+        "inspect_spreadsheet" | "analyze_spreadsheet" => "Analyzing spreadsheet".to_string(),
+        "create_presentation" => "Creating presentation".to_string(),
+        "run_pptx_python" => "Building custom slides with Python".to_string(),
+        "create_document" | "export_pdf" => "Creating document".to_string(),
+        "create_spreadsheet" => "Creating spreadsheet".to_string(),
+        "generate_image" => "Generating image".to_string(),
+        "save_memory" | "update_memory" | "delete_memory" => "Updating memory".to_string(),
+        "list_notes" | "search_notes" | "get_note" => "Checking notes".to_string(),
+        "create_note" | "update_note" | "delete_note" | "convert_note_to_task" => {
+            "Updating notes".to_string()
+        }
+        _ => "Processing tool".to_string(),
+    }
+}
+
 /// Runs AI-directed file tools emitted in `<aera_tool_call>...</aera_tool_call>` blocks
 /// with up to `MAX_FILE_TOOL_STEPS` multi-step execution and optional follow-up synthesis.
 #[allow(clippy::too_many_arguments)]
-async fn execute_ai_file_tool_loop(
+async fn execute_ai_file_tool_loop<S>(
     database: &Database,
     app_data_dir: Option<&Path>,
     gateway: &AIGateway,
@@ -465,7 +518,11 @@ async fn execute_ai_file_tool_loop(
     base_messages: &[AIMessage],
     initial_response: AIResponse,
     initial_memory_updates: Vec<ai_memory::MemoryUpdateSummary>,
-) -> AIResponse {
+    mut on_status: S,
+) -> AIResponse
+where
+    S: FnMut(&str),
+{
     let mut response = initial_response;
     let mut generated_files: Vec<FileRecord> = Vec::new();
     let mut memory_updates: Vec<ai_memory::MemoryUpdateSummary> = initial_memory_updates;
@@ -474,6 +531,7 @@ async fn execute_ai_file_tool_loop(
     let web_enabled = web_tools::is_web_access_enabled(database);
 
     let mut step = 0usize;
+    let mut last_tool_summaries: Vec<String> = Vec::new();
     while step < file_tools::MAX_FILE_TOOL_STEPS {
         let (clean_text, calls) = file_tools::extract_tool_calls_from_response(&response.content);
         if calls.is_empty() {
@@ -491,6 +549,9 @@ async fn execute_ai_file_tool_loop(
         };
 
         for call in calls.into_iter().take(file_tools::MAX_FILE_TOOL_STEPS) {
+            let activity = describe_tool_activity(&call.tool_name, &call.arguments);
+            on_status(&activity);
+
             if crate::productivity::notes_tools::is_note_tool_name(&call.tool_name) {
                 let (res, mutated) =
                     crate::productivity::notes_tools::execute_note_tool(database, &call);
@@ -605,6 +666,49 @@ async fn execute_ai_file_tool_loop(
                 }
                 continue;
             }
+            if call.tool_name == "run_pptx_python" {
+                let venv_python = dir.join("python-pptx-venv").join("bin").join("python3");
+                if !venv_python.exists() {
+                    on_status("Setting up Python slide engine");
+                }
+                match serde_json::from_value::<crate::files::python_pptx::PythonPptxSpec>(
+                    call.arguments.clone(),
+                ) {
+                    Ok(py_spec) => {
+                        on_status("Building custom slides with Python");
+                        match crate::files::python_pptx::generate_presentation_with_python(
+                            database,
+                            dir,
+                            &py_spec,
+                            Some(conversation_id),
+                            None,
+                            Some(model_id),
+                            Some(provider_id),
+                        ) {
+                            Ok(outcome) => {
+                                tool_summaries.push(format!(
+                                    "Tool `run_pptx_python` (ok=true): Generated '{}' ({})",
+                                    outcome.file.display_name, outcome.validation_summary
+                                ));
+                                generated_files.push(outcome.file);
+                            }
+                            Err(err) => {
+                                // Feed Python traceback back to AI so it automatically self-heals and retries
+                                had_read_tool = true;
+                                tool_summaries
+                                    .push(format!("Tool `run_pptx_python` (ok=false): {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        had_read_tool = true;
+                        tool_summaries.push(format!(
+                            "Tool `run_pptx_python` (ok=false): Invalid arguments: {err}"
+                        ));
+                    }
+                }
+                continue;
+            }
             let (res, maybe_file) = file_tools::execute_file_tool(database, dir, &call, &ctx);
             if matches!(
                 res.risk_level,
@@ -622,6 +726,8 @@ async fn execute_ai_file_tool_loop(
                 res.tool_name, res.ok, res.summary, bounded_payload
             ));
         }
+
+        last_tool_summaries = tool_summaries.clone();
 
         if !had_read_tool {
             // Generation-only step finished: clean XML tags and ensure concise confirmation text
@@ -661,6 +767,7 @@ async fn execute_ai_file_tool_loop(
             ),
         });
 
+        on_status("Synthesizing answer");
         let follow_req = build_ai_request(messages.clone(), model_id.to_string());
         match gateway
             .generate_with_provider(primary_bound, follow_req)
@@ -680,10 +787,47 @@ async fn execute_ai_file_tool_loop(
         }
     }
 
-    // Strip any stray tool XML if max steps reached
+    // Strip any stray tool XML if max steps reached; NEVER return an empty assistant string
     let (final_clean, _) = file_tools::extract_tool_calls_from_response(&response.content);
-    if !final_clean.is_empty() {
-        response.content = final_clean;
+    response.content = final_clean;
+
+    if response.content.trim().is_empty() {
+        if !generated_files.is_empty() {
+            let names: Vec<&str> = generated_files
+                .iter()
+                .map(|f| f.display_name.as_str())
+                .collect();
+            response.content = format!(
+                "File sudah berhasil dibuat: **{}**. Kamu bisa preview, buka, atau simpan langsung dari kartu di bawah.",
+                names.join(", ")
+            );
+        } else if !last_tool_summaries.is_empty() {
+            // One final plain-text synthesis pass forbidding further tool calls
+            messages.push(AIMessage {
+                role: "user".to_string(),
+                content: "[FINAL RESPONSE REQUIRED — Do NOT emit any <aera_tool_call> tags. Directly explain the tool results or limitations to the user in plain text.]".to_string(),
+            });
+            on_status("Synthesizing answer");
+            let final_req = build_ai_request(messages, model_id.to_string());
+            if let Ok(final_resp) = gateway
+                .generate_with_provider(primary_bound, final_req)
+                .await
+            {
+                let (plain, _) = file_tools::extract_tool_calls_from_response(&final_resp.content);
+                if !plain.trim().is_empty() {
+                    response.content = plain;
+                }
+            }
+            if response.content.trim().is_empty() {
+                let first_line = last_tool_summaries
+                    .first()
+                    .and_then(|s| s.lines().next())
+                    .unwrap_or("Aksi tool selesai dijalankan tanpa ringkasan teks dari model.");
+                response.content = format!(
+                    "Aku sudah mencoba memproses permintaan tersebut ({first_line}), namun model tidak mengembalikan penjelasan teks. Coba tanyakan ulang dengan lebih spesifik atau gunakan mode Conversation/Deep."
+                );
+            }
+        }
     }
 
     if !generated_files.is_empty() {
@@ -886,6 +1030,7 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
                 &messages,
                 response,
                 initial_memory_updates,
+                |_| {},
             )
             .await;
             response = response.with_routing(routing_meta);
@@ -1076,6 +1221,7 @@ impl Drop for StreamRegistrationGuard<'_> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     Chunk { delta: String },
+    Status { status: String },
     Done { response: AIResponse },
     Error { message: String },
 }
@@ -1360,6 +1506,11 @@ where
                 &messages,
                 response,
                 initial_memory_updates,
+                |status| {
+                    emit_event(StreamEvent::Status {
+                        status: status.to_string(),
+                    });
+                },
             )
             .await;
             response = response.with_routing(routing_meta);
