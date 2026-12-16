@@ -72,3 +72,48 @@ pub fn list_archived_conversations(
 ) -> Result<Vec<Conversation>, String> {
     conversation::list_archived(&state.database)
 }
+
+#[tauri::command]
+pub fn lock_conversation(
+    conversation_id: String,
+    password: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::security::conversation_crypto::lock_conversation(
+        &state.database,
+        &conversation_id,
+        &password,
+    )
+}
+
+#[tauri::command]
+pub fn unlock_conversation(
+    conversation_id: String,
+    password: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::security::conversation_crypto::unlock_conversation(
+        &state.database,
+        &conversation_id,
+        &password,
+    )
+}
+
+#[tauri::command]
+pub fn relock_conversation(conversation_id: String) -> Result<(), String> {
+    crate::security::conversation_crypto::relock_conversation(&conversation_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remove_conversation_lock(
+    conversation_id: String,
+    password: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::security::conversation_crypto::remove_conversation_lock(
+        &state.database,
+        &conversation_id,
+        &password,
+    )
+}

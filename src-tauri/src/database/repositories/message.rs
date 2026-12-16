@@ -3,6 +3,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::database::Database;
+use crate::security::conversation_crypto;
 
 #[derive(Debug, Serialize)]
 pub struct Message {
@@ -30,6 +31,10 @@ pub fn create(
     model: Option<String>,
     mode: Option<String>,
 ) -> Result<Message, String> {
+    let is_locked = conversation_crypto::is_conversation_locked_in_db(database, &conversation_id)?;
+    let encrypted_content =
+        conversation_crypto::encrypt_message_content(is_locked, &conversation_id, &content)?;
+
     let mut connection = database.connection()?;
 
     let id = Uuid::new_v4().to_string();
@@ -43,7 +48,7 @@ pub fn create(
             "INSERT INTO messages (
             id, conversation_id, role, content, model, mode
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, conversation_id, role, content, model, mode],
+            params![id, conversation_id, role, encrypted_content, model, mode],
         )
         .map_err(|error| error.to_string())?;
 
@@ -56,7 +61,7 @@ pub fn create(
         )
         .map_err(|error| error.to_string())?;
 
-    let message = transaction
+    let mut message = transaction
         .query_row(
             "SELECT id, conversation_id, role, content,
                 model, mode, token_count, created_at
@@ -78,11 +83,18 @@ pub fn create(
         .map_err(|error| error.to_string())?;
 
     transaction.commit().map_err(|error| error.to_string())?;
+    message.content = content;
 
     Ok(message)
 }
 
 pub fn list(database: &Database, conversation_id: String) -> Result<Vec<Message>, String> {
+    if conversation_crypto::is_conversation_locked_in_db(database, &conversation_id)?
+        && !conversation_crypto::is_conversation_unlocked_in_ram(&conversation_id)
+    {
+        return Err("CONVERSATION_LOCKED".to_string());
+    }
+
     let connection = database.connection()?;
 
     let mut statement = connection
@@ -110,8 +122,13 @@ pub fn list(database: &Database, conversation_id: String) -> Result<Vec<Message>
         })
         .map_err(|error| error.to_string())?;
 
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+    let mut out = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    for msg in &mut out {
+        msg.content = conversation_crypto::decrypt_message_content(&conversation_id, &msg.content)?;
+    }
+    Ok(out)
 }
 
 // Memperbarui pesan user dan menghapus pesan setelahnya secara transaksional
@@ -145,10 +162,14 @@ pub fn update_and_truncate_after(
         return Err("Only user messages can be edited".to_string());
     }
 
+    let is_locked = conversation_crypto::is_conversation_locked_in_db(database, &conversation_id)?;
+    let encrypted_trimmed =
+        conversation_crypto::encrypt_message_content(is_locked, &conversation_id, trimmed)?;
+
     transaction
         .execute(
             "UPDATE messages SET content = ?1 WHERE id = ?2",
-            params![trimmed, message_id],
+            params![encrypted_trimmed, message_id],
         )
         .map_err(|error| error.to_string())?;
 
@@ -169,7 +190,7 @@ pub fn update_and_truncate_after(
         )
         .map_err(|error| error.to_string())?;
 
-    let updated = transaction
+    let mut updated = transaction
         .query_row(
             "SELECT id, conversation_id, role, content,
                     model, mode, token_count, created_at
@@ -191,6 +212,7 @@ pub fn update_and_truncate_after(
         .map_err(|error| error.to_string())?;
 
     transaction.commit().map_err(|error| error.to_string())?;
+    updated.content = trimmed.to_string();
 
     Ok(updated)
 }
@@ -220,7 +242,7 @@ pub fn prepare_regenerate(
         return Err("Only assistant messages can be regenerated".to_string());
     }
 
-    let (prompt, mode): (String, Option<String>) = transaction
+    let (raw_prompt, mode): (String, Option<String>) = transaction
         .query_row(
             "SELECT content, mode
              FROM messages
@@ -233,6 +255,8 @@ pub fn prepare_regenerate(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| "No preceding user prompt found to regenerate".to_string())?;
+
+    let prompt = conversation_crypto::decrypt_message_content(&conversation_id, &raw_prompt)?;
 
     transaction
         .execute(

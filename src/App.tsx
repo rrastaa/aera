@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CalendarSync, Cpu, Layers, Route, SlidersHorizontal } from "lucide-react";
+import { CalendarSync, Cpu, Image as ImageIcon, Layers, Mic, Route, SlidersHorizontal } from "lucide-react";
 
 import type { Page } from "./components/Sidebar";
 
@@ -18,6 +18,10 @@ import PreferencesSettings from "./components/PreferencesSettings";
 
 import ProductivitySyncSettings from "./components/ProductivitySyncSettings";
 
+import FloatingVoiceSettings from "./components/FloatingVoiceSettings";
+
+import ImageGenerationSettings from "./components/ImageGenerationSettings";
+
 import SettingsSectionCard from "./components/SettingsSectionCard";
 
 import MemoryPage from "./components/MemoryPage";
@@ -29,6 +33,8 @@ import InsightsPage from "./components/InsightsPage";
 import ConfirmDialog from "./components/ConfirmDialog";
 
 import ToastNotice, { emitToast } from "./components/ToastNotice";
+import TimerAlarmOverlay from "./components/TimerAlarmOverlay";
+import { SELECT_REPORT_TEMPLATE_EVENT } from "./services/files";
 import {
   applyAppearanceToDocument,
   clampZoom,
@@ -374,8 +380,16 @@ useEffect(() => {
       void syncAllConnectedProviders("online", false).catch(() => {});
     };
 
+    const handleSelectReportTemplate = () => {
+      setActivePage("chat");
+      if (!activeConversationId) {
+        void handleNewChat();
+      }
+    };
+
     window.addEventListener("focus", handleWindowFocus);
     window.addEventListener("online", handleWindowOnline);
+    window.addEventListener(SELECT_REPORT_TEMPLATE_EVENT, handleSelectReportTemplate);
 
     async function setupSync() {
       try {
@@ -772,6 +786,24 @@ useEffect(() => {
               </SettingsSectionCard>
 
               <SettingsSectionCard
+                storageKey="image-generation"
+                title="Image Generation"
+                description="Choose provider, variant, catalog or custom image model, default aspect ratio, and auto-fallback for AI image generation."
+                icon={ImageIcon}
+              >
+                <ImageGenerationSettings />
+              </SettingsSectionCard>
+
+              <SettingsSectionCard
+                storageKey="floating-voice"
+                title="Floating Bar & Voice"
+                description="Configure voice transcription models, Manual/Auto/Meeting modes, TTS speed, and Floating Bar behavior."
+                icon={Mic}
+              >
+                <FloatingVoiceSettings />
+              </SettingsSectionCard>
+
+              <SettingsSectionCard
                 storageKey="personalization"
                 title="Personalization & Preferences"
                 description="Customize AERA's response style, on-demand web access, text size, window zoom, interface density, and identity accent color."
@@ -871,6 +903,10 @@ useEffect(() => {
 
       {/* Notifikasi pop-up fixed */}
       <ToastNotice />
+      <TimerAlarmOverlay
+        isPrimaryWindow
+        onOpenTimers={() => setActivePage("scheduling")}
+      />
 
       {/* Dialog konfirmasi penghapusan percakapan */}
       <ConfirmDialog

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -7,6 +8,8 @@ import {
   ChevronDown,
   FileText,
   GripVertical,
+  Lock,
+  LockOpen,
   Maximize2,
   MessageSquare,
   Mic,
@@ -20,11 +23,15 @@ import {
   Send,
   Sparkles,
   Square,
+  UploadCloud,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 
 import MarkdownMessage from "./MarkdownMessage";
 import ThinkingStatus from "./ThinkingStatus";
+import TimerAlarmOverlay from "./TimerAlarmOverlay";
 import VoiceOrbWaveform, {
   AeraMiniOrb,
   type VoiceVisualState,
@@ -39,6 +46,7 @@ import {
   createMessage,
   listConversations,
   listMessages,
+  unlockConversation,
   updateConversationTitle,
   type Conversation,
 } from "../services/conversation";
@@ -63,6 +71,8 @@ import {
   type FileRecord,
 } from "../services/files";
 import {
+  finishVoiceUtterance,
+  flushVoiceChunk,
   getClipboardFilePaths,
   getVoicePermissions,
   hideFloatingBar,
@@ -71,11 +81,13 @@ import {
   pollVoiceState,
   requestVoicePermissions,
   setFloatingBarLayout,
+  speakElevenLabs,
   speakVoiceText,
   startFloatingBarDrag,
   startVoiceListening,
   stopVoiceSession,
   stopVoiceSpeaking,
+  transcribeVoiceAudio,
   type FloatingBarMode,
   type NativeVoicePermissions,
 } from "../services/floatingBar";
@@ -103,12 +115,86 @@ interface PendingFloatingAttachment {
 
 const FLOATING_CONV_STORAGE_KEY = "aera:floatingBar:conversationId";
 const AUTO_MINIMIZE_STORAGE_KEY = "aera:floatingBar:autoMinimizeOnSend";
+const VOICE_TTS_MUTED_STORAGE_KEY = "aera:floatingBar:voiceTtsMuted";
+const VOICE_CAPTURE_MODE_STORAGE_KEY = "aera:floatingBar:voiceCaptureMode";
+const MINI_NOTES_SIZE_STORAGE_KEY = "aera:floatingBar:miniNotesSize";
+const MINI_CHAT_SIZE_STORAGE_KEY = "aera:floatingBar:miniChatSize";
+
+const DEFAULT_MINI_NOTES_SIZE = { width: 480, height: 460 };
+const MINI_NOTES_MIN_WIDTH = 360;
+const MINI_NOTES_MAX_WIDTH = 820;
+const MINI_NOTES_MIN_HEIGHT = 300;
+const MINI_NOTES_MAX_HEIGHT = 720;
+
+const MINI_CHAT_MIN_WIDTH = 320;
+const MINI_CHAT_MAX_WIDTH = 820;
+const MINI_CHAT_MIN_HEIGHT = 128;
+const MINI_CHAT_MAX_HEIGHT = 720;
+
+const MINI_NOTES_PRESETS = [
+  { id: "S", width: 400, height: 360 },
+  { id: "M", width: 480, height: 460 },
+  { id: "L", width: 600, height: 560 },
+] as const;
+
+import {
+  DEFAULT_FLOATING_VOICE_SETTINGS,
+  FLOATING_VOICE_SETTINGS_EVENT,
+  loadFloatingVoiceSettings,
+  normalizeFloatingVoiceSettings,
+  saveFloatingVoiceSettings,
+  type FloatingVoiceSettings,
+  type MeetingProcessTiming,
+} from "../services/floatingVoiceSettings";
+import {
+  applyAppearanceToDocument,
+  loadAppearancePreferences,
+  type AppearancePreferences,
+} from "../services/appearance";
+import {
+  applyInlineFormat,
+  handleFormatShortcut,
+  type InlineFormatKind,
+} from "../services/textFormatting";
+
+function isInternalToolJson(candidate: string): boolean {
+  const t = candidate.trim();
+  if (!t) return false;
+  if (/"tool_name"\s*:/.test(t) && /"arguments"\s*:/.test(t)) return true;
+  if (
+    /"prompt"\s*:/.test(t) &&
+    (/"aspect_ratio"\s*:/.test(t) ||
+      /"style"\s*:/.test(t) ||
+      /"filename"\s*:\s*"[^"]+\.(png|jpe?g|webp)"/i.test(t))
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function stripToolCallTags(text: string): string {
-  return text
+  if (!text) return text;
+  let cleaned = text
+    .replace(/```[a-zA-Z0-9_-]*\s*<aera_tool_call>[\s\S]*?<\/aera_tool_call>\s*```/g, "")
     .replace(/<aera_tool_call>[\s\S]*?<\/aera_tool_call>/g, "")
-    .replace(/<aera_tool_call>[\s\S]*$/g, "")
-    .trim();
+    .replace(/<aera_tool_call[\s\S]*$/g, "");
+
+  cleaned = cleaned.replace(/```(?:json)?\s*\n([\s\S]*?)```/gi, (match, body: string) =>
+    isInternalToolJson(body) ? "" : match,
+  );
+  cleaned = cleaned.replace(/```(?:json)?\s*\n([\s\S]*)$/i, (match, body: string) =>
+    isInternalToolJson(body) ? "" : match,
+  );
+
+  const trimmed = cleaned.trim();
+  if (
+    (trimmed.startsWith("[") || trimmed.startsWith("{")) &&
+    isInternalToolJson(trimmed)
+  ) {
+    return "";
+  }
+
+  return cleaned.trim();
 }
 
 export default function FloatingBarApp() {
@@ -134,6 +220,46 @@ export default function FloatingBarApp() {
   const [noteContent, setNoteContent] = useState("");
   const [notePinned, setNotePinned] = useState(false);
   const [noteSaveState, setNoteSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [miniNotesSize, setMiniNotesSize] = useState<{ width: number; height: number }>(() => {
+    try {
+      const raw = window.localStorage.getItem(MINI_NOTES_SIZE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { width?: number; height?: number };
+        if (typeof parsed.width === "number" && typeof parsed.height === "number") {
+          return {
+            width: Math.max(MINI_NOTES_MIN_WIDTH, Math.min(MINI_NOTES_MAX_WIDTH, Math.round(parsed.width))),
+            height: Math.max(MINI_NOTES_MIN_HEIGHT, Math.min(MINI_NOTES_MAX_HEIGHT, Math.round(parsed.height))),
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_MINI_NOTES_SIZE;
+  });
+  const [isResizingMiniNotes, setIsResizingMiniNotes] = useState(false);
+  const [miniChatSize, setMiniChatSize] = useState<{ width: number; height: number } | null>(() => {
+    try {
+      const raw = window.localStorage.getItem(MINI_CHAT_SIZE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { width?: number; height?: number };
+        if (typeof parsed.width === "number" && typeof parsed.height === "number") {
+          return {
+            width: Math.max(MINI_CHAT_MIN_WIDTH, Math.min(MINI_CHAT_MAX_WIDTH, Math.round(parsed.width))),
+            height: Math.max(MINI_CHAT_MIN_HEIGHT, Math.min(MINI_CHAT_MAX_HEIGHT, Math.round(parsed.height))),
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const miniNotesSizeRef = useRef(miniNotesSize);
+  miniNotesSizeRef.current = miniNotesSize;
+  const miniChatSizeRef = useRef(miniChatSize);
+  miniChatSizeRef.current = miniChatSize;
+  const miniChatComputedSizeRef = useRef({ width: 368, height: 128 });
   const noteSavingRef = useRef(false);
   const lastSavedNoteRef = useRef({ title: "", content: "", pinned: false });
   const noteTitleRef = useRef<HTMLInputElement | null>(null);
@@ -142,6 +268,12 @@ export default function FloatingBarApp() {
   const [input, setInput] = useState("");
   const [miniInput, setMiniInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<PendingFloatingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingFloatingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const inFlightUploadsRef = useRef<Set<Promise<void>>>(new Set());
+  const [isDragActive, setIsDragActive] = useState(false);
+  const [draggedFileNames, setDraggedFileNames] = useState<string[]>([]);
+  const dragDepthRef = useRef(0);
   const [isLoading, setIsLoading] = useState(false);
   const [activeLiveStatus, setActiveLiveStatus] = useState<string | null>(null);
   const [pendingProposals, setPendingProposals] = useState<AIProposal[]>([]);
@@ -170,7 +302,39 @@ export default function FloatingBarApp() {
     assistantText: string;
   } | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [fvSettings, setFvSettings] = useState<FloatingVoiceSettings>(
+    DEFAULT_FLOATING_VOICE_SETTINGS,
+  );
+  const fvSettingsRef = useRef<FloatingVoiceSettings>(DEFAULT_FLOATING_VOICE_SETTINGS);
+
   const [voiceLocale, setVoiceLocale] = useState<"id-ID" | "en-US">("id-ID");
+  const [voiceCaptureMode, setVoiceCaptureMode] = useState<"auto" | "manual" | "meeting">(() => {
+    try {
+      const saved = window.localStorage.getItem(VOICE_CAPTURE_MODE_STORAGE_KEY);
+      if (saved === "manual" || saved === "meeting" || saved === "auto") return saved;
+    } catch {
+      // ignore
+    }
+    return "manual";
+  });
+  const [meetingSegments, setMeetingSegments] = useState<string[]>([]);
+  const [meetingElapsedSec, setMeetingElapsedSec] = useState(0);
+  const [meetingChunkBusy, setMeetingChunkBusy] = useState(false);
+  const [meetingSummarySaved, setMeetingSummarySaved] = useState(false);
+  const [meetingProcessTiming, setMeetingProcessTiming] =
+    useState<MeetingProcessTiming>(DEFAULT_FLOATING_VOICE_SETTINGS.meetingProcessTiming);
+  const [pendingMeetingAudioCount, setPendingMeetingAudioCount] = useState(0);
+  const pendingMeetingAudioChunksRef = useRef<string[]>([]);
+  const meetingProcessTimingRef = useRef<MeetingProcessTiming>(meetingProcessTiming);
+  meetingProcessTimingRef.current = meetingProcessTiming;
+  const [voiceHasSpeech, setVoiceHasSpeech] = useState(false);
+  const [voiceTtsMuted, setVoiceTtsMuted] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(VOICE_TTS_MUTED_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const miniInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -184,7 +348,13 @@ export default function FloatingBarApp() {
   const miniViewRef = useRef<"chat" | "notes">(miniView);
   const voiceSessionRef = useRef<boolean>(voiceSessionActive);
   const voicePausedRef = useRef<boolean>(voicePaused);
+  const voiceCaptureModeRef = useRef<"auto" | "manual" | "meeting">(voiceCaptureMode);
+  const meetingSegmentsRef = useRef<string[]>(meetingSegments);
+  const voiceTtsMutedRef = useRef<boolean>(voiceTtsMuted);
+  const voiceVisualStateRef = useRef<VoiceVisualState>(voiceVisualState);
+  const echoResumeTimerRef = useRef<number | null>(null);
   const isLoadingRef = useRef<boolean>(isLoading);
+  const isVoiceReplyStreamingRef = useRef<boolean>(false);
 
   useEffect(() => {
     isVisibleRef.current = isVisible;
@@ -202,8 +372,135 @@ export default function FloatingBarApp() {
     voicePausedRef.current = voicePaused;
   }, [voicePaused]);
   useEffect(() => {
+    voiceCaptureModeRef.current = voiceCaptureMode;
+    try {
+      window.localStorage.setItem(VOICE_CAPTURE_MODE_STORAGE_KEY, voiceCaptureMode);
+    } catch {
+      // ignore
+    }
+  }, [voiceCaptureMode]);
+  useEffect(() => {
+    meetingSegmentsRef.current = meetingSegments;
+  }, [meetingSegments]);
+  useEffect(() => {
+    voiceTtsMutedRef.current = voiceTtsMuted;
+    try {
+      window.localStorage.setItem(VOICE_TTS_MUTED_STORAGE_KEY, String(voiceTtsMuted));
+    } catch {
+      // ignore
+    }
+  }, [voiceTtsMuted]);
+  useEffect(() => {
+    voiceVisualStateRef.current = voiceVisualState;
+  }, [voiceVisualState]);
+  useEffect(() => {
     isLoadingRef.current = isLoading;
   }, [isLoading]);
+
+  useEffect(() => {
+    fvSettingsRef.current = fvSettings;
+  }, [fvSettings]);
+
+  // Load Floating & Voice Settings from SQLite on mount + sync live updates from Settings page!
+  useEffect(() => {
+    let unlistenSettings: (() => void) | null = null;
+
+    const applySettings = (next: FloatingVoiceSettings) => {
+      setFvSettings(next);
+      fvSettingsRef.current = next;
+      setVoiceCaptureMode(next.defaultCaptureMode);
+      setVoiceLocale(next.defaultLocale);
+      setVoiceTtsMuted(next.ttsMuted);
+      setAutoMinimizeOnSend(next.autoDockOnSend);
+      setMeetingProcessTiming(next.meetingProcessTiming);
+    };
+
+    void loadFloatingVoiceSettings().then(applySettings);
+
+    void listen<Partial<FloatingVoiceSettings>>(
+      FLOATING_VOICE_SETTINGS_EVENT,
+      (event) => {
+        applySettings(normalizeFloatingVoiceSettings(event.payload));
+      },
+    ).then((fn) => {
+      unlistenSettings = fn;
+    });
+
+    return () => {
+      unlistenSettings?.();
+    };
+  }, []);
+
+  // Sync AERA Desktop Appearance Preferences (Accent Color & Gradient, Text Size, Density) live — excluding Window Zoom
+  useEffect(() => {
+    let unlistenAppearance: (() => void) | null = null;
+
+    applyAppearanceToDocument(loadAppearancePreferences(), {
+      applyNativeZoom: false,
+      broadcast: false,
+    });
+
+    void listen<AppearancePreferences>("aera:appearance-changed", (event) => {
+      if (event.payload) {
+        applyAppearanceToDocument(event.payload, {
+          applyNativeZoom: false,
+          broadcast: false,
+        });
+      }
+    }).then((fn) => {
+      unlistenAppearance = fn;
+    });
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key && e.key.includes("appearance")) {
+        applyAppearanceToDocument(loadAppearancePreferences(), {
+          applyNativeZoom: false,
+          broadcast: false,
+        });
+      }
+    };
+    window.addEventListener("storage", onStorage);
+
+    return () => {
+      unlistenAppearance?.();
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const scheduleListeningResume = useCallback(
+    (delayMs = 400) => {
+      // In Manual & Meeting modes, never auto-reopen microphone without explicit user action
+      if (voiceCaptureModeRef.current !== "auto") {
+        setVoicePaused(true);
+        setVoiceVisualState("paused");
+        setActiveLiveStatus(null);
+        return;
+      }
+      if (echoResumeTimerRef.current !== null) {
+        window.clearTimeout(echoResumeTimerRef.current);
+      }
+      echoResumeTimerRef.current = window.setTimeout(() => {
+        echoResumeTimerRef.current = null;
+        if (
+          voiceSessionRef.current &&
+          !voicePausedRef.current &&
+          !isLoadingRef.current &&
+          voiceCaptureModeRef.current === "auto"
+        ) {
+          setActiveLiveStatus(null);
+          setPartialTranscript("");
+          setVoiceHasSpeech(false);
+          setVoiceVisualState("calibrating");
+          void startVoiceListening(
+            voiceLocale,
+            true,
+            fvSettingsRef.current.vadSilenceSeconds,
+          ).catch((e) => setVoiceError(String(e)));
+        }
+      }, delayMs);
+    },
+    [voiceLocale],
+  );
 
   // Make document transparent so macOS floating panel has zero rectangular backdrop or dark shadow
   useEffect(() => {
@@ -399,8 +696,17 @@ export default function FloatingBarApp() {
     }
   }
 
+  const [isConvLocked, setIsConvLocked] = useState(false);
+  const [fbUnlockPassword, setFbUnlockPassword] = useState("");
+  const [fbUnlockError, setFbUnlockError] = useState("");
+  const [fbUnlocking, setFbUnlocking] = useState(false);
+  const [convReloadNonce, setConvReloadNonce] = useState(0);
+
   // Load persisted floating bar conversation from SQLite on mount (never overwrite an active streaming send!)
   useEffect(() => {
+    setIsConvLocked(false);
+    setFbUnlockPassword("");
+    setFbUnlockError("");
     if (!conversationId) {
       setPendingProposals([]);
       return;
@@ -413,6 +719,7 @@ export default function FloatingBarApp() {
     void listMessages(conversationId)
       .then((rows) => {
         if (isLoadingRef.current) return;
+        setIsConvLocked(false);
         setMessages(
           rows.map((m) => ({
             id: m.id,
@@ -421,7 +728,12 @@ export default function FloatingBarApp() {
           })),
         );
       })
-      .catch(() => {
+      .catch((err) => {
+        if (String(err).includes("CONVERSATION_LOCKED")) {
+          setIsConvLocked(true);
+          setMessages([]);
+          return;
+        }
         setConversationId(null);
         try {
           window.localStorage.removeItem(FLOATING_CONV_STORAGE_KEY);
@@ -429,7 +741,26 @@ export default function FloatingBarApp() {
           // ignore
         }
       });
-  }, [conversationId, refreshProposals]);
+  }, [conversationId, convReloadNonce, refreshProposals]);
+
+  async function handleFloatingUnlock(e: React.FormEvent) {
+    e.preventDefault();
+    if (!conversationId || fbUnlocking || !fbUnlockPassword) return;
+    setFbUnlocking(true);
+    setFbUnlockError("");
+    try {
+      await unlockConversation(conversationId, fbUnlockPassword);
+      setFbUnlockPassword("");
+      setIsConvLocked(false);
+      setConvReloadNonce((n) => n + 1);
+      void refreshConversationsList();
+      window.dispatchEvent(new Event("conversation-updated"));
+    } catch (err) {
+      setFbUnlockError(String(err));
+    } finally {
+      setFbUnlocking(false);
+    }
+  }
 
   // Persist auto-minimize preference
   useEffect(() => {
@@ -443,6 +774,33 @@ export default function FloatingBarApp() {
     }
   }, [autoMinimizeOnSend]);
 
+  // Persist minimized notes & chat custom sizes separately
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        MINI_NOTES_SIZE_STORAGE_KEY,
+        JSON.stringify(miniNotesSize),
+      );
+    } catch {
+      // ignore
+    }
+  }, [miniNotesSize]);
+
+  useEffect(() => {
+    try {
+      if (miniChatSize) {
+        window.localStorage.setItem(
+          MINI_CHAT_SIZE_STORAGE_KEY,
+          JSON.stringify(miniChatSize),
+        );
+      } else {
+        window.localStorage.removeItem(MINI_CHAT_SIZE_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [miniChatSize]);
+
   // Adaptive window height & Bottom-Center / Bottom-Right docking
   // Stays closed at app startup until activated via Option+A / Option+Cmd+A!
   useEffect(() => {
@@ -453,33 +811,45 @@ export default function FloatingBarApp() {
     const proposalBonus = pendingProposals.length > 0 ? Math.min(148, pendingProposals.length * 98) : 0;
     const pickerBonus = convPickerOpen ? 168 : 0;
     const attachmentBonus = pendingAttachments.length > 0 ? 46 : 0;
+    const lockBonus = isConvLocked ? 116 : 0;
 
     if (mode === "minimized") {
-      width = 368;
       if (miniView === "notes") {
-        height = (activeNoteId === "list" ? 310 : 340) + pickerBonus;
-      } else if (
-        messages.length === 0 &&
-        pendingProposals.length === 0 &&
-        !convPickerOpen &&
-        pendingAttachments.length === 0
-      ) {
-        height = 128;
+        width = miniNotesSize.width;
+        height = miniNotesSize.height + pickerBonus;
+      } else if (miniChatSize) {
+        width = miniChatSize.width;
+        height = miniChatSize.height;
+        miniChatComputedSizeRef.current = { width, height };
       } else {
-        const recent = messages.slice(-3);
-        const estLines = recent.reduce((sum, m) => {
-          const chars = m.content.length;
-          return sum + Math.max(2, Math.ceil(chars / 42) + 1);
-        }, 0);
-        const chatPx = messages.length > 0 ? Math.min(200, Math.max(82, estLines * 19 + 20)) : 0;
-        height = Math.min(490, 128 + chatPx + proposalBonus + pickerBonus + attachmentBonus);
+        width = 368;
+        if (
+          messages.length === 0 &&
+          pendingProposals.length === 0 &&
+          !convPickerOpen &&
+          pendingAttachments.length === 0 &&
+          !isConvLocked
+        ) {
+          height = 128;
+        } else {
+          const recent = messages.slice(-3);
+          const estLines = recent.reduce((sum, m) => {
+            const chars = m.content.length;
+            return sum + Math.max(2, Math.ceil(chars / 42) + 1);
+          }, 0);
+          const chatPx = messages.length > 0 ? Math.min(200, Math.max(82, estLines * 19 + 20)) : 0;
+          height = Math.min(490, 128 + chatPx + proposalBonus + pickerBonus + attachmentBonus + lockBonus);
+        }
+        miniChatComputedSizeRef.current = { width, height };
       }
     } else if (mode === "notes") {
       width = 580;
       height = activeNoteId === "list" ? 390 : 450;
     } else if (mode === "voice") {
-      width = 420;
-      height = Math.min(540, (lastVoiceTurn ? 446 : 316) + proposalBonus);
+      width = 436;
+      const meetingBonus = voiceCaptureMode === "meeting" ? 108 : 0;
+      const liveBonus = partialTranscript.trim().length > 0 ? 64 : 0;
+      height = Math.min(610, (lastVoiceTurn ? 464 : 348) + meetingBonus + liveBonus + proposalBonus);
     } else {
       // Adaptive Text Mode: grows upward above input bar based on message count & content length
       width = 640;
@@ -487,7 +857,8 @@ export default function FloatingBarApp() {
         messages.length === 0 &&
         pendingProposals.length === 0 &&
         !convPickerOpen &&
-        pendingAttachments.length === 0
+        pendingAttachments.length === 0 &&
+        !isConvLocked
       ) {
         height = 132;
       } else {
@@ -496,7 +867,7 @@ export default function FloatingBarApp() {
           return sum + Math.max(2, Math.ceil(chars / 68) + 2);
         }, 0);
         const contentPx = messages.length > 0 ? Math.min(360, Math.max(120, estimatedLines * 22 + 32)) : 0;
-        height = Math.min(590, 128 + contentPx + proposalBonus + pickerBonus + attachmentBonus);
+        height = Math.min(590, 128 + contentPx + proposalBonus + pickerBonus + attachmentBonus + lockBonus);
       }
     }
 
@@ -512,7 +883,41 @@ export default function FloatingBarApp() {
     convPickerOpen,
     activeNoteId,
     pendingAttachments.length,
+    voiceCaptureMode,
+    partialTranscript,
+    isConvLocked,
+    miniNotesSize.width,
+    miniNotesSize.height,
+    miniChatSize?.width,
+    miniChatSize?.height,
   ]);
+
+  const scrollToLatestUserBubble = useCallback(() => {
+    const container =
+      modeRef.current === "minimized"
+        ? miniChatScrollRef.current
+        : chatScrollRef.current;
+    if (!container) return;
+    const userBubbles = container.querySelectorAll<HTMLElement>('[data-user-bubble="true"]');
+    const lastUser = userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
+    if (lastUser) {
+      container.scrollTop = Math.max(0, lastUser.offsetTop - 8);
+    } else {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, []);
+
+  // When reopening Floating Bar or Minimized Bar, scroll straight to the latest user bubble
+  useEffect(() => {
+    if (!isVisible) return;
+    if (mode !== "text" && !(mode === "minimized" && miniView === "chat")) return;
+    const raf = window.requestAnimationFrame(() => scrollToLatestUserBubble());
+    const timer = window.setTimeout(() => scrollToLatestUserBubble(), 80);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [isVisible, mode, miniView, scrollToLatestUserBubble]);
 
   // Auto-scroll chat area (both Expanded Text Mode and Minimized Mini Widget) to latest streaming chunk
   useEffect(() => {
@@ -578,31 +983,40 @@ export default function FloatingBarApp() {
           },
         ]);
 
-        try {
-          const res = await uploadBrowserFile(file, conversationId, null);
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? {
-                    ...item,
-                    status: "ready",
-                    filename: res.file.display_name,
-                    file: res.file,
-                    sizeBytes: res.file.size_bytes,
-                  }
-                : item,
-            ),
-          );
-          window.dispatchEvent(new CustomEvent("files-updated"));
-        } catch (err) {
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? { ...item, status: "error", error: String(err) }
-                : item,
-            ),
-          );
-        }
+        const task = (async () => {
+          try {
+            const res = await uploadBrowserFile(file, conversationId, null);
+            setPendingAttachments((prev) => {
+              const next = prev.map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      status: "ready" as const,
+                      filename: res.file.display_name,
+                      file: res.file,
+                      sizeBytes: res.file.size_bytes,
+                    }
+                  : item,
+              );
+              pendingAttachmentsRef.current = next;
+              return next;
+            });
+            window.dispatchEvent(new CustomEvent("files-updated"));
+          } catch (err) {
+            setPendingAttachments((prev) => {
+              const next = prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, status: "error" as const, error: String(err) }
+                  : item,
+              );
+              pendingAttachmentsRef.current = next;
+              return next;
+            });
+          }
+        })();
+        inFlightUploadsRef.current.add(task);
+        void task.finally(() => inFlightUploadsRef.current.delete(task));
+        await task;
       }
     },
     [conversationId],
@@ -625,41 +1039,50 @@ export default function FloatingBarApp() {
           },
         ]);
 
-        try {
-          const res = await uploadFileFromPath(rawPath, conversationId, null);
-          let previewUrl: string | undefined;
-          if (res.file.category === "image") {
-            try {
-              const prev = await getFilePreview(res.file.id);
-              if (prev.data_url) previewUrl = prev.data_url;
-            } catch {
-              // ignore preview error
+        const task = (async () => {
+          try {
+            const res = await uploadFileFromPath(rawPath, conversationId, null);
+            let previewUrl: string | undefined;
+            if (res.file.category === "image") {
+              try {
+                const prev = await getFilePreview(res.file.id);
+                if (prev.data_url) previewUrl = prev.data_url;
+              } catch {
+                // ignore preview error
+              }
             }
+            setPendingAttachments((prev) => {
+              const next = prev.map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      status: "ready" as const,
+                      filename: res.file.display_name,
+                      file: res.file,
+                      sizeBytes: res.file.size_bytes,
+                      previewUrl,
+                    }
+                  : item,
+              );
+              pendingAttachmentsRef.current = next;
+              return next;
+            });
+            window.dispatchEvent(new CustomEvent("files-updated"));
+          } catch (err) {
+            setPendingAttachments((prev) => {
+              const next = prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, status: "error" as const, error: String(err) }
+                  : item,
+              );
+              pendingAttachmentsRef.current = next;
+              return next;
+            });
           }
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? {
-                    ...item,
-                    status: "ready",
-                    filename: res.file.display_name,
-                    file: res.file,
-                    sizeBytes: res.file.size_bytes,
-                    previewUrl,
-                  }
-                : item,
-            ),
-          );
-          window.dispatchEvent(new CustomEvent("files-updated"));
-        } catch (err) {
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? { ...item, status: "error", error: String(err) }
-                : item,
-            ),
-          );
-        }
+        })();
+        inFlightUploadsRef.current.add(task);
+        void task.finally(() => inFlightUploadsRef.current.delete(task));
+        await task;
       }
     },
     [conversationId],
@@ -750,6 +1173,115 @@ export default function FloatingBarApp() {
     return () => window.removeEventListener("paste", onWindowPaste);
   }, [handlePasteEvent]);
 
+  // Native macOS Finder Drag & Drop directly into Floating Bar & Minimized Bar!
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let active = true;
+
+    async function bindNativeDrop() {
+      try {
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          if (!active) return;
+          const payload = event.payload;
+          if (payload.type === "enter") {
+            setIsDragActive(true);
+            setDraggedFileNames(
+              (payload.paths ?? []).map((p) => p.split(/[/\\]/).pop() || p),
+            );
+          } else if (payload.type === "over") {
+            setIsDragActive(true);
+          } else if (payload.type === "leave") {
+            setIsDragActive(false);
+            setDraggedFileNames([]);
+          } else if (payload.type === "drop") {
+            setIsDragActive(false);
+            setDraggedFileNames([]);
+            const paths = payload.paths ?? [];
+            if (paths.length > 0) {
+              if (modeRef.current === "minimized" && miniViewRef.current === "notes") {
+                setMiniView("chat");
+              } else if (modeRef.current === "notes") {
+                setMode("text");
+              }
+              void attachFilePaths(paths);
+            }
+          }
+        });
+      } catch {
+        // Ignore outside Tauri runtime
+      }
+    }
+
+    void bindNativeDrop();
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [attachFilePaths]);
+
+  const handleHtmlDragEnter = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragActive(true);
+  }, []);
+
+  const handleHtmlDragOver = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+  }, []);
+
+  const handleHtmlDragLeave = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragActive(false);
+      setDraggedFileNames([]);
+    }
+  }, []);
+
+  const handleHtmlDrop = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDragActive(false);
+      setDraggedFileNames([]);
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        if (modeRef.current === "minimized" && miniViewRef.current === "notes") {
+          setMiniView("chat");
+        } else if (modeRef.current === "notes") {
+          setMode("text");
+        }
+        void attachBrowserFiles(Array.from(e.dataTransfer.files));
+      }
+    },
+    [attachBrowserFiles],
+  );
+
+  function renderDragOverlay(compact = false) {
+    if (!isDragActive) return null;
+    return (
+      <div className="pointer-events-none absolute inset-0 z-40 flex flex-col items-center justify-center gap-1.5 rounded-[inherit] border-2 border-dashed border-accent/85 bg-[rgba(9,15,29,0.92)] p-3 text-center backdrop-blur-md">
+        <div
+          className={`grid place-items-center rounded-xl border border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.18)] text-accent ${
+            compact ? "h-9 w-9" : "h-11 w-11"
+          }`}
+        >
+          <UploadCloud size={compact ? 18 : 22} />
+        </div>
+        <div className={`${compact ? "text-[12px]" : "text-[13.5px]"} font-semibold text-white`}>
+          {draggedFileNames.length > 1
+            ? `Drop ${draggedFileNames.length} files to attach`
+            : "Drop file to attach to AERA"}
+        </div>
+        {draggedFileNames.length > 0 && (
+          <div className="max-w-full truncate px-2 text-[10.5px] text-[#9eb6df]">
+            {draggedFileNames.slice(0, 2).join(", ")}
+            {draggedFileNames.length > 2 ? ` +${draggedFileNames.length - 2}` : ""}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   // Core AI streaming send pipeline (shared across Text Mode, Voice Mode, and Mini Widget!)
   const sendMessageToAera = useCallback(
     async (
@@ -769,8 +1301,10 @@ export default function FloatingBarApp() {
       const attachmentFileIds = attachedFiles.map((f) => f.id);
 
       setIsLoading(true);
+      isLoadingRef.current = true;
       setActiveLiveStatus("Thinking");
       if (options?.speakReply) {
+        isVoiceReplyStreamingRef.current = true;
         setVoiceVisualState("processing");
       }
 
@@ -828,6 +1362,69 @@ export default function FloatingBarApp() {
         ]);
 
         let accumulated = "";
+        let spokenCursor = 0;
+        let hasStartedStreamingTts = false;
+        let ttsChain: Promise<void> = Promise.resolve();
+        const canStreamTts =
+          Boolean(options?.speakReply) &&
+          !voiceTtsMutedRef.current &&
+          voiceSessionRef.current &&
+          !voicePausedRef.current;
+
+        const queueSpeakChunk = (text: string, enqueue: boolean) => {
+          const run = async () => {
+            if (voiceTtsMutedRef.current || voicePausedRef.current || !voiceSessionRef.current) {
+              return;
+            }
+            const cfg = fvSettingsRef.current;
+            if (cfg.ttsEngine === "elevenlabs") {
+              await speakElevenLabs({
+                text,
+                voiceId: cfg.elevenLabsVoiceId,
+                modelId: cfg.elevenLabsModelId,
+                stability: cfg.elevenLabsStability,
+                similarityBoost: cfg.elevenLabsSimilarityBoost,
+                enqueue,
+                fallbackToMacos: cfg.elevenLabsFallbackToMacOS,
+                locale: voiceLocale,
+                rate: cfg.ttsRate,
+              });
+            } else {
+              await speakVoiceText(text, voiceLocale, cfg.ttsRate, enqueue);
+            }
+          };
+          ttsChain = ttsChain.then(run).catch(() => {});
+          return ttsChain;
+        };
+
+        const flushCompletedSentencesToTts = (visibleText: string) => {
+          if (!canStreamTts || voiceTtsMutedRef.current || voicePausedRef.current) return;
+          // Don't read partial code blocks mid-stream
+          const fenceCount = (visibleText.match(/```/g) || []).length;
+          if (fenceCount % 2 === 1) return;
+
+          const minChunkChars = fvSettingsRef.current.ttsEngine === "elevenlabs" ? 60 : 18;
+          const remaining = visibleText.slice(spokenCursor);
+          const boundaryRegex = /([.!?](?:\s+|\n)|(?:\n\n))/g;
+          let match: RegExpExecArray | null;
+          let lastCut = 0;
+          while ((match = boundaryRegex.exec(remaining)) !== null) {
+            const cutEnd = match.index + match[0].length;
+            const candidate = remaining.slice(lastCut, cutEnd).trim();
+            if (candidate.length >= minChunkChars) {
+              const enqueue = hasStartedStreamingTts;
+              hasStartedStreamingTts = true;
+              setVoiceVisualState("speaking");
+              setActiveLiveStatus("Aera Speaking");
+              void queueSpeakChunk(candidate, enqueue);
+              lastCut = cutEnd;
+            }
+          }
+          if (lastCut > 0) {
+            spokenCursor += lastCut;
+          }
+        };
+
         const upsertAssistant = (updater: (existing?: FloatingMessage) => FloatingMessage) => {
           setMessages((prev) => {
             const exists = prev.some((m) => m.id === placeholderId);
@@ -853,6 +1450,10 @@ export default function FloatingBarApp() {
               thinkingPrompt: m?.thinkingPrompt ?? prompt,
               liveStatus: m?.liveStatus ?? null,
             }));
+            if (options?.speakReply && visible) {
+              setLastVoiceTurn({ userText: prompt, assistantText: visible });
+              flushCompletedSentencesToTts(visible);
+            }
           },
           attachmentFileIds.length > 0 ? attachmentFileIds : undefined,
           (status) => {
@@ -890,15 +1491,34 @@ export default function FloatingBarApp() {
         if (options?.speakReply) {
           setLastVoiceTurn({ userText: prompt, assistantText: finalClean });
           if (voiceSessionRef.current && !voicePausedRef.current) {
-            setVoiceVisualState("speaking");
-            setActiveLiveStatus("Aera Speaking");
-            await speakVoiceText(finalClean, voiceLocale).catch(() => {
-              // If TTS fails, fall back cleanly to listening
-              if (voiceSessionRef.current && !voicePausedRef.current) {
-                void startVoiceListening(voiceLocale).catch(() => {});
-                setVoiceVisualState("listening");
+            if (voiceTtsMutedRef.current) {
+              // Muted TTS: show answer text & resume listening smoothly
+              scheduleListeningResume(350);
+            } else {
+              const tail = hasStartedStreamingTts
+                ? finalClean.slice(spokenCursor).trim()
+                : finalClean.trim();
+              if (tail) {
+                setVoiceVisualState("speaking");
+                setActiveLiveStatus("Aera Speaking");
+                await queueSpeakChunk(tail, hasStartedStreamingTts).catch(() => {
+                  // If TTS fails, fall back cleanly to listening after echo guard
+                  scheduleListeningResume(400);
+                });
+              } else if (!hasStartedStreamingTts) {
+                scheduleListeningResume(350);
+              } else {
+                await ttsChain.catch(() => {});
+                // If earlier sentences already finished speaking while the stream was wrapping up, resume cleanly
+                void pollVoiceState()
+                  .then((st) => {
+                    if (!st.is_speaking && voiceSessionRef.current && !voicePausedRef.current) {
+                      scheduleListeningResume(400);
+                    }
+                  })
+                  .catch(() => {});
               }
-            });
+            }
           } else {
             setVoiceVisualState(voicePausedRef.current ? "paused" : "idle");
           }
@@ -921,24 +1541,33 @@ export default function FloatingBarApp() {
           ),
         );
         if (options?.speakReply && voiceSessionRef.current && !voicePausedRef.current) {
-          void startVoiceListening(voiceLocale).catch(() => {});
-          setVoiceVisualState("listening");
+          scheduleListeningResume(400);
         }
       } finally {
         if (activeStreamIdRef.current === streamId) {
           activeStreamIdRef.current = null;
         }
+        isVoiceReplyStreamingRef.current = false;
+        isLoadingRef.current = false;
         setIsLoading(false);
         setActiveLiveStatus(null);
         void refreshProposals(conversationId ?? window.localStorage.getItem(FLOATING_CONV_STORAGE_KEY));
       }
     },
-    [conversationId, ensureConversation, messages.length, refreshProposals, voiceLocale],
+    [
+      conversationId,
+      ensureConversation,
+      messages.length,
+      refreshProposals,
+      scheduleListeningResume,
+      voiceLocale,
+    ],
   );
 
   // Voice Mode lifecycle helpers
   const beginVoiceSession = useCallback(async () => {
     setVoiceError(null);
+    setVoiceHasSpeech(false);
     try {
       let perms = await getVoicePermissions();
       if (!perms.ready) {
@@ -947,18 +1576,29 @@ export default function FloatingBarApp() {
       setVoicePermissions(perms);
       if (!perms.ready) {
         setVoiceError(
-          "Izinkan Microphone & Speech Recognition di macOS System Settings → Privacy & Security.",
+          "Izinkan Microphone di macOS System Settings → Privacy & Security.",
         );
         setVoiceSessionActive(false);
         setVoiceVisualState("idle");
         return;
       }
 
-      await startVoiceListening(voiceLocale);
+      await startVoiceListening(
+        voiceLocale,
+        voiceCaptureModeRef.current === "auto",
+        fvSettingsRef.current.vadSilenceSeconds,
+      );
       setVoiceSessionActive(true);
       setVoicePaused(false);
       setPartialTranscript("");
-      setVoiceVisualState("listening");
+      setMeetingSummarySaved(false);
+      if (voiceCaptureModeRef.current === "meeting") {
+        setMeetingSegments([]);
+        setMeetingElapsedSec(0);
+        pendingMeetingAudioChunksRef.current = [];
+        setPendingMeetingAudioCount(0);
+      }
+      setVoiceVisualState(voiceCaptureModeRef.current === "auto" ? "calibrating" : "listening");
     } catch (err) {
       setVoiceError(String(err));
       setVoiceSessionActive(false);
@@ -967,19 +1607,27 @@ export default function FloatingBarApp() {
   }, [voiceLocale]);
 
   const handlePauseResumeVoice = useCallback(async () => {
+    if (echoResumeTimerRef.current !== null) {
+      window.clearTimeout(echoResumeTimerRef.current);
+      echoResumeTimerRef.current = null;
+    }
     if (!voiceSessionActive) {
       await beginVoiceSession();
       return;
     }
     if (voicePaused) {
       setVoiceError(null);
+      setVoiceHasSpeech(false);
       setVoicePaused(false);
-      await startVoiceListening(voiceLocale).catch((e) =>
-        setVoiceError(String(e)),
-      );
-      setVoiceVisualState("listening");
+      await startVoiceListening(
+        voiceLocale,
+        voiceCaptureModeRef.current === "auto",
+        fvSettingsRef.current.vadSilenceSeconds,
+      ).catch((e) => setVoiceError(String(e)));
+      setVoiceVisualState(voiceCaptureModeRef.current === "auto" ? "calibrating" : "listening");
     } else {
       setVoicePaused(true);
+      setVoiceHasSpeech(false);
       await stopVoiceSpeaking().catch(() => {});
       await pauseVoiceListening().catch(() => {});
       setVoiceVisualState("paused");
@@ -987,14 +1635,285 @@ export default function FloatingBarApp() {
     }
   }, [voiceSessionActive, voicePaused, voiceLocale, beginVoiceSession]);
 
+  const flushAndTranscribeMeetingChunk = useCallback(async (): Promise<string> => {
+    const chunk = await flushVoiceChunk().catch(() => null);
+    if (!chunk || !chunk.has_chunk) return "";
+    if (chunk.transcript?.trim()) {
+      const clean = chunk.transcript.trim();
+      setMeetingSegments((prev) => [...prev, clean]);
+      return clean;
+    }
+    if (chunk.audio_wav_base64) {
+      setMeetingChunkBusy(true);
+      try {
+        const cfg = fvSettingsRef.current;
+        const transcribeOpts =
+          cfg.transcriptionMode === "custom"
+            ? {
+                provider: cfg.transcriptionProvider,
+                variantId: cfg.transcriptionVariantId,
+                model: cfg.transcriptionModel,
+              }
+            : undefined;
+        const text = (
+          await transcribeVoiceAudio(chunk.audio_wav_base64, voiceLocale, transcribeOpts)
+        ).trim();
+        if (text) {
+          setMeetingSegments((prev) => [...prev, text]);
+        }
+        return text;
+      } catch (err) {
+        setVoiceError(String(err));
+        return "";
+      } finally {
+        setMeetingChunkBusy(false);
+      }
+    }
+    return "";
+  }, [voiceLocale]);
+
+  const handleStopAndSummarizeMeeting = useCallback(async () => {
+    if (isLoadingRef.current) return;
+    setVoiceError(null);
+    setMeetingSummarySaved(false);
+    setVoiceVisualState("processing");
+    setActiveLiveStatus("Finalizing meeting transcript");
+
+    const allParts = [...meetingSegmentsRef.current];
+
+    if (meetingProcessTimingRef.current === "after_stop") {
+      // Grab the complete accumulated transcript or final WAV buffer ONCE on Stop
+      const finalChunk = await flushVoiceChunk().catch(() => null);
+      await stopVoiceSession().catch(() => {});
+      setVoiceSessionActive(false);
+      setVoicePaused(false);
+      setVoiceHasSpeech(false);
+
+      if (finalChunk?.has_chunk && finalChunk.transcript?.trim()) {
+        const clean = finalChunk.transcript.trim();
+        if (allParts[allParts.length - 1] !== clean) {
+          allParts.push(clean);
+        }
+      }
+
+      const queuedAudio = [...pendingMeetingAudioChunksRef.current];
+      if (finalChunk?.has_chunk && finalChunk.audio_wav_base64) {
+        queuedAudio.push(finalChunk.audio_wav_base64);
+      }
+      pendingMeetingAudioChunksRef.current = [];
+      setPendingMeetingAudioCount(0);
+
+      // Transcribe any queued raw audio chunks sequentially BEFORE generating the AI summary
+      if (queuedAudio.length > 0) {
+        setMeetingChunkBusy(true);
+        const cfg = fvSettingsRef.current;
+        const transcribeOpts =
+          cfg.transcriptionMode === "custom"
+            ? {
+                provider: cfg.transcriptionProvider,
+                variantId: cfg.transcriptionVariantId,
+                model: cfg.transcriptionModel,
+              }
+            : undefined;
+        try {
+          for (let i = 0; i < queuedAudio.length; i++) {
+            setActiveLiveStatus(
+              queuedAudio.length > 1
+                ? `Transcribing audio (${i + 1}/${queuedAudio.length})`
+                : "Transcribing full meeting audio",
+            );
+            const text = (
+              await transcribeVoiceAudio(queuedAudio[i], voiceLocale, transcribeOpts)
+            ).trim();
+            if (text) {
+              allParts.push(text);
+              setMeetingSegments([...allParts]);
+            }
+          }
+        } catch (err) {
+          setVoiceError(String(err));
+        } finally {
+          setMeetingChunkBusy(false);
+        }
+      }
+    } else {
+      // Live-chunk mode: flush the final tail audio before stopping the mic
+      const lastPiece = await flushAndTranscribeMeetingChunk();
+      await stopVoiceSession().catch(() => {});
+      setVoiceSessionActive(false);
+      setVoicePaused(false);
+      setVoiceHasSpeech(false);
+
+      if (lastPiece && allParts[allParts.length - 1] !== lastPiece) {
+        allParts.push(lastPiece);
+      }
+    }
+
+    const fullTranscript = allParts.join("\n").trim();
+    if (!fullTranscript) {
+      setActiveLiveStatus(null);
+      setVoiceVisualState("idle");
+      setVoiceError("Tidak ada suara percakapan yang tertangkap untuk diringkas.");
+      return;
+    }
+
+    setMeetingSegments(allParts);
+    setActiveLiveStatus("Generating meeting summary");
+
+    const summaryPrompt =
+      voiceLocale === "id-ID"
+        ? `Berikut adalah transkrip rekaman meeting. Tolong buat **Meeting Summary** yang rapi, ringkas, dan jelas dengan struktur:\n1. **Ringkasan Utama**\n2. **Poin Diskusi Penting**\n3. **Keputusan**\n4. **Action Items / Next Steps**\n\nTranskrip:\n${fullTranscript}`
+        : `Here is a recorded meeting transcript. Please create a clear, structured **Meeting Summary** with:\n1. **Executive Summary**\n2. **Key Discussion Points**\n3. **Decisions**\n4. **Action Items / Next Steps**\n\nTranscript:\n${fullTranscript}`;
+
+    await sendMessageToAera(summaryPrompt, {
+      speakReply: false,
+      responseMode: fvSettingsRef.current.meetingSummaryMode,
+    });
+    setLastVoiceTurn({
+      userText: `Meeting Recording (${Math.floor(meetingElapsedSec / 60)}m ${meetingElapsedSec % 60}s)`,
+      assistantText: "",
+    });
+  }, [flushAndTranscribeMeetingChunk, meetingElapsedSec, sendMessageToAera, voiceLocale]);
+
+  // Keep lastVoiceTurn synced with the latest assistant message after Meeting Summary finishes
+  // + optionally auto-save to Notes when configured in Settings!
+  useEffect(() => {
+    if (voiceCaptureMode !== "meeting" || !lastVoiceTurn || lastVoiceTurn.assistantText) return;
+    const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && !m.isStreaming && m.content);
+    if (lastAssistant) {
+      setLastVoiceTurn((prev) => (prev ? { ...prev, assistantText: lastAssistant.content } : prev));
+      if (fvSettingsRef.current.meetingAutoSaveNotes) {
+        const now = new Date();
+        const dateLabel = now.toLocaleDateString("id-ID", {
+          day: "2-digit",
+          month: "short",
+          year: "numeric",
+        });
+        const timeLabel = now.toLocaleTimeString("id-ID", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        void createNote({
+          title: `Meeting Summary — ${dateLabel} ${timeLabel}`,
+          content: lastAssistant.content,
+          is_pinned: false,
+        })
+          .then(() => {
+            setMeetingSummarySaved(true);
+            void refreshNotesList();
+            emitProductivityUpdated(["notes"]);
+          })
+          .catch(() => {});
+      }
+    }
+  }, [messages, voiceCaptureMode, lastVoiceTurn, refreshNotesList]);
+
+  // Meeting Mode: 1s elapsed timer + either Batch (transcribe all first, zero mid-recording interruption)
+  // OR Live Chunks (periodic background chunk transcription using configured interval).
+  useEffect(() => {
+    if (!voiceSessionActive || voicePaused || voiceCaptureMode !== "meeting") return;
+    const secTimer = window.setInterval(() => {
+      setMeetingElapsedSec((s) => s + 1);
+    }, 1000);
+
+    let chunkTimer: number | null = null;
+    if (meetingProcessTiming === "live_chunk") {
+      const chunkMs = Math.max(10, fvSettings.meetingChunkSeconds) * 1000;
+      chunkTimer = window.setInterval(() => {
+        void flushAndTranscribeMeetingChunk();
+      }, chunkMs);
+    } else if (voicePermissions?.speech !== "authorized") {
+      // Non-Apple Speech WAV fallback in Batch mode: silently stash raw 50s audio buffers
+      // without calling AI transcription until the user clicks Stop.
+      chunkTimer = window.setInterval(() => {
+        void flushVoiceChunk()
+          .then((chunk) => {
+            if (chunk?.has_chunk && chunk.audio_wav_base64) {
+              pendingMeetingAudioChunksRef.current.push(chunk.audio_wav_base64);
+              setPendingMeetingAudioCount(pendingMeetingAudioChunksRef.current.length);
+            }
+          })
+          .catch(() => {});
+      }, 50000);
+    }
+
+    return () => {
+      window.clearInterval(secTimer);
+      if (chunkTimer !== null) {
+        window.clearInterval(chunkTimer);
+      }
+    };
+  }, [
+    voiceSessionActive,
+    voicePaused,
+    voiceCaptureMode,
+    meetingProcessTiming,
+    voicePermissions?.speech,
+    fvSettings.meetingChunkSeconds,
+    flushAndTranscribeMeetingChunk,
+  ]);
+
+  const handleSaveMeetingSummaryToNotes = useCallback(async () => {
+    if (!lastVoiceTurn?.assistantText) return;
+    const now = new Date();
+    const dateLabel = now.toLocaleDateString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    });
+    const timeLabel = now.toLocaleTimeString("id-ID", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    try {
+      await createNote({
+        title: `Meeting Summary — ${dateLabel} ${timeLabel}`,
+        content: lastVoiceTurn.assistantText,
+        is_pinned: false,
+      });
+      setMeetingSummarySaved(true);
+      await refreshNotesList();
+      emitProductivityUpdated(["notes"]);
+    } catch (err) {
+      setVoiceError(String(err));
+    }
+  }, [lastVoiceTurn, refreshNotesList]);
+
+  const handleSendVoiceNow = useCallback(async () => {
+    if (!voiceSessionRef.current || isLoadingRef.current) return;
+    if (voiceCaptureModeRef.current === "meeting") {
+      await handleStopAndSummarizeMeeting();
+      return;
+    }
+    if (voicePausedRef.current) {
+      await handlePauseResumeVoice();
+      return;
+    }
+    if (voiceVisualStateRef.current === "speaking") {
+      // Interrupt AERA while speaking and start listening again after short echo guard
+      await stopVoiceSpeaking().catch(() => {});
+      setActiveLiveStatus(null);
+      scheduleListeningResume(350);
+      return;
+    }
+    await finishVoiceUtterance().catch(() => {});
+  }, [handlePauseResumeVoice, handleStopAndSummarizeMeeting, scheduleListeningResume]);
+
   const handleEndVoiceSession = useCallback(async () => {
+    if (echoResumeTimerRef.current !== null) {
+      window.clearTimeout(echoResumeTimerRef.current);
+      echoResumeTimerRef.current = null;
+    }
     setVoiceSessionActive(false);
     setVoicePaused(false);
+    setVoiceHasSpeech(false);
     setVoiceVisualState("idle");
     setAudioLevel(0);
     setWaveform(Array(16).fill(0.1));
     setPartialTranscript("");
     setActiveLiveStatus(null);
+    pendingMeetingAudioChunksRef.current = [];
+    setPendingMeetingAudioCount(0);
     await stopVoiceSession().catch(() => {});
   }, []);
 
@@ -1011,6 +1930,7 @@ export default function FloatingBarApp() {
 
           if (!isLoadingRef.current) {
             setAudioLevel(st.audio_level);
+            setVoiceHasSpeech(Boolean(st.has_speech));
             if (st.waveform && st.waveform.length > 0) {
               setWaveform(st.waveform);
             }
@@ -1020,26 +1940,77 @@ export default function FloatingBarApp() {
           }
 
           // User finished speaking an utterance -> send automatically to AERA AI!
-          if (st.utterance_ready && st.final_transcript.trim() && !isLoadingRef.current) {
-            setPartialTranscript(st.final_transcript.trim());
-            void sendMessageToAera(st.final_transcript.trim(), {
-              speakReply: true,
-              responseMode: "quick",
-            });
-            return;
+          if (st.utterance_ready && !isLoadingRef.current) {
+            setVoiceHasSpeech(false);
+            if (st.final_transcript.trim()) {
+              setVoiceError(null);
+              setPartialTranscript(st.final_transcript.trim());
+              void sendMessageToAera(st.final_transcript.trim(), {
+                speakReply: true,
+                responseMode: fvSettingsRef.current.voiceReplyMode,
+              });
+              return;
+            }
+            if (st.audio_wav_base64) {
+              isLoadingRef.current = true;
+              setIsLoading(true);
+              setVoiceError(null);
+              setVoiceVisualState("processing");
+              setActiveLiveStatus("Transcribing");
+              const cfg = fvSettingsRef.current;
+              const transcribeOpts =
+                cfg.transcriptionMode === "custom"
+                  ? {
+                      provider: cfg.transcriptionProvider,
+                      variantId: cfg.transcriptionVariantId,
+                      model: cfg.transcriptionModel,
+                    }
+                  : undefined;
+              void transcribeVoiceAudio(st.audio_wav_base64, voiceLocale, transcribeOpts)
+                .then((transcript) => {
+                  const clean = transcript.trim();
+                  isLoadingRef.current = false;
+                  setIsLoading(false);
+                  if (clean) {
+                    setPartialTranscript(clean);
+                    void sendMessageToAera(clean, {
+                      speakReply: true,
+                      responseMode: fvSettingsRef.current.voiceReplyMode,
+                    });
+                  } else if (voiceSessionRef.current && !voicePausedRef.current) {
+                    scheduleListeningResume(250);
+                  }
+                })
+                .catch((err) => {
+                  isLoadingRef.current = false;
+                  setIsLoading(false);
+                  setActiveLiveStatus(null);
+                  setVoiceError(String(err));
+                  // Pause cleanly on transcription error so user can read it without infinite retry loop
+                  setVoicePaused(true);
+                  setVoiceVisualState("paused");
+                });
+              return;
+            }
           }
 
-          // AERA finished speaking -> automatically resume Listening unless paused/ended!
-          if (st.speech_finished && voiceSessionRef.current && !voicePausedRef.current && !isLoadingRef.current) {
+          // AERA finished speaking -> automatically resume Listening after 400ms anti-echo guard
+          // (NEVER cut off mid-stream while AI is still generating or queuing sentences!)
+          if (
+            st.speech_finished &&
+            voiceSessionRef.current &&
+            !voicePausedRef.current &&
+            !isLoadingRef.current &&
+            !isVoiceReplyStreamingRef.current
+          ) {
             setActiveLiveStatus(null);
-            setPartialTranscript("");
-            setVoiceVisualState("listening");
-            void startVoiceListening(voiceLocale).catch(() => {});
+            scheduleListeningResume(400);
             return;
           }
 
           if (!isLoadingRef.current && !voicePausedRef.current) {
-            if (st.state === "listening") setVoiceVisualState("listening");
+            if (st.state === "calibrating") setVoiceVisualState("calibrating");
+            else if (st.state === "listening") setVoiceVisualState("listening");
             else if (st.state === "user_speaking") setVoiceVisualState("user_speaking");
             else if (st.state === "speaking") setVoiceVisualState("speaking");
           }
@@ -1048,9 +2019,9 @@ export default function FloatingBarApp() {
     }, 75);
 
     return () => window.clearInterval(timer);
-  }, [voiceSessionActive, voiceLocale, sendMessageToAera]);
+  }, [voiceSessionActive, voiceLocale, sendMessageToAera, scheduleListeningResume]);
 
-  // Press Escape anywhere in Floating Bar (Text, Voice, Notes, or Mini Widget) to save & hide cleanly
+  // Press Escape anywhere in Floating Bar to hide cleanly, or Space in Voice Mode to Send Now / Interrupt
   useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
       const editingNotes =
@@ -1060,6 +2031,18 @@ export default function FloatingBarApp() {
         event.preventDefault();
         void persistFloatingNote();
         return;
+      }
+      if (event.key === " " && modeRef.current === "voice") {
+        const target = event.target as HTMLElement | null;
+        if (!target || (target.tagName !== "INPUT" && target.tagName !== "TEXTAREA")) {
+          event.preventDefault();
+          if (!voiceSessionRef.current) {
+            void beginVoiceSession();
+          } else {
+            void handleSendVoiceNow();
+          }
+          return;
+        }
       }
       if (event.key === "Escape") {
         event.preventDefault();
@@ -1072,7 +2055,7 @@ export default function FloatingBarApp() {
     };
     window.addEventListener("keydown", onGlobalKeyDown, true);
     return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
-  }, [convPickerOpen, persistFloatingNote, closeFloatingBar]);
+  }, [convPickerOpen, persistFloatingNote, closeFloatingBar, handleSendVoiceNow, beginVoiceSession]);
 
   // Listen to global shortcuts Option+A (text) & Option+Cmd+A (voice) + blur auto-minimize + native Escape
   useEffect(() => {
@@ -1093,7 +2076,7 @@ export default function FloatingBarApp() {
 
         if (next === "text") {
           window.setTimeout(() => inputRef.current?.focus(), 60);
-        } else if (next === "voice" && !voiceSessionRef.current) {
+        } else if (next === "voice" && !voiceSessionRef.current && voiceCaptureModeRef.current === "auto") {
           void beginVoiceSession();
         }
       },
@@ -1102,7 +2085,13 @@ export default function FloatingBarApp() {
     });
 
     void listen("aera:floating-bar-blur", () => {
-      if (!isVisibleRef.current || Date.now() < ignoreBlurUntilRef.current) return;
+      if (
+        !isVisibleRef.current ||
+        !fvSettingsRef.current.autoMinimizeOnBlur ||
+        Date.now() < ignoreBlurUntilRef.current
+      ) {
+        return;
+      }
       // Auto-minimize to bottom-right Mini Widget when user clicks back to another app!
       if (modeRef.current === "text" || modeRef.current === "voice" || modeRef.current === "notes") {
         if (modeRef.current === "notes") {
@@ -1191,8 +2180,12 @@ export default function FloatingBarApp() {
     window.setTimeout(() => inputRef.current?.focus(), 40);
   }
 
-  function consumeReadyAttachments(): FileRecord[] {
-    const ready = pendingAttachments
+  async function consumeReadyAttachmentsAsync(): Promise<FileRecord[]> {
+    // Wait for any in-flight image/file uploads (e.g. just pasted/dropped in Minimized Bar) before sending!
+    if (inFlightUploadsRef.current.size > 0) {
+      await Promise.allSettled(Array.from(inFlightUploadsRef.current));
+    }
+    const ready = pendingAttachmentsRef.current
       .filter((a) => a.status === "ready" && a.file)
       .map((a) => a.file as FileRecord);
     if (ready.length > 0) {
@@ -1202,16 +2195,19 @@ export default function FloatingBarApp() {
             URL.revokeObjectURL(p.previewUrl);
           }
         });
-        return prev.filter((p) => p.status !== "ready");
+        const remaining = prev.filter((p) => p.status !== "ready");
+        pendingAttachmentsRef.current = remaining;
+        return remaining;
       });
     }
     return ready;
   }
 
-  function handleTextSubmit() {
+  async function handleTextSubmit() {
+    if (isLoadingRef.current) return;
     const trimmed = input.trim();
-    const readyFiles = consumeReadyAttachments();
-    if ((!trimmed && readyFiles.length === 0) || isLoading) return;
+    const readyFiles = await consumeReadyAttachmentsAsync();
+    if ((!trimmed && readyFiles.length === 0) || isLoadingRef.current) return;
     setInput("");
     if (autoMinimizeOnSend) {
       setLastExpandedMode("text");
@@ -1220,7 +2216,7 @@ export default function FloatingBarApp() {
     }
     void sendMessageToAera(trimmed, {
       speakReply: false,
-      responseMode: "quick",
+      responseMode: fvSettingsRef.current.floatingChatMode,
       attachments: readyFiles,
     });
   }
@@ -1235,24 +2231,111 @@ export default function FloatingBarApp() {
     void startFloatingBarDrag();
   }
 
-  function submitMiniInput() {
+  function startMinimizedResize(
+    direction: "left" | "right" | "top" | "bottom" | "top-left" | "top-right" | "bottom-left" | "bottom-right",
+    e: React.MouseEvent,
+  ) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const targetView = miniViewRef.current;
+    const isNotes = targetView === "notes";
+    const startX = e.screenX;
+    const startY = e.screenY;
+    const baseSize = isNotes
+      ? miniNotesSizeRef.current
+      : (miniChatSizeRef.current ?? miniChatComputedSizeRef.current);
+    const startW = baseSize.width;
+    const startH = baseSize.height;
+    const minW = isNotes ? MINI_NOTES_MIN_WIDTH : MINI_CHAT_MIN_WIDTH;
+    const maxW = isNotes ? MINI_NOTES_MAX_WIDTH : MINI_CHAT_MAX_WIDTH;
+    const minH = isNotes ? MINI_NOTES_MIN_HEIGHT : MINI_CHAT_MIN_HEIGHT;
+    const maxH = isNotes ? MINI_NOTES_MAX_HEIGHT : MINI_CHAT_MAX_HEIGHT;
+
+    let rafId: number | null = null;
+    let latestW = startW;
+    let latestH = startH;
+
+    setIsResizingMiniNotes(true);
+
+    const applySize = (w: number, h: number) => {
+      if (isNotes) {
+        setMiniNotesSize((prev) =>
+          prev.width === w && prev.height === h ? prev : { width: w, height: h },
+        );
+      } else {
+        setMiniChatSize((prev) =>
+          prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
+        );
+      }
+    };
+
+    const onMouseMove = (moveEvt: MouseEvent) => {
+      const dx = moveEvt.screenX - startX;
+      const dy = moveEvt.screenY - startY;
+
+      let nextW = startW;
+      let nextH = startH;
+
+      if (direction.includes("right")) nextW = startW + dx;
+      if (direction.includes("left")) nextW = startW - dx;
+      if (direction.includes("bottom")) nextH = startH + dy;
+      if (direction.includes("top")) nextH = startH - dy;
+
+      latestW = Math.max(minW, Math.min(maxW, Math.round(nextW)));
+      latestH = Math.max(minH, Math.min(maxH, Math.round(nextH)));
+
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          applySize(latestW, latestH);
+        });
+      }
+    };
+
+    const onMouseUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      applySize(latestW, latestH);
+      setIsResizingMiniNotes(false);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  }
+
+  function resetCurrentMinimizedSize() {
+    if (miniViewRef.current === "notes") {
+      setMiniNotesSize(DEFAULT_MINI_NOTES_SIZE);
+    } else {
+      setMiniChatSize(null);
+    }
+  }
+
+  async function submitMiniInput() {
+    if (isLoadingRef.current) return;
     const trimmed = miniInput.trim();
-    const readyFiles = consumeReadyAttachments();
-    if ((!trimmed && readyFiles.length === 0) || isLoading) return;
+    const readyFiles = await consumeReadyAttachmentsAsync();
+    if ((!trimmed && readyFiles.length === 0) || isLoadingRef.current) return;
     setMiniInput("");
     if (miniInputRef.current) {
       miniInputRef.current.style.height = "auto";
     }
     void sendMessageToAera(trimmed, {
       speakReply: false,
-      responseMode: "quick",
+      responseMode: fvSettingsRef.current.floatingChatMode,
       attachments: readyFiles,
     });
   }
 
   function handleMiniSubmit(e: React.FormEvent) {
     e.preventDefault();
-    submitMiniInput();
+    void submitMiniInput();
   }
 
   function handleStopStream() {
@@ -1355,8 +2438,8 @@ export default function FloatingBarApp() {
                 isDestructive
                   ? "border-[rgba(255,125,141,0.45)] bg-[rgba(255,125,141,0.12)]"
                   : isCalendar
-                    ? "border-[rgba(107,156,255,0.4)] bg-[rgba(107,156,255,0.12)]"
-                    : "border-[rgba(107,156,255,0.32)] bg-[rgba(22,34,53,0.92)]"
+                    ? "border-[rgba(var(--aera-accent-rgb),0.4)] bg-[rgba(var(--aera-accent-rgb),0.12)]"
+                    : "border-[rgba(var(--aera-accent-rgb),0.32)] bg-[rgba(22,34,53,0.92)]"
               }`}
             >
               <div className="flex items-start justify-between gap-2">
@@ -1368,7 +2451,7 @@ export default function FloatingBarApp() {
                         isDestructive
                           ? "bg-[rgba(255,125,141,0.22)] text-[#ffb0ba]"
                           : isCalendar
-                            ? "bg-[rgba(107,156,255,0.22)] text-[#cfe2ff]"
+                            ? "bg-[rgba(var(--aera-accent-rgb),0.22)] text-[#cfe2ff]"
                             : "bg-white/10 text-[#b4c5e4]"
                       }`}
                     >
@@ -1471,11 +2554,19 @@ export default function FloatingBarApp() {
                 onClick={() => handleSelectConversation(conv.id)}
                 className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
                   active
-                    ? "bg-[rgba(107,156,255,0.2)] font-semibold text-[#eef3fc]"
+                    ? "bg-[rgba(var(--aera-accent-rgb),0.2)] font-semibold text-[#eef3fc]"
                     : "text-[#c4d2eb] hover:bg-white/[0.06] hover:text-white"
                 }`}
               >
-                <span className="truncate">{conv.title}</span>
+                <span className="flex min-w-0 items-center gap-1.5 truncate">
+                  {conv.is_locked &&
+                    (conv.is_unlocked ? (
+                      <LockOpen size={11} className="shrink-0 text-[#5de6b2]" />
+                    ) : (
+                      <Lock size={11} className="shrink-0 text-[#f5c26b]" />
+                    ))}
+                  <span className="truncate">{conv.title}</span>
+                </span>
                 {active && <Check size={12} className="shrink-0 text-accent" />}
               </button>
             );
@@ -1485,13 +2576,64 @@ export default function FloatingBarApp() {
     );
   }
 
+  function renderLockedConversationBanner(compact = false) {
+    if (!isConvLocked) return null;
+    return (
+      <form
+        onSubmit={(e) => void handleFloatingUnlock(e)}
+        className={`flex shrink-0 flex-col gap-1.5 rounded-xl border border-[rgba(245,194,107,0.32)] bg-[rgba(245,194,107,0.08)] ${
+          compact ? "p-2.5" : "mx-3.5 my-2.5 p-3"
+        }`}
+      >
+        <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[#f8d084]">
+          <Lock size={12} />
+          <span>Percakapan Terkunci — masukkan password untuk membuka</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="password"
+            value={fbUnlockPassword}
+            onChange={(e) => {
+              setFbUnlockPassword(e.target.value);
+              if (fbUnlockError) setFbUnlockError("");
+            }}
+            placeholder="Password..."
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            data-form-type="other"
+            className="min-w-0 flex-1 rounded-lg border border-white/12 bg-black/35 px-2.5 py-1.5 text-[12px] text-white outline-none placeholder:text-white/35 focus:border-[#f5c26b]/70"
+          />
+          <button
+            type="submit"
+            disabled={fbUnlocking || !fbUnlockPassword}
+            className="shrink-0 cursor-pointer rounded-lg border-none bg-accent px-3 py-1.5 text-[11.5px] font-semibold text-white hover:brightness-110 disabled:opacity-45"
+          >
+            {fbUnlocking ? "..." : "Buka"}
+          </button>
+        </div>
+        {fbUnlockError && (
+          <p className="m-0 text-[11px] text-[#ff9aa8]">{fbUnlockError}</p>
+        )}
+      </form>
+    );
+  }
+
+  const panelAlpha = Math.max(0.7, Math.min(1, fvSettings.floatingOpacity ?? 0.94));
+  const floatingSurfaceStyle: React.CSSProperties = {
+    borderColor: "rgba(var(--aera-accent-rgb), 0.30)",
+    backgroundImage: `radial-gradient(circle at 82% 12%, rgba(var(--aera-accent-rgb), 0.20), transparent 50%), radial-gradient(circle at 18% 88%, rgba(var(--aera-accent-rgb), 0.13), transparent 48%), linear-gradient(160deg, rgba(10, 16, 29, ${panelAlpha}) 0%, rgba(15, 24, 43, ${panelAlpha}) 55%, rgba(12, 20, 36, ${panelAlpha}) 100%)`,
+  };
+
   // --- MODE 4: FLOATING QUICK NOTES (Apple Notes-style right over any app!) ---
   if (mode === "notes") {
     return (
       <div className="flex h-screen w-screen items-end justify-center p-0.5">
         <div
           key={`notes-${appearKey}`}
-          className="aera-floating-enter flex h-full w-full flex-col overflow-hidden rounded-[22px] border border-[rgba(122,167,255,0.34)] bg-[rgba(11,18,34,0.96)] backdrop-blur-2xl"
+          style={floatingSurfaceStyle}
+          className="aera-floating-enter aera-floating-surface flex h-full w-full flex-col overflow-hidden rounded-[22px] border backdrop-blur-2xl"
         >
           {/* Compact Notes Header (draggable) */}
           <div
@@ -1513,7 +2655,7 @@ export default function FloatingBarApp() {
                 </button>
               ) : (
                 <div className="flex items-center gap-2">
-                  <div className="grid h-6 w-6 place-items-center rounded-lg bg-[rgba(107,156,255,0.18)] text-[#9fc0ff]">
+                  <div className="grid h-6 w-6 place-items-center rounded-lg bg-[rgba(var(--aera-accent-rgb),0.18)] text-[#9fc0ff]">
                     <FileText size={13} />
                   </div>
                   <span className="text-[12.5px] font-semibold text-[#edf2fa]">
@@ -1538,7 +2680,7 @@ export default function FloatingBarApp() {
                 <button
                   type="button"
                   onClick={() => openFloatingNotes(true)}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#527ff0] px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
                 >
                   <Plus size={12} />
                   New Note
@@ -1549,7 +2691,7 @@ export default function FloatingBarApp() {
                   onClick={() => setNotePinned((v) => !v)}
                   className={`grid h-7 w-7 cursor-pointer place-items-center rounded-lg border transition-colors ${
                     notePinned
-                      ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-accent"
+                      ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.18)] text-accent"
                       : "border-white/[0.08] bg-white/[0.04] text-[#b4c5e4] hover:bg-white/[0.1]"
                   }`}
                   title={notePinned ? "Unpin note" : "Pin note"}
@@ -1603,7 +2745,7 @@ export default function FloatingBarApp() {
                   <button
                     type="button"
                     onClick={() => openFloatingNotes(true)}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#527ff0] px-3 py-1.5 text-[12px] font-semibold text-white hover:brightness-110"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[12px] font-semibold text-white hover:brightness-110"
                   >
                     <Plus size={13} />
                     Buat Catatan Baru
@@ -1615,7 +2757,7 @@ export default function FloatingBarApp() {
                     key={note.id}
                     type="button"
                     onClick={() => openExistingFloatingNote(note)}
-                    className="flex cursor-pointer flex-col gap-1 rounded-[12px] border border-white/[0.08] bg-white/[0.035] px-3 py-2.5 text-left transition-colors hover:border-[rgba(107,156,255,0.4)] hover:bg-white/[0.07]"
+                    className="flex cursor-pointer flex-col gap-1 rounded-[12px] border border-white/[0.08] bg-white/[0.035] px-3 py-2.5 text-left transition-colors hover:border-[rgba(var(--aera-accent-rgb),0.4)] hover:bg-white/[0.07]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[13px] font-semibold text-[#eef3fc]">
@@ -1648,12 +2790,24 @@ export default function FloatingBarApp() {
                 placeholder="Title"
                 className="w-full border-none bg-transparent p-0 text-[20px] font-bold tracking-[-0.02em] text-[#f1f5fd] outline-none placeholder:text-white/25"
                 autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-form-type="other"
               />
               <textarea
                 ref={noteBodyRef}
                 value={noteContent}
                 onChange={(e) => setNoteContent(e.target.value)}
+                onKeyDown={(e) => {
+                  handleFormatShortcut(e, noteBodyRef.current, noteContent, setNoteContent);
+                }}
                 placeholder="Start writing your note..."
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-form-type="other"
                 className="mt-2.5 min-h-0 w-full flex-1 resize-none border-none bg-transparent p-0 font-sans text-[13.5px] leading-[1.68] text-[#e6ecf8] outline-none placeholder:text-white/25"
               />
             </div>
@@ -1676,23 +2830,129 @@ export default function FloatingBarApp() {
       : voiceSessionActive
         ? voicePaused
           ? "Voice paused"
-          : voiceVisualState === "speaking"
-            ? "Aera Speaking..."
-            : voiceVisualState === "user_speaking"
-              ? "Hearing you..."
-              : "Listening..."
+          : voiceVisualState === "calibrating"
+            ? "Calibrating mic..."
+            : voiceVisualState === "speaking"
+              ? "Aera Speaking..."
+              : voiceVisualState === "user_speaking"
+                ? "Hearing you..."
+                : "Listening..."
         : pendingProposals.length > 0
           ? `${pendingProposals.length} pending approval`
           : messages.length > 0
             ? `${messages.length} messages · ⌥A`
             : "Ready · ⌥A";
 
+    const hasCustomMiniHeight = miniView === "notes" || miniChatSize !== null;
+    const activeMiniDims =
+      miniView === "notes"
+        ? miniNotesSize
+        : (miniChatSize ?? miniChatComputedSizeRef.current);
+
     return (
       <div className="flex h-screen w-screen items-end justify-end p-0.5">
         <div
           key={`mini-${appearKey}`}
-          className="aera-floating-enter flex max-h-full w-full flex-col gap-2 overflow-hidden rounded-[18px] border border-[rgba(122,167,255,0.32)] bg-[rgba(12,19,35,0.96)] px-3.5 py-2.5 backdrop-blur-xl"
+          style={floatingSurfaceStyle}
+          onDragEnter={handleHtmlDragEnter}
+          onDragOver={handleHtmlDragOver}
+          onDragLeave={handleHtmlDragLeave}
+          onDrop={handleHtmlDrop}
+          className={`aera-floating-enter aera-floating-surface relative flex w-full flex-col gap-2 overflow-hidden rounded-[18px] border px-3.5 py-2.5 backdrop-blur-2xl ${
+            hasCustomMiniHeight ? "h-full" : "max-h-full"
+          }`}
         >
+          {renderDragOverlay(true)}
+          {/* Live dimension badge while dragging edges/corners */}
+          {isResizingMiniNotes && (
+            <div className="pointer-events-none absolute top-2 right-10 z-40 rounded-md border border-[rgba(122,167,255,0.45)] bg-[rgba(11,18,34,0.92)] px-2 py-0.5 text-[10px] font-semibold text-[#c5d8ff] shadow-lg">
+              {activeMiniDims.width} × {activeMiniDims.height}px
+            </div>
+          )}
+
+          {/* Edge & Corner Resize Handles for ALL Minimized Views (Mini Chat & Mini Notes) */}
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("top", e)}
+            className="absolute inset-x-3 top-0 z-20 h-1.5 cursor-ns-resize"
+            title="Drag to resize height"
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("bottom", e)}
+            className="absolute inset-x-3 bottom-0 z-20 h-1.5 cursor-ns-resize"
+            title="Drag to resize height"
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("left", e)}
+            className="absolute inset-y-3 left-0 z-20 w-1.5 cursor-ew-resize"
+            title="Drag to resize width"
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("right", e)}
+            className="absolute inset-y-3 right-0 z-20 w-1.5 cursor-ew-resize"
+            title="Drag to resize width"
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("top-left", e)}
+            onDoubleClick={resetCurrentMinimizedSize}
+            className="absolute top-0 left-0 z-30 h-3.5 w-3.5 cursor-nwse-resize"
+            title={
+              miniView === "notes"
+                ? "Drag corner to resize (double-click to reset)"
+                : "Drag corner to resize (double-click to reset to Auto)"
+            }
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("top-right", e)}
+            onDoubleClick={resetCurrentMinimizedSize}
+            className="absolute top-0 right-0 z-30 h-3.5 w-3.5 cursor-nesw-resize"
+            title={
+              miniView === "notes"
+                ? "Drag corner to resize (double-click to reset)"
+                : "Drag corner to resize (double-click to reset to Auto)"
+            }
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("bottom-left", e)}
+            onDoubleClick={resetCurrentMinimizedSize}
+            className="absolute bottom-0 left-0 z-30 h-3.5 w-3.5 cursor-nesw-resize"
+            title={
+              miniView === "notes"
+                ? "Drag corner to resize (double-click to reset)"
+                : "Drag corner to resize (double-click to reset to Auto)"
+            }
+          />
+          <div
+            data-no-drag
+            onMouseDown={(e) => startMinimizedResize("bottom-right", e)}
+            onDoubleClick={resetCurrentMinimizedSize}
+            className="group absolute right-0.5 bottom-0.5 z-30 flex h-4 w-4 cursor-nwse-resize items-end justify-end p-1"
+            title={
+              miniView === "notes"
+                ? "Drag corner to resize (double-click to reset)"
+                : "Drag corner to resize (double-click to reset to Auto)"
+            }
+          >
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 10 10"
+              className="text-white/30 transition-colors group-hover:text-[#7da6ff]"
+            >
+              <path
+                d="M9 1L1 9M9 5L5 9"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+              />
+            </svg>
+          </div>
           {/* Top row: Drag Handle + Orb + Identity + Live Status + Controls */}
           <div
             onMouseDown={handleDragMouseDown}
@@ -1747,7 +3007,7 @@ export default function FloatingBarApp() {
                 }}
                 className={`grid h-7 w-7 cursor-pointer place-items-center rounded-lg border transition-colors ${
                   convPickerOpen
-                    ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.2)] text-white"
+                    ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.2)] text-white"
                     : "border-white/[0.08] bg-white/[0.05] text-[#cbd8f0] hover:bg-white/[0.12]"
                 }`}
                 title={`Switch conversation (${activeConversationTitle})`}
@@ -1759,7 +3019,7 @@ export default function FloatingBarApp() {
                 onClick={toggleMinimizedNotes}
                 className={`grid h-7 w-7 cursor-pointer place-items-center rounded-lg border transition-colors ${
                   miniView === "notes"
-                    ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.2)] text-white"
+                    ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.2)] text-white"
                     : "border-white/[0.08] bg-white/[0.05] text-[#cbd8f0] hover:bg-white/[0.12]"
                 }`}
                 title={miniView === "notes" ? "Back to Mini Chat" : "Write Quick Notes here"}
@@ -1797,6 +3057,9 @@ export default function FloatingBarApp() {
             </div>
           </div>
 
+          {/* Active Timer / Ringing Alarm Banner inside Minimized Widget */}
+          <TimerAlarmOverlay compact />
+
           {/* Conversation Picker Drawer inside Mini Widget */}
           {renderConversationPicker(true)}
 
@@ -1833,13 +3096,41 @@ export default function FloatingBarApp() {
                 </div>
 
                 <div className="flex items-center gap-1">
+                  {/* Quick Size Presets (S / M / L) for Minimized Notes */}
+                  <div
+                    data-no-drag
+                    className="mr-0.5 inline-flex items-center rounded-md border border-white/[0.08] bg-white/[0.03] p-0.5 text-[9.5px]"
+                    title="Quick size presets (or drag any edge/corner)"
+                  >
+                    {MINI_NOTES_PRESETS.map((preset) => {
+                      const active =
+                        Math.abs(miniNotesSize.width - preset.width) <= 16 &&
+                        Math.abs(miniNotesSize.height - preset.height) <= 16;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            setMiniNotesSize({ width: preset.width, height: preset.height })
+                          }
+                          className={`cursor-pointer rounded px-1.5 py-0.5 font-semibold transition-colors ${
+                            active
+                              ? "bg-[rgba(var(--aera-accent-rgb),0.28)] text-white"
+                              : "text-[#8ea1c2] hover:text-[#dce7fa]"
+                          }`}
+                        >
+                          {preset.id}
+                        </button>
+                      );
+                    })}
+                  </div>
                   {activeNoteId !== "list" && (
                     <button
                       type="button"
                       onClick={() => setNotePinned((v) => !v)}
                       className={`grid h-6 w-6 cursor-pointer place-items-center rounded-md border transition-colors ${
                         notePinned
-                          ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-accent"
+                          ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.18)] text-accent"
                           : "border-white/[0.08] bg-white/[0.04] text-[#9eb0cf] hover:bg-white/[0.1]"
                       }`}
                       title={notePinned ? "Unpin note" : "Pin note"}
@@ -1852,7 +3143,7 @@ export default function FloatingBarApp() {
                     onClick={() => {
                       void persistFloatingNote().finally(() => startNewFloatingNoteDraft());
                     }}
-                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-[#527ff0] px-2 text-[10.5px] font-semibold text-white hover:brightness-110"
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md bg-accent px-2 text-[10.5px] font-semibold text-white hover:brightness-110"
                     title="Create new note"
                   >
                     <Plus size={10} />
@@ -1872,7 +3163,7 @@ export default function FloatingBarApp() {
                       <button
                         type="button"
                         onClick={startNewFloatingNoteDraft}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#527ff0] px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
                       >
                         <Plus size={11} />
                         Tulis Catatan
@@ -1884,7 +3175,7 @@ export default function FloatingBarApp() {
                         key={note.id}
                         type="button"
                         onClick={() => openExistingFloatingNote(note)}
-                        className="flex cursor-pointer flex-col gap-0.5 rounded-[10px] border border-white/[0.07] bg-white/[0.035] px-2.5 py-2 text-left transition-colors hover:border-[rgba(107,156,255,0.4)] hover:bg-white/[0.07]"
+                        className="flex cursor-pointer flex-col gap-0.5 rounded-[10px] border border-white/[0.07] bg-white/[0.035] px-2.5 py-2 text-left transition-colors hover:border-[rgba(var(--aera-accent-rgb),0.4)] hover:bg-white/[0.07]"
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="truncate text-[12px] font-semibold text-[#eef3fc]">
@@ -1902,7 +3193,7 @@ export default function FloatingBarApp() {
                   )}
                 </div>
               ) : (
-                <div className="flex min-h-0 flex-1 flex-col">
+                <div className="flex min-h-0 flex-1 flex-col px-0.5 pt-0.5">
                   <input
                     ref={noteTitleRef}
                     type="text"
@@ -1915,28 +3206,51 @@ export default function FloatingBarApp() {
                       }
                     }}
                     placeholder="Note title..."
-                    className="w-full border-none bg-transparent p-0 text-[15px] font-bold tracking-[-0.015em] text-[#f1f5fd] outline-none placeholder:text-white/25"
+                    className="w-full border-none bg-transparent p-0 text-[16px] font-bold tracking-[-0.015em] text-[#f1f5fd] outline-none placeholder:text-white/25"
                     autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    data-form-type="other"
                   />
                   <textarea
                     ref={noteBodyRef}
                     value={noteContent}
                     onChange={(e) => setNoteContent(e.target.value)}
+                    onKeyDown={(e) => {
+                      handleFormatShortcut(e, noteBodyRef.current, noteContent, setNoteContent);
+                    }}
                     placeholder="Start writing your note..."
-                    className="mt-1.5 min-h-0 w-full flex-1 resize-none border-none bg-transparent p-0 font-sans text-[12.5px] leading-[1.6] text-[#e6ecf8] outline-none placeholder:text-white/25"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    data-form-type="other"
+                    className="mt-2 min-h-0 w-full flex-1 resize-none border-none bg-transparent p-0 font-sans text-[13.5px] leading-[1.65] text-[#e6ecf8] outline-none placeholder:text-white/25"
                   />
+                  <div className="mt-1 flex shrink-0 items-center justify-between border-t border-white/[0.05] pt-1 pr-3 text-[10px] text-[#6d80a3]">
+                    <span>
+                      {isResizingMiniNotes
+                        ? `${miniNotesSize.width} × ${miniNotesSize.height}px`
+                        : `${noteContent.length} chars`}
+                    </span>
+                    <span>Drag edges/corners to resize</span>
+                  </div>
                 </div>
               )}
             </div>
           ) : (
             <>
+              {/* Locked conversation inline unlock */}
+              {renderLockedConversationBanner(true)}
+
               {/* Mini Scrollable Chat Output Area */}
-              {messages.length > 0 && (
+              {messages.length > 0 ? (
                 <div
                   ref={miniChatScrollRef}
                   className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto border-t border-white/[0.07] pt-2 pr-0.5"
                 >
-                  {messages.slice(-4).map((msg) => {
+                  {(miniChatSize ? messages : messages.slice(-4)).map((msg) => {
                     const isUser = msg.role === "user";
                     const isThinking = !isUser && Boolean(msg.isStreaming) && !msg.content;
                     const isWorking = !isUser && Boolean(msg.isStreaming) && Boolean(msg.liveStatus);
@@ -1944,6 +3258,7 @@ export default function FloatingBarApp() {
                     return (
                       <div
                         key={msg.id}
+                        data-user-bubble={isUser ? "true" : undefined}
                         className={`flex max-w-[94%] flex-col gap-0.5 ${
                           isUser ? "self-end" : "self-start"
                         }`}
@@ -1962,7 +3277,7 @@ export default function FloatingBarApp() {
                                 msg.isError
                                   ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
                                   : isUser
-                                    ? "border-[rgba(114,152,255,0.22)] bg-[rgba(83,124,220,0.2)] whitespace-pre-wrap text-[#eef3fc]"
+                                    ? "border-[rgba(var(--aera-accent-rgb),0.32)] bg-[rgba(var(--aera-accent-rgb),0.18)] whitespace-pre-wrap text-[#eef3fc]"
                                     : "border-white/[0.08] bg-white/[0.04] text-[#e8edf8]"
                               }`}
                             >
@@ -1981,7 +3296,7 @@ export default function FloatingBarApp() {
                                       ))}
                                     </div>
                                   )}
-                                  <span>{msg.content}</span>
+                                  <MarkdownMessage content={msg.content} />
                                 </div>
                               ) : (
                                 <MarkdownMessage content={stripToolCallTags(msg.content)} />
@@ -2001,7 +3316,9 @@ export default function FloatingBarApp() {
                     );
                   })}
                 </div>
-              )}
+              ) : miniChatSize ? (
+                <div className="min-h-0 flex-1" />
+              ) : null}
 
               {/* Approval Cards in Minimized Mode */}
               {renderPendingProposals(true)}
@@ -2023,6 +3340,9 @@ export default function FloatingBarApp() {
                     el.style.height = `${Math.min(76, Math.max(32, el.scrollHeight))}px`;
                   }}
                   onKeyDown={(e) => {
+                    if (handleFormatShortcut(e, miniInputRef.current, miniInput, setMiniInput)) {
+                      return;
+                    }
                     if (e.key === "Enter") {
                       if (e.metaKey || e.ctrlKey) {
                         e.preventDefault();
@@ -2041,14 +3361,39 @@ export default function FloatingBarApp() {
                         });
                       } else if (!e.shiftKey) {
                         e.preventDefault();
-                        submitMiniInput();
+                        void submitMiniInput();
                       }
                     }
                   }}
-                  placeholder="Ask Aera quickly... (⌘V file, ⌘↵ newline)"
+                  placeholder="Ask Aera quickly... (Drop/⌘V file, ⌘↵ newline)"
                   disabled={isLoading}
-                  className="max-h-[76px] min-h-[32px] flex-1 resize-none rounded-[10px] border border-white/[0.09] bg-white/[0.045] px-2.5 py-1.5 font-sans text-[12px] leading-[1.45] text-[#edf2fa] outline-none placeholder:text-white/35 focus:border-[#7298ff]"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-form-type="other"
+                  className="max-h-[76px] min-h-[32px] flex-1 resize-none rounded-[10px] border border-white/[0.09] bg-white/[0.045] px-2.5 py-1.5 font-sans text-[12px] leading-[1.45] text-[#edf2fa] outline-none placeholder:text-white/35 focus:border-accent"
                 />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConvPickerOpen(false);
+                    setMode("voice");
+                    setLastExpandedMode("voice");
+                    if (!voiceSessionRef.current) {
+                      void beginVoiceSession();
+                    }
+                  }}
+                  className={`grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] border transition-colors ${
+                    voiceSessionActive && !voicePaused
+                      ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#5eead4]"
+                      : "border-white/[0.1] bg-white/[0.05] text-[#c5d8ff] hover:bg-white/[0.12]"
+                  }`}
+                  title="Open Voice Mode (⌥⌘A)"
+                  aria-label="Open Voice Mode"
+                >
+                  <Mic size={13} />
+                </button>
                 {isLoading ? (
                   <button
                     type="button"
@@ -2061,8 +3406,8 @@ export default function FloatingBarApp() {
                 ) : (
                   <button
                     type="submit"
-                    disabled={!miniInput.trim() && !hasReadyAttachments}
-                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] bg-[#527ff0] text-white disabled:opacity-40"
+                    disabled={!miniInput.trim() && !hasReadyAttachments && pendingAttachments.length === 0}
+                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] bg-accent text-white disabled:opacity-40"
                     title="Send"
                   >
                     <Send size={12} />
@@ -2082,7 +3427,8 @@ export default function FloatingBarApp() {
       <div className="flex h-screen w-screen items-end justify-center p-0.5">
         <div
           key={`voice-${appearKey}`}
-          className="aera-floating-enter flex w-full flex-col justify-between rounded-[22px] border border-[rgba(122,167,255,0.34)] bg-[rgba(11,18,34,0.96)] p-4 backdrop-blur-2xl"
+          style={floatingSurfaceStyle}
+          className="aera-floating-enter aera-floating-surface flex w-full flex-col justify-between rounded-[22px] border p-4 backdrop-blur-2xl"
         >
           {/* Top Bar (draggable) */}
           <div
@@ -2091,7 +3437,7 @@ export default function FloatingBarApp() {
           >
             <div className="flex items-center gap-1.5">
               <GripVertical size={13} className="shrink-0 text-[#667899]" />
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[rgba(107,156,255,0.35)] bg-[rgba(107,156,255,0.14)] px-2.5 py-0.5 text-[11px] font-semibold text-[#c5d8ff]">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[rgba(var(--aera-accent-rgb),0.35)] bg-[rgba(var(--aera-accent-rgb),0.14)] px-2.5 py-0.5 text-[11px] font-semibold text-[#c5d8ff]">
                 <Mic size={11} />
                 Voice Mode
               </span>
@@ -2104,6 +3450,25 @@ export default function FloatingBarApp() {
                 title="Switch speech recognition language"
               >
                 {voiceLocale === "id-ID" ? "ID" : "EN"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextMuted = !voiceTtsMuted;
+                  setVoiceTtsMuted(nextMuted);
+                  if (nextMuted && voiceVisualState === "speaking") {
+                    void stopVoiceSpeaking().catch(() => {});
+                    scheduleListeningResume(300);
+                  }
+                }}
+                className={`grid h-6 w-6 cursor-pointer place-items-center rounded-md border transition-colors ${
+                  voiceTtsMuted
+                    ? "border-[rgba(255,125,141,0.35)] bg-[rgba(255,125,141,0.14)] text-[#ffb0ba]"
+                    : "border-white/[0.08] bg-white/[0.04] text-[#a8bad9] hover:bg-white/[0.1]"
+                }`}
+                title={voiceTtsMuted ? "Unmute Aera spoken replies" : "Mute Aera spoken replies (text-only replies)"}
+              >
+                {voiceTtsMuted ? <VolumeX size={12} /> : <Volume2 size={12} />}
               </button>
             </div>
 
@@ -2139,8 +3504,101 @@ export default function FloatingBarApp() {
             </div>
           </div>
 
+          {/* Voice Capture Mode Switcher: Manual (default) | Auto | Meeting */}
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            <div className="inline-flex rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: "manual", label: "Manual" },
+                  { id: "auto", label: "Auto" },
+                  { id: "meeting", label: "Meeting" },
+                ] as const
+              ).map((opt) => {
+                const active = voiceCaptureMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      if (voiceCaptureMode === opt.id) return;
+                      if (voiceSessionActive) {
+                        void handleEndVoiceSession();
+                      }
+                      setVoiceError(null);
+                      setVoiceCaptureMode(opt.id);
+                    }}
+                    className={`cursor-pointer rounded-md px-2.5 py-1 font-semibold transition-colors ${
+                      active
+                        ? "bg-[rgba(var(--aera-accent-rgb),0.24)] text-[#eef3fc]"
+                        : "text-[#8ea1c2] hover:text-[#dce7fa]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {voiceCaptureMode === "meeting" ? (
+              <span className="text-[11px] font-medium text-[#9eb6df]">
+                {voiceSessionActive
+                  ? meetingProcessTiming === "after_stop"
+                    ? `${String(Math.floor(meetingElapsedSec / 60)).padStart(2, "0")}:${String(meetingElapsedSec % 60).padStart(2, "0")} · Batch${pendingMeetingAudioCount > 0 ? ` (${pendingMeetingAudioCount})` : ""}`
+                    : `${String(Math.floor(meetingElapsedSec / 60)).padStart(2, "0")}:${String(meetingElapsedSec % 60).padStart(2, "0")} · ${meetingSegments.length} seg${meetingChunkBusy ? " · ..." : ""}`
+                  : "Long recording + Summary"}
+              </span>
+            ) : (
+              <span className="text-[10.5px] text-[#7f93b5]">
+                {voiceCaptureMode === "manual" ? "Space: Start / Stop & Send" : "Hands-free Auto-VAD"}
+              </span>
+            )}
+          </div>
+
+          {/* Meeting Processing Mode Toggle: Transcribe All First vs Live Chunks */}
+          {voiceCaptureMode === "meeting" && (
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-white/[0.025] px-2.5 py-1.5 text-[10.5px]">
+              <span className="text-[#8ea1c2]">Proses:</span>
+              <div className="inline-flex rounded-md border border-white/[0.08] bg-black/25 p-0.5">
+                {(
+                  [
+                    { id: "after_stop", label: "Transkrip Dulu (Batch)" },
+                    { id: "live_chunk", label: "Live Berkala" },
+                  ] as const
+                ).map((opt) => {
+                  const active = meetingProcessTiming === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={voiceSessionActive}
+                      onClick={() => {
+                        setMeetingProcessTiming(opt.id);
+                        const updated = { ...fvSettingsRef.current, meetingProcessTiming: opt.id };
+                        fvSettingsRef.current = updated;
+                        setFvSettings(updated);
+                        void saveFloatingVoiceSettings(updated).catch(() => {});
+                      }}
+                      className={`cursor-pointer rounded px-2 py-0.5 font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+                        active
+                          ? "bg-[rgba(74,214,161,0.22)] text-[#7ee8be]"
+                          : "text-[#8ea1c2] hover:text-[#dce7fa]"
+                      }`}
+                      title={
+                        opt.id === "after_stop"
+                          ? "Rekam & transkrip penuh dulu tanpa jeda, baru diproses setelah Stop"
+                          : `Proses potongan audio berkala setiap ${fvSettings.meetingChunkSeconds} detik`
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Centerpiece: Hybrid Orb + Real-Time Waveform */}
-          <div className="my-4 flex flex-col items-center justify-center gap-2">
+          <div className="my-3 flex flex-col items-center justify-center gap-2">
             <VoiceOrbWaveform
               state={isLoading ? "processing" : voiceVisualState}
               audioLevel={audioLevel}
@@ -2148,12 +3606,20 @@ export default function FloatingBarApp() {
               compact={Boolean(lastVoiceTurn)}
             />
 
-            {/* Live partial speech caption while user is speaking */}
-            {partialTranscript && voiceVisualState === "user_speaking" && (
-              <p className="m-0 max-w-[340px] truncate text-center text-[12px] text-[#a9c0e6] italic">
-                “{partialTranscript}”
-              </p>
-            )}
+            {/* Real-time multi-line Live Transcript (Manual & Auto modes) */}
+            {partialTranscript &&
+              voiceCaptureMode !== "meeting" &&
+              (voiceVisualState === "listening" ||
+                voiceVisualState === "user_speaking" ||
+                isLoading) && (
+                <div className="mt-1 max-h-[84px] w-full overflow-y-auto rounded-[12px] border border-[rgba(var(--aera-accent-rgb),0.24)] bg-white/[0.04] px-3 py-2 text-left text-[12px] leading-[1.55] text-[#e6effd]">
+                  <div className="mb-0.5 flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-[#7fa4e8] uppercase">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#5eead4]" />
+                    Live Transcript
+                  </div>
+                  <p className="m-0 whitespace-pre-wrap">{partialTranscript}</p>
+                </div>
+              )}
 
             {activeLiveStatus && isLoading && (
               <div className="mt-0.5">
@@ -2176,18 +3642,55 @@ export default function FloatingBarApp() {
               <button
                 type="button"
                 onClick={() => void beginVoiceSession()}
-                className="mt-1 cursor-pointer rounded-lg bg-[#527ff0] px-3.5 py-1.5 text-[12px] font-semibold text-white hover:brightness-110"
+                className="mt-1 cursor-pointer rounded-lg bg-accent px-3.5 py-1.5 text-[12px] font-semibold text-white hover:brightness-110"
               >
                 Grant Microphone & Speech Access
               </button>
             )}
           </div>
 
+          {/* Meeting Live Transcript Preview (combines saved chunks + real-time partial words!) */}
+          {voiceCaptureMode === "meeting" && (meetingSegments.length > 0 || partialTranscript) && (
+            <div className="mb-2.5 max-h-[96px] overflow-y-auto rounded-[12px] border border-[rgba(var(--aera-accent-rgb),0.22)] bg-white/[0.035] px-3 py-2 text-[11.5px] leading-[1.55] text-[#dce7fa]">
+              <div className="mb-0.5 flex items-center gap-1.5 text-[10px] font-semibold tracking-wide text-[#7fa4e8] uppercase">
+                {voiceSessionActive && !voicePaused && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#5eead4]" />
+                )}
+                Live Meeting Transcript
+                {meetingSegments.length > 0 ? ` (${meetingSegments.length})` : ""}
+              </div>
+              <p className="m-0 whitespace-pre-wrap">
+                {meetingSegments.slice(-3).join(" ")}
+                {meetingSegments.length > 0 && partialTranscript ? " " : ""}
+                {partialTranscript && (
+                  <span className="text-[#9fc0ff]">{partialTranscript}</span>
+                )}
+              </p>
+            </div>
+          )}
+
           {/* Transcript + AERA Text Response (shown only after AERA replies — Spek 5.3) */}
           {lastVoiceTurn && (
-            <div className="mb-3 max-h-[124px] overflow-y-auto rounded-[14px] border border-white/[0.08] bg-white/[0.035] px-3 py-2.5 text-[12px] leading-[1.55]">
-              <div className="mb-1 text-[11px] font-medium text-[#9eb6df]">
-                You: <span className="text-[#dce7fa]">{lastVoiceTurn.userText}</span>
+            <div className="mb-3 max-h-[140px] overflow-y-auto rounded-[14px] border border-white/[0.08] bg-white/[0.035] px-3 py-2.5 text-[12px] leading-[1.55]">
+              <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-[#9eb6df]">
+                <span className="truncate">
+                  You: <span className="text-[#dce7fa]">{lastVoiceTurn.userText}</span>
+                </span>
+                {voiceCaptureMode === "meeting" && lastVoiceTurn.assistantText && (
+                  <button
+                    type="button"
+                    disabled={meetingSummarySaved}
+                    onClick={() => void handleSaveMeetingSummaryToNotes()}
+                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                      meetingSummarySaved
+                        ? "bg-[rgba(74,214,161,0.2)] text-[#7ee8be]"
+                        : "bg-[rgba(var(--aera-accent-rgb),0.2)] text-[#dce7fa] hover:bg-[rgba(var(--aera-accent-rgb),0.32)]"
+                    }`}
+                  >
+                    <FileText size={10} />
+                    {meetingSummarySaved ? "Saved to Notes" : "Save to Notes"}
+                  </button>
+                )}
               </div>
               <div className="text-[#e8edf8]">
                 <MarkdownMessage content={lastVoiceTurn.assistantText} />
@@ -2200,26 +3703,76 @@ export default function FloatingBarApp() {
             <div className="mb-2.5">{renderPendingProposals(true)}</div>
           )}
 
-          {/* Voice Session Controls: Pause / Resume & End Session */}
-          <div className="flex items-center justify-center gap-2.5 pt-1">
+          {/* Voice Session Controls: Send Now / Interrupt / Summarize, Pause / Resume & End Session */}
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {voiceSessionActive && !voicePaused && !isLoading && voiceVisualState === "speaking" && (
+              <button
+                type="button"
+                onClick={() => void handleSendVoiceNow()}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[rgba(251,191,36,0.4)] bg-[rgba(251,191,36,0.16)] px-3.5 py-1.5 text-[12px] font-semibold text-[#fde68a] hover:bg-[rgba(251,191,36,0.24)]"
+                title="Interrupt Aera and speak now (Space)"
+              >
+                <Square size={11} fill="currentColor" />
+                Interrupt
+              </button>
+            )}
+
+            {voiceSessionActive &&
+              !isLoading &&
+              voiceCaptureMode === "meeting" && (
+                <button
+                  type="button"
+                  onClick={() => void handleStopAndSummarizeMeeting()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] px-3.5 py-1.5 text-[12px] font-semibold text-[#7ee8be] hover:bg-[rgba(74,214,161,0.3)]"
+                  title="Stop meeting recording and generate structured summary (Space)"
+                >
+                  <Sparkles size={12} />
+                  Stop &amp; Summarize
+                </button>
+              )}
+
+            {voiceSessionActive &&
+              !voicePaused &&
+              !isLoading &&
+              voiceCaptureMode !== "meeting" &&
+              (voiceVisualState === "listening" ||
+                voiceVisualState === "user_speaking" ||
+                voiceVisualState === "calibrating") && (
+                <button
+                  type="button"
+                  onClick={() => void handleSendVoiceNow()}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12px] font-semibold transition-colors ${
+                    voiceCaptureMode === "manual" ||
+                    voiceHasSpeech ||
+                    voiceVisualState === "user_speaking"
+                      ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#7ee8be] hover:bg-[rgba(74,214,161,0.3)]"
+                      : "border-white/15 bg-white/[0.06] text-[#cbd8f0] hover:bg-white/[0.12]"
+                  }`}
+                  title="Finish speaking and send now (Space)"
+                >
+                  <Send size={12} />
+                  {voiceCaptureMode === "manual" ? "Stop & Send" : "Send Now"}
+                </button>
+              )}
+
             <button
               type="button"
               onClick={() => void handlePauseResumeVoice()}
               className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-4 py-1.5 text-[12px] font-semibold transition-colors ${
                 voiceSessionActive && !voicePaused
-                  ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#edf2fa]"
+                  ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.18)] text-[#edf2fa]"
                   : "border-white/15 bg-white/[0.06] text-[#dce7fa] hover:bg-white/[0.12]"
               }`}
             >
               {!voiceSessionActive ? (
                 <>
                   <Mic size={13} />
-                  Start Listening
+                  {voiceCaptureMode === "meeting" ? "Start Meeting" : "Start Listening"}
                 </>
               ) : voicePaused ? (
                 <>
                   <Play size={13} />
-                  Resume
+                  {voiceCaptureMode === "manual" ? "Listen Again" : "Resume"}
                 </>
               ) : (
                 <>
@@ -2236,7 +3789,7 @@ export default function FloatingBarApp() {
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[rgba(255,125,141,0.3)] bg-[rgba(255,125,141,0.12)] px-4 py-1.5 text-[12px] font-semibold text-[#ff9aa8] hover:bg-[rgba(255,125,141,0.2)]"
               >
                 <MicOff size={13} />
-                End Session
+                End
               </button>
             )}
           </div>
@@ -2250,8 +3803,14 @@ export default function FloatingBarApp() {
     <div className="flex h-screen w-screen items-end justify-center p-0.5">
       <div
         key={`text-${appearKey}`}
-        className="aera-floating-enter flex max-h-full w-full flex-col overflow-hidden rounded-[22px] border border-[rgba(122,167,255,0.34)] bg-[rgba(11,18,34,0.96)] backdrop-blur-2xl"
+        style={floatingSurfaceStyle}
+        onDragEnter={handleHtmlDragEnter}
+        onDragOver={handleHtmlDragOver}
+        onDragLeave={handleHtmlDragLeave}
+        onDrop={handleHtmlDrop}
+        className="aera-floating-enter aera-floating-surface relative flex max-h-full w-full flex-col overflow-hidden rounded-[22px] border backdrop-blur-2xl"
       >
+        {renderDragOverlay(false)}
         {/* Compact Header Bar (draggable) */}
         <div
           onMouseDown={handleDragMouseDown}
@@ -2259,7 +3818,7 @@ export default function FloatingBarApp() {
         >
           <div className="flex min-w-0 items-center gap-1.5">
             <GripVertical size={13} className="shrink-0 text-[#667899]" />
-            <div className="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-[rgba(107,156,255,0.18)] text-[#9fc0ff]">
+            <div className="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-[rgba(var(--aera-accent-rgb),0.18)] text-[#9fc0ff]">
               <Sparkles size={13} />
             </div>
             <button
@@ -2300,7 +3859,7 @@ export default function FloatingBarApp() {
               onClick={() => setAutoMinimizeOnSend((v) => !v)}
               className={`cursor-pointer rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
                 autoMinimizeOnSend
-                  ? "border-[rgba(107,156,255,0.45)] bg-[rgba(107,156,255,0.18)] text-[#dce9ff]"
+                  ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.18)] text-[#dce9ff]"
                   : "border-white/[0.08] bg-white/[0.03] text-[#8ea1c2] hover:text-[#dce7fa]"
               }`}
               title="Automatically minimize to Mini Widget right after pressing Enter"
@@ -2368,12 +3927,20 @@ export default function FloatingBarApp() {
           </div>
         </div>
 
+        {/* Active Timer / Ringing Alarm Banner inside Expanded Text Mode */}
+        <div className="px-3.5 pt-1.5 empty:hidden">
+          <TimerAlarmOverlay compact />
+        </div>
+
         {/* Conversation Picker Drawer inside Expanded Text Mode */}
         {convPickerOpen && (
           <div className="border-b border-white/[0.07] px-3.5 py-2">
             {renderConversationPicker(false)}
           </div>
         )}
+
+        {/* Locked conversation inline unlock */}
+        {renderLockedConversationBanner(false)}
 
         {/* Conversation Area ABOVE Input Bar (grows upward, scrollable at max height) */}
         {messages.length > 0 && (
@@ -2389,6 +3956,7 @@ export default function FloatingBarApp() {
               return (
                 <div
                   key={msg.id}
+                  data-user-bubble={isUser ? "true" : undefined}
                   className={`flex max-w-[92%] flex-col gap-1 ${
                     isUser ? "self-end" : "self-start"
                   }`}
@@ -2406,7 +3974,7 @@ export default function FloatingBarApp() {
                           msg.isError
                             ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
                             : isUser
-                              ? "border-[rgba(114,152,255,0.22)] bg-[rgba(83,124,220,0.2)] whitespace-pre-wrap text-[#eef3fc]"
+                              ? "border-[rgba(var(--aera-accent-rgb),0.32)] bg-[rgba(var(--aera-accent-rgb),0.18)] whitespace-pre-wrap text-[#eef3fc]"
                               : "border-white/[0.08] bg-white/[0.04] text-[#e8edf8]"
                         }`}
                       >
@@ -2425,7 +3993,7 @@ export default function FloatingBarApp() {
                                 ))}
                               </div>
                             )}
-                            <span>{msg.content}</span>
+                            <MarkdownMessage content={msg.content} />
                           </div>
                         ) : (
                           <MarkdownMessage content={stripToolCallTags(msg.content)} />
@@ -2456,49 +4024,109 @@ export default function FloatingBarApp() {
         {renderPendingAttachments(false)}
 
         {/* Spotlight-style Input Bar at Bottom */}
-        <div className="flex shrink-0 items-end gap-2 border-t border-white/[0.06] bg-white/[0.025] px-3.5 py-2.5">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            value={input}
-            onPaste={(e) => handlePasteEvent(e, "expanded")}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                handleTextSubmit();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                closeFloatingBar();
-              }
-            }}
-            placeholder="Just ask Aera... (⌘V to paste files, Enter to send)"
-            disabled={isLoading}
-            className="max-h-[96px] min-h-[36px] flex-1 resize-none border-none bg-transparent py-1.5 font-sans text-[13.5px] leading-5 text-[#f1f5fd] outline-none placeholder:text-white/38"
-            autoComplete="off"
-            spellCheck={false}
-          />
+        <div className="flex shrink-0 flex-col border-t border-white/[0.06] bg-white/[0.025] px-3.5 pt-2 pb-2">
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              onPaste={(e) => handlePasteEvent(e, "expanded")}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (handleFormatShortcut(e, inputRef.current, input, setInput)) {
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleTextSubmit();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  closeFloatingBar();
+                }
+              }}
+              placeholder="Just ask Aera... (Drop or ⌘V files, Enter to send)"
+              disabled={isLoading}
+              className="max-h-[96px] min-h-[36px] flex-1 resize-none border-none bg-transparent py-1.5 font-sans text-[13.5px] leading-5 text-[#f1f5fd] outline-none placeholder:text-white/38"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-form-type="other"
+            />
 
-          {isLoading ? (
             <button
               type="button"
-              onClick={handleStopStream}
-              className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-[rgba(229,72,77,0.88)] text-white hover:bg-[rgba(229,72,77,1)]"
-              title="Stop generating"
+              onClick={() => {
+                setConvPickerOpen(false);
+                setMode("voice");
+                setLastExpandedMode("voice");
+                if (!voiceSessionRef.current) {
+                  void beginVoiceSession();
+                }
+              }}
+              className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border transition-colors ${
+                voiceSessionActive && !voicePaused
+                  ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#5eead4]"
+                  : "border-white/[0.1] bg-white/[0.05] text-[#c5d8ff] hover:bg-white/[0.12]"
+              }`}
+              title="Switch to Voice Mode (⌥⌘A)"
+              aria-label="Switch to Voice Mode"
             >
-              <Square size={12} fill="currentColor" />
+              <Mic size={15} />
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={handleTextSubmit}
-              disabled={!input.trim() && !hasReadyAttachments}
-              className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-[#527ff0] text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
-              title="Send message"
-            >
-              <Send size={14} />
-            </button>
-          )}
+
+            {isLoading ? (
+              <button
+                type="button"
+                onClick={handleStopStream}
+                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-[rgba(229,72,77,0.88)] text-white hover:bg-[rgba(229,72,77,1)]"
+                title="Stop generating"
+              >
+                <Square size={12} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleTextSubmit()}
+                disabled={!input.trim() && !hasReadyAttachments && pendingAttachments.length === 0}
+                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-accent text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+                title="Send message"
+              >
+                <Send size={14} />
+              </button>
+            )}
+          </div>
+
+          <div className="mt-1 flex items-center justify-between gap-2 pt-0.5">
+            <div className="flex items-center gap-0.5">
+              {(
+                [
+                  { id: "bold" as InlineFormatKind, label: "B", cls: "font-bold", title: "Bold (⌘B)" },
+                  { id: "italic" as InlineFormatKind, label: "I", cls: "italic", title: "Italic (⌘I)" },
+                  { id: "underline" as InlineFormatKind, label: "U", cls: "underline", title: "Underline (⌘U)" },
+                  { id: "strike" as InlineFormatKind, label: "S", cls: "line-through", title: "Strikethrough (⌘⇧S)" },
+                  { id: "code" as InlineFormatKind, label: "</>", cls: "font-mono text-[9.5px]", title: "Code (⌘E)" },
+                ] as const
+              ).map((fmt) => (
+                <button
+                  key={fmt.id}
+                  type="button"
+                  disabled={isLoading}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    applyInlineFormat(inputRef.current, input, setInput, fmt.id)
+                  }
+                  className={`grid h-5 min-w-5 cursor-pointer place-items-center rounded border border-transparent bg-transparent px-1 text-[10.5px] text-[#7f93b5] hover:border-white/10 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 ${fmt.cls}`}
+                  title={fmt.title}
+                >
+                  {fmt.label}
+                </button>
+              ))}
+            </div>
+            <span className="text-[10px] text-[#6d80a3]">
+              ⌘B/I/U format · Enter send
+            </span>
+          </div>
         </div>
       </div>
     </div>

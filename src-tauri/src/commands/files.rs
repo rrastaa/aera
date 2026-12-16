@@ -306,3 +306,63 @@ pub async fn generate_image_file(
     )
     .await
 }
+
+#[tauri::command]
+pub fn list_report_templates(
+    state: State<'_, AppState>,
+) -> Result<Vec<repo::ReportTemplateRecord>, String> {
+    repo::list_report_templates(&state.database)
+}
+
+#[tauri::command]
+pub fn save_report_template(
+    file_id: String,
+    name: String,
+    description: Option<String>,
+    default_output_format: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<repo::ReportTemplateRecord, String> {
+    let file = repo::get_file(&state.database, &file_id)?
+        .ok_or_else(|| "File not found in File Library.".to_string())?;
+    let ext = file.extension.to_ascii_lowercase();
+    if ext != "docx" && ext != "pdf" {
+        return Err("Report templates must be .docx or .pdf files.".to_string());
+    }
+
+    // Automatically run Python template inspection to cache its style & outline DNA
+    let profile_json =
+        match crate::files::python_reports::inspect_report_template(&state.database, &state.app_data_dir, &file_id) {
+            Ok(profile) => serde_json::to_string(&profile).ok(),
+            Err(_) => None,
+        };
+
+    repo::create_report_template(
+        &state.database,
+        &file_id,
+        &name,
+        description.as_deref(),
+        &ext,
+        default_output_format.as_deref().unwrap_or("same"),
+        profile_json.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn delete_report_template(
+    template_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    repo::delete_report_template(&state.database, &template_id)
+}
+
+#[tauri::command]
+pub fn inspect_report_template_command(
+    file_id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::files::python_reports::ReportTemplateProfile, String> {
+    crate::files::python_reports::inspect_report_template(
+        &state.database,
+        &state.app_data_dir,
+        &file_id,
+    )
+}

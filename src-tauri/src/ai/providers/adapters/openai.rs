@@ -580,6 +580,7 @@ mod tests {
                 },
             ],
             attachments: Vec::new(),
+            fast_mode: false,
         }
     }
 

@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import SolidSelect from "./SolidSelect";
+import TimersAlarmsPanel from "./TimersAlarmsPanel";
 import { emitToast } from "./ToastNotice";
 import {
   emitProductivityUpdated,
@@ -39,7 +40,7 @@ import {
   type ScheduleConflict,
 } from "../services/productivity";
 
-type SubTab = "calendar" | "planner";
+type SubTab = "calendar" | "planner" | "timers";
 type CalView = "day" | "week" | "month" | "agenda";
 
 const SOURCE_BADGE: Record<CalendarSource, { label: string; color: string }> = {
@@ -340,6 +341,7 @@ export default function SchedulingPage() {
           {[
             { id: "calendar" as SubTab, label: "Unified Calendar" },
             { id: "planner" as SubTab, label: `AI Planner (${proposals.length})` },
+            { id: "timers" as SubTab, label: "Timers & Alarms" },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -1027,6 +1029,7 @@ export default function SchedulingPage() {
           </div>
         </div>
       )}
+      {subTab === "timers" && <TimersAlarmsPanel />}
     </div>
   );
 }

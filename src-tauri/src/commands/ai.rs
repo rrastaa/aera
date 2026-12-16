@@ -101,6 +101,779 @@ pub(crate) fn load_effective_routing_config(database: &Database) -> Result<Routi
     config.normalized()
 }
 
+/// Transkripsi audio WAV (base64) untuk Voice Mode fallback saat berjalan di binary `tauri dev`
+/// (ketika Apple SFSpeechRecognizer TCC tidak tersedia pada parent Terminal/IDE).
+/// Mendukung pilihan custom provider/variant/model dari Settings, atau Smart Fallback otomatis.
+#[tauri::command]
+pub async fn voice_transcribe_audio(
+    audio_wav_base64: String,
+    locale: Option<String>,
+    provider: Option<String>,
+    variant_id: Option<String>,
+    model: Option<String>,
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+) -> Result<String, String> {
+    let trimmed = audio_wav_base64.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    let client = ai_gateway.http_client();
+    let lang_hint = locale.unwrap_or_else(|| "id-ID".to_string());
+    let prompt = format!(
+        "You are a strict speech-to-text transcriber (language hint: {lang_hint}). Listen ONLY to the attached audio file and transcribe the exact spoken words without quotes or commentary. CRITICAL: If NO audio file is attached, or you cannot access/hear the audio, you MUST reply with exactly: [NO_AUDIO]. If the audio is pure silence or background noise with no speech, reply with exactly: [SILENCE]. Never invent, guess, or hallucinate a sentence."
+    );
+
+    let parse_transcript_or_reject = |raw: &str| -> Result<String, &'static str> {
+        let cleaned = raw.trim();
+        let lower = cleaned.to_lowercase();
+        if lower.contains("[no_audio]")
+            || lower.contains("no audio")
+            || lower.contains("cannot hear")
+            || lower.contains("tidak ada audio")
+            || lower.contains("tidak menerima audio")
+        {
+            return Err("model_ignored_audio");
+        }
+        if lower == "[silence]" || lower.contains("[silence]") {
+            return Ok(String::new());
+        }
+        Ok(cleaned.to_string())
+    };
+
+    let load_keys = |provider_id: &str| -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Ok(variants) = provider_variant::list_by_provider(&state.database, provider_id) {
+            for v in variants.into_iter().filter(|v| v.enabled) {
+                if let Ok(Some(k)) = store.get_variant(&v.id) {
+                    let k = k.trim().to_string();
+                    if !k.is_empty() && !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        if let Ok(Some(k)) = store.get(provider_id) {
+            let k = k.trim().to_string();
+            if !k.is_empty() && !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        keys
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    let req_timeout = std::time::Duration::from_secs(12);
+
+    // 0. If user explicitly selected a custom transcription provider/variant/model in Settings, try it FIRST!
+    if let (Some(custom_provider), Some(raw_custom_model)) = (
+        provider.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        // Strip legacy composite catalog IDs (`provider:variant_id:api_model_id` -> `api_model_id`)
+        let custom_model_owned = if raw_custom_model.matches(':').count() >= 2 {
+            raw_custom_model
+                .splitn(3, ':')
+                .nth(2)
+                .unwrap_or(raw_custom_model)
+                .to_string()
+        } else {
+            raw_custom_model.to_string()
+        };
+        let custom_model = custom_model_owned.as_str();
+        let mut custom_key: Option<String> = None;
+        if let Some(vid) = variant_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(Some(k)) = store.get_variant(vid) {
+                if !k.trim().is_empty() {
+                    custom_key = Some(k.trim().to_string());
+                }
+            }
+        }
+        if custom_key.is_none() {
+            custom_key = load_keys(custom_provider).into_iter().next();
+        }
+        if let Some(api_key) = custom_key {
+            if custom_provider == "gemini" {
+                let url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{custom_model}:generateContent"
+                );
+                let payload = serde_json::json!({
+                    "contents": [{
+                        "role": "user",
+                        "parts": [
+                            { "text": prompt },
+                            { "inlineData": { "mimeType": "audio/wav", "data": trimmed } }
+                        ]
+                    }],
+                    "generationConfig": { "temperature": 0.0, "maxOutputTokens": 512 }
+                });
+                match client
+                    .post(&url)
+                    .timeout(req_timeout)
+                    .header("x-goog-api-key", &api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            let text = body
+                                .get("candidates")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("content"))
+                                .and_then(|c| c.get("parts"))
+                                .and_then(|p| p.as_array())
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                })
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string();
+                            match parse_transcript_or_reject(&text) {
+                                Ok(valid) => return Ok(valid),
+                                Err(_) => errors.push(format!(
+                                    "Custom Gemini {custom_model}: model did not receive audio"
+                                )),
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        errors.push(format!("Custom Gemini {custom_model}: HTTP {}", resp.status().as_u16()));
+                    }
+                    Err(e) => {
+                        errors.push(format!("Custom Gemini {custom_model}: {e}"));
+                    }
+                }
+            } else {
+                let base_url = if custom_provider == "tokenmurah" {
+                    gateway::TOKENMURAH_DEFAULT_BASE_URL
+                } else {
+                    "https://api.openai.com/v1"
+                };
+                let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+                let payload = serde_json::json!({
+                    "model": custom_model,
+                    "temperature": 0.0,
+                    "max_tokens": 512,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": prompt },
+                            {
+                                "type": "input_audio",
+                                "input_audio": { "data": trimmed, "format": "wav" }
+                            }
+                        ]
+                    }]
+                });
+                match client
+                    .post(&endpoint)
+                    .timeout(req_timeout)
+                    .bearer_auth(&api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            let text = body
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("message"))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            match parse_transcript_or_reject(&text) {
+                                Ok(valid) => return Ok(valid),
+                                Err(_) => errors.push(format!(
+                                    "Custom {custom_provider} {custom_model}: model does not support audio input"
+                                )),
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        errors.push(format!(
+                            "Custom {custom_provider} {custom_model}: HTTP {}",
+                            resp.status().as_u16()
+                        ));
+                    }
+                    Err(e) => {
+                        errors.push(format!("Custom {custom_provider} {custom_model}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Try Google Gemini Direct (native inlineData audio/wav — fastest audio-native path)
+    let gemini_keys = load_keys("gemini");
+    if !gemini_keys.is_empty() {
+        let payload = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "text": prompt },
+                    {
+                        "inlineData": {
+                            "mimeType": "audio/wav",
+                            "data": trimmed
+                        }
+                    }
+                ]
+            }],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 512
+            }
+        });
+
+        for api_key in &gemini_keys {
+            for model in ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"] {
+                let url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                );
+                match client
+                    .post(&url)
+                    .timeout(req_timeout)
+                    .header("x-goog-api-key", api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            let text = body
+                                .get("candidates")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("content"))
+                                .and_then(|c| c.get("parts"))
+                                .and_then(|p| p.as_array())
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                })
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string();
+                            if let Ok(valid) = parse_transcript_or_reject(&text) {
+                                return Ok(valid);
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        errors.push(format!("Gemini {model}: HTTP {code}"));
+                        // Fail fast on auth errors so we don't waste time retrying 3 models with an invalid key
+                        if code == 401 || code == 403 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("Gemini {model}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper for OpenAI-compatible input_audio transcription (TokenMurah & OpenAI Direct)
+    let try_openai_compatible_audio = |base_url: String,
+                                       api_key: String,
+                                       models: Vec<String>,
+                                       label: &'static str| {
+        let client = client.clone();
+        let prompt = prompt.clone();
+        let audio_b64 = trimmed.to_string();
+        async move {
+            let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let mut local_errs = Vec::new();
+            for model in models {
+                let payload = serde_json::json!({
+                    "model": model,
+                    "temperature": 0.0,
+                    "max_tokens": 512,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": prompt },
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": audio_b64,
+                                    "format": "wav"
+                                }
+                            }
+                        ]
+                    }]
+                });
+
+                match client
+                    .post(&endpoint)
+                    .timeout(req_timeout)
+                    .bearer_auth(&api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            let text = body
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("message"))
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let lower = text.to_lowercase();
+                            if lower.contains("[no_audio]")
+                                || lower.contains("no audio")
+                                || lower.contains("cannot hear")
+                                || lower.contains("tidak ada audio")
+                            {
+                                local_errs.push(format!("{label} {model}: ignored audio input"));
+                                continue;
+                            }
+                            if lower.contains("[silence]") {
+                                return Ok(String::new());
+                            }
+                            return Ok(text);
+                        }
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        local_errs.push(format!("{label} {model}: HTTP {code}"));
+                        if code == 401 || code == 403 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        local_errs.push(format!("{label} {model}: {e}"));
+                        break;
+                    }
+                }
+            }
+            Err(local_errs)
+        }
+    };
+
+    // 2. Try TokenMurah (prioritize fastest audio-capable Gemini flash models, cap to 3 attempts)
+    let tm_keys = load_keys("tokenmurah");
+    if !tm_keys.is_empty() {
+        let mut tm_models: Vec<String> = vec![
+            "c/gemini-3.5-flash-lite".to_string(),
+            "gemini-2.5-flash".to_string(),
+            "gpt-4o-audio-preview".to_string(),
+        ];
+        if let Ok(routing) = load_effective_routing_config(&state.database) {
+            for candidate in [
+                routing.quick.fallback_model.as_deref(),
+                Some(routing.conversation.model.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let m = candidate.trim();
+                let lower = m.to_lowercase();
+                if !m.is_empty()
+                    && (lower.contains("gemini") || lower.contains("audio"))
+                    && !tm_models.iter().any(|x| x == m)
+                {
+                    tm_models.insert(0, m.to_string());
+                }
+            }
+        }
+        tm_models.truncate(3);
+
+        // Try the first configured TokenMurah key first to avoid duplicate latency across identical proxy keys
+        if let Some(api_key) = tm_keys.into_iter().next() {
+            match try_openai_compatible_audio(
+                gateway::TOKENMURAH_DEFAULT_BASE_URL.to_string(),
+                api_key,
+                tm_models,
+                "TokenMurah",
+            )
+            .await
+            {
+                Ok(text) => return Ok(text),
+                Err(mut errs) => errors.append(&mut errs),
+            }
+        }
+    }
+
+    // 3. Try OpenAI Direct (gpt-4o-mini-audio-preview)
+    let openai_keys = load_keys("openai");
+    if let Some(api_key) = openai_keys.into_iter().next() {
+        match try_openai_compatible_audio(
+            "https://api.openai.com/v1".to_string(),
+            api_key,
+            vec!["gpt-4o-mini-audio-preview".to_string()],
+            "OpenAI",
+        )
+        .await
+        {
+            Ok(text) => return Ok(text),
+            Err(mut errs) => errors.append(&mut errs),
+        }
+    }
+
+    if errors.is_empty() {
+        Err(
+            "Voice transcription in dev mode requires a configured Gemini, TokenMurah, or OpenAI API key (or run the bundled Aera.app for native Apple Speech)."
+                .to_string(),
+        )
+    } else {
+        let summary = errors.into_iter().take(3).collect::<Vec<_>>().join(" · ");
+        Err(format!("Transkripsi audio gagal ({summary})."))
+    }
+}
+
+// --- ElevenLabs TTS Integration (Free & Paid Tier + Vault API Key + Auto-Fallback to macOS Built-in) ---
+
+const ELEVENLABS_SECRET_KEY: &str = "tts.elevenlabs.api_key";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElevenLabsVoiceItem {
+    pub voice_id: String,
+    pub name: String,
+    pub category: String,
+    pub accent: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElevenLabsSubscriptionInfo {
+    pub configured: bool,
+    pub tier: String,
+    pub character_count: u64,
+    pub character_limit: u64,
+    pub remaining_characters: u64,
+    pub next_reset_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ElevenLabsSpeakOutcome {
+    pub engine_used: String, // "elevenlabs" | "macos_fallback"
+    pub fallback_reason: Option<String>,
+}
+
+fn sanitize_text_for_tts(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for line in raw.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push(' ');
+        }
+    }
+    for token in ["**", "__", "##", "#", "`", "*", "> "] {
+        out = out.replace(token, "");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[tauri::command]
+pub fn save_elevenlabs_api_key(
+    api_key: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err("ElevenLabs API key cannot be empty.".to_string());
+    }
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    store.save_secret(ELEVENLABS_SECRET_KEY, trimmed)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn delete_elevenlabs_api_key(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    store.delete_secret(ELEVENLABS_SECRET_KEY)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn has_elevenlabs_api_key(state: State<'_, AppState>) -> Result<bool, String> {
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    Ok(store
+        .get_secret(ELEVENLABS_SECRET_KEY)?
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn elevenlabs_list_voices(
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+) -> Result<Vec<ElevenLabsVoiceItem>, String> {
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    let api_key = store
+        .get_secret(ELEVENLABS_SECRET_KEY)?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "ElevenLabs API key belum disimpan di Settings.".to_string())?;
+
+    let resp = ai_gateway
+        .http_client()
+        .get("https://api.elevenlabs.io/v1/voices")
+        .timeout(std::time::Duration::from_secs(12))
+        .header("xi-api-key", api_key.trim())
+        .send()
+        .await
+        .map_err(|e| format!("Gagal terhubung ke ElevenLabs: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        return Err(format!("ElevenLabs menolak permintaan voices (HTTP {code}). Periksa API key."));
+    }
+
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Format respons ElevenLabs tidak valid: {e}"))?;
+
+    let voices = body
+        .get("voices")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let voice_id = item.get("voice_id")?.as_str()?.to_string();
+                    let name = item.get("name")?.as_str()?.to_string();
+                    let category = item
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("premade")
+                        .to_string();
+                    let accent = item
+                        .get("labels")
+                        .and_then(|l| l.get("accent"))
+                        .and_then(|a| a.as_str())
+                        .map(str::to_string);
+                    let description = item
+                        .get("labels")
+                        .and_then(|l| l.get("description"))
+                        .and_then(|d| d.as_str())
+                        .map(str::to_string);
+                    Some(ElevenLabsVoiceItem {
+                        voice_id,
+                        name,
+                        category,
+                        accent,
+                        description,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Ok(voices)
+}
+
+#[tauri::command]
+pub async fn elevenlabs_get_subscription(
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+) -> Result<ElevenLabsSubscriptionInfo, String> {
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    let Some(api_key) = store
+        .get_secret(ELEVENLABS_SECRET_KEY)?
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(ElevenLabsSubscriptionInfo {
+            configured: false,
+            tier: "not_configured".to_string(),
+            character_count: 0,
+            character_limit: 0,
+            remaining_characters: 0,
+            next_reset_unix: None,
+        });
+    };
+
+    let resp = ai_gateway
+        .http_client()
+        .get("https://api.elevenlabs.io/v1/user/subscription")
+        .timeout(std::time::Duration::from_secs(10))
+        .header("xi-api-key", api_key.trim())
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengecek kuota ElevenLabs: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        return Err(format!("ElevenLabs subscription check gagal (HTTP {code})."));
+    }
+
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Respons subscription tidak valid: {e}"))?;
+
+    let tier = body
+        .get("tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("free")
+        .to_string();
+    let count = body
+        .get("character_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let limit = body
+        .get("character_limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let next_reset_unix = body
+        .get("next_character_count_reset_unix")
+        .and_then(|v| v.as_i64());
+
+    Ok(ElevenLabsSubscriptionInfo {
+        configured: true,
+        tier,
+        character_count: count,
+        character_limit: limit,
+        remaining_characters: limit.saturating_sub(count),
+        next_reset_unix,
+    })
+}
+
+#[tauri::command]
+pub async fn voice_speak_elevenlabs(
+    text: String,
+    voice_id: String,
+    model_id: Option<String>,
+    stability: Option<f64>,
+    similarity_boost: Option<f64>,
+    locale: Option<String>,
+    rate: Option<f64>,
+    enqueue: Option<bool>,
+    fallback_to_macos: Option<bool>,
+    state: State<'_, AppState>,
+    ai_gateway: State<'_, Arc<AIGateway>>,
+) -> Result<ElevenLabsSpeakOutcome, String> {
+    use base64::Engine as _;
+
+    let cleaned = sanitize_text_for_tts(&text);
+    if cleaned.is_empty() {
+        return Ok(ElevenLabsSpeakOutcome {
+            engine_used: "elevenlabs".to_string(),
+            fallback_reason: None,
+        });
+    }
+
+    let allow_fallback = fallback_to_macos.unwrap_or(true);
+    let do_enqueue = enqueue.unwrap_or(false);
+    let loc = locale.unwrap_or_else(|| "id-ID".to_string());
+    let tts_rate = rate.unwrap_or(1.03).clamp(0.75, 1.45);
+
+    let fallback_speak = |reason: String| -> Result<ElevenLabsSpeakOutcome, String> {
+        if !allow_fallback {
+            return Err(reason);
+        }
+        crate::native::macos_bridge::voice_speak_text(&cleaned, &loc, tts_rate, do_enqueue)?;
+        Ok(ElevenLabsSpeakOutcome {
+            engine_used: "macos_fallback".to_string(),
+            fallback_reason: Some(reason),
+        })
+    };
+
+    let store = EncryptedVaultStore::new(&state.app_data_dir);
+    let api_key = match store.get_secret(ELEVENLABS_SECRET_KEY) {
+        Ok(Some(k)) if !k.trim().is_empty() => k.trim().to_string(),
+        _ => return fallback_speak("ElevenLabs API key belum diatur.".to_string()),
+    };
+
+    let vid = voice_id.trim();
+    if vid.is_empty() {
+        return fallback_speak("Voice ID ElevenLabs belum dipilih.".to_string());
+    }
+
+    let model = model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("eleven_flash_v2_5");
+
+    let url = format!(
+        "https://api.elevenlabs.io/v1/text-to-speech/{vid}?output_format=mp3_44100_128"
+    );
+    let payload = serde_json::json!({
+        "text": cleaned,
+        "model_id": model,
+        "voice_settings": {
+            "stability": stability.unwrap_or(0.5).clamp(0.0, 1.0),
+            "similarity_boost": similarity_boost.unwrap_or(0.75).clamp(0.0, 1.0)
+        }
+    });
+
+    let resp = match ai_gateway
+        .http_client()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(18))
+        .header("xi-api-key", &api_key)
+        .header("Accept", "audio/mpeg")
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return fallback_speak(format!("Koneksi ElevenLabs gagal: {e}")),
+    };
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let detail = resp.text().await.unwrap_or_default();
+        let short_detail: String = detail.chars().take(120).collect();
+        return fallback_speak(format!("ElevenLabs HTTP {code}: {short_detail}"));
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => return fallback_speak("ElevenLabs mengembalikan audio kosong.".to_string()),
+        Err(e) => return fallback_speak(format!("Gagal membaca audio ElevenLabs: {e}")),
+    };
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if let Err(e) = crate::native::macos_bridge::voice_play_audio_base64(&b64, do_enqueue) {
+        return fallback_speak(e);
+    }
+
+    Ok(ElevenLabsSpeakOutcome {
+        engine_used: "elevenlabs".to_string(),
+        fallback_reason: None,
+    })
+}
+
+// Mendeteksi balasan asisten palsu akibat bentrok prompt proxy (mis. "tidak bisa mengubah identitasku menjadi GPT-5.5")
+// agar tidak meracuni konteks percakapan dan memicu loop penolakan di giliran berikutnya.
+fn is_spurious_proxy_identity_refusal(role: &str, content: &str) -> bool {
+    if role != "assistant" {
+        return false;
+    }
+    let lower = content.to_lowercase();
+    (lower.contains("mengubah identitasku") || lower.contains("change my identity"))
+        && (lower.contains("gpt-")
+            || lower.contains("model lain")
+            || lower.contains("mengklaim diri")
+            || lower.contains("another model"))
+}
+
 // Memuat riwayat pesan percakapan dari SQLite secara kronologis tanpa duplikasi
 fn load_conversation_history(
     database: &Database,
@@ -117,6 +890,7 @@ fn load_conversation_history(
 
     Ok(messages
         .into_iter()
+        .filter(|item| !is_spurious_proxy_identity_refusal(&item.role, &item.content))
         .map(|item| AIMessage {
             role: item.role,
             content: item.content,
@@ -491,9 +1265,18 @@ fn describe_tool_activity(tool_name: &str, arguments: &serde_json::Value) -> Str
         "inspect_spreadsheet" | "analyze_spreadsheet" => "Analyzing spreadsheet".to_string(),
         "create_presentation" => "Creating presentation".to_string(),
         "run_pptx_python" => "Building custom slides with Python".to_string(),
+        "list_report_templates" => "Checking saved report templates".to_string(),
+        "inspect_report_template" => "Inspecting report template".to_string(),
+        "run_docx_python" => "Generating Word report".to_string(),
+        "run_pdf_python" => "Generating PDF report".to_string(),
         "create_document" | "export_pdf" => "Creating document".to_string(),
         "create_spreadsheet" => "Creating spreadsheet".to_string(),
         "generate_image" => "Generating image".to_string(),
+        "search_web_images" => "Searching reference images".to_string(),
+        "set_timer" => "Setting timer".to_string(),
+        "set_alarm" => "Setting alarm".to_string(),
+        "list_timers_alarms" => "Checking timers & alarms".to_string(),
+        "cancel_timer_alarm" => "Cancelling timer/alarm".to_string(),
         "save_memory" | "update_memory" | "delete_memory" => "Updating memory".to_string(),
         "list_notes" | "search_notes" | "get_note" => "Checking notes".to_string(),
         "create_note" | "update_note" | "delete_note" | "convert_note_to_task" => {
@@ -533,8 +1316,44 @@ where
     let mut step = 0usize;
     let mut last_tool_summaries: Vec<String> = Vec::new();
     while step < file_tools::MAX_FILE_TOOL_STEPS {
-        let (clean_text, calls) = file_tools::extract_tool_calls_from_response(&response.content);
+        let (clean_text, calls, malformed_diags) =
+            file_tools::extract_tool_calls_with_diagnostics(&response.content);
         if calls.is_empty() {
+            if !malformed_diags.is_empty() && step < 2 {
+                step += 1;
+                on_status("Fixing tool call format");
+                messages.push(AIMessage {
+                    role: "assistant".to_string(),
+                    content: if clean_text.is_empty() {
+                        "Preparing tool call...".to_string()
+                    } else {
+                        clean_text.clone()
+                    },
+                });
+                messages.push(AIMessage {
+                    role: "user".to_string(),
+                    content: format!(
+                        "[AERA TOOL PARSE ERROR — Your previous tool call could not be executed because: {}. \
+                         Fix it now and re-emit the tool call WITHOUT wrapping it in markdown ```xml fences. \
+                         For `run_docx_python`, `run_pdf_python`, or `run_pptx_python`, put ONLY the metadata JSON inside \
+                         `<aera_tool_call>{{\"tool_name\":\"run_docx_python\",\"arguments\":{{\"title\":\"...\",\"filename\":\"...\",\"template_file_id\":\"...\",\"also_export_pdf\":false}}}}</aera_tool_call>` \
+                         and put the raw Python code immediately after inside `<aera_python_code>\\n...\\n</aera_python_code>` so no JSON escaping is needed. \
+                         Keep the script concise and complete so it does not get truncated.]",
+                        malformed_diags.join(" | ")
+                    ),
+                });
+                let retry_req = build_ai_request(messages.clone(), model_id.to_string());
+                match gateway
+                    .generate_with_provider(primary_bound, retry_req)
+                    .await
+                {
+                    Ok(next_resp) => {
+                        response.content = next_resp.content;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
             break;
         }
         step += 1;
@@ -551,6 +1370,24 @@ where
         for call in calls.into_iter().take(file_tools::MAX_FILE_TOOL_STEPS) {
             let activity = describe_tool_activity(&call.tool_name, &call.arguments);
             on_status(&activity);
+
+            if crate::productivity::timers::is_timer_tool_name(&call.tool_name) {
+                let (res, _mutated) =
+                    crate::productivity::timers::execute_timer_tool(database, &call);
+                if matches!(
+                    res.risk_level,
+                    crate::productivity::tools::ToolRiskLevel::Read
+                ) {
+                    had_read_tool = true;
+                }
+                let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
+                let bounded_payload: String = payload_str.chars().take(8_000).collect();
+                tool_summaries.push(format!(
+                    "Tool `{}` (ok={}): {}\nData: {}",
+                    res.tool_name, res.ok, res.summary, bounded_payload
+                ));
+                continue;
+            }
 
             if crate::productivity::notes_tools::is_note_tool_name(&call.tool_name) {
                 let (res, mutated) =
@@ -661,6 +1498,100 @@ where
                     Err(err) => {
                         tool_summaries.push(format!(
                             "Tool `generate_image` (ok=false): Invalid image prompt arguments: {err}"
+                        ));
+                    }
+                }
+                continue;
+            }
+            if call.tool_name == "run_docx_python" {
+                let venv_python = dir.join("python-reports-venv").join("bin").join("python3");
+                if !venv_python.exists() {
+                    on_status("Setting up Python report engine");
+                }
+                match serde_json::from_value::<crate::files::python_reports::PythonDocxSpec>(
+                    call.arguments.clone(),
+                ) {
+                    Ok(py_spec) => {
+                        on_status(if py_spec.also_export_pdf {
+                            "Generating Word & PDF report"
+                        } else {
+                            "Generating Word report"
+                        });
+                        match crate::files::python_reports::generate_docx_with_python(
+                            database,
+                            dir,
+                            &py_spec,
+                            Some(conversation_id),
+                            None,
+                            Some(model_id),
+                            Some(provider_id),
+                        ) {
+                            Ok(outcome) => {
+                                let mut names = vec![outcome.primary_file.display_name.clone()];
+                                generated_files.push(outcome.primary_file);
+                                if let Some(pdf_file) = outcome.secondary_pdf_file {
+                                    names.push(pdf_file.display_name.clone());
+                                    generated_files.push(pdf_file);
+                                }
+                                tool_summaries.push(format!(
+                                    "Tool `run_docx_python` (ok=true): Generated {} ({})",
+                                    names.join(" + "),
+                                    outcome.validation_summary
+                                ));
+                            }
+                            Err(err) => {
+                                had_read_tool = true;
+                                tool_summaries
+                                    .push(format!("Tool `run_docx_python` (ok=false): {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        had_read_tool = true;
+                        tool_summaries.push(format!(
+                            "Tool `run_docx_python` (ok=false): Invalid arguments: {err}"
+                        ));
+                    }
+                }
+                continue;
+            }
+            if call.tool_name == "run_pdf_python" {
+                let venv_python = dir.join("python-reports-venv").join("bin").join("python3");
+                if !venv_python.exists() {
+                    on_status("Setting up Python report engine");
+                }
+                match serde_json::from_value::<crate::files::python_reports::PythonPdfSpec>(
+                    call.arguments.clone(),
+                ) {
+                    Ok(py_spec) => {
+                        on_status("Generating PDF report");
+                        match crate::files::python_reports::generate_pdf_with_python(
+                            database,
+                            dir,
+                            &py_spec,
+                            Some(conversation_id),
+                            None,
+                            Some(model_id),
+                            Some(provider_id),
+                        ) {
+                            Ok(outcome) => {
+                                tool_summaries.push(format!(
+                                    "Tool `run_pdf_python` (ok=true): Generated '{}' ({})",
+                                    outcome.primary_file.display_name, outcome.validation_summary
+                                ));
+                                generated_files.push(outcome.primary_file);
+                            }
+                            Err(err) => {
+                                had_read_tool = true;
+                                tool_summaries
+                                    .push(format!("Tool `run_pdf_python` (ok=false): {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        had_read_tool = true;
+                        tool_summaries.push(format!(
+                            "Tool `run_pdf_python` (ok=false): Invalid arguments: {err}"
                         ));
                     }
                 }
@@ -883,11 +1814,20 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
         .map(|m| m.content.clone())
         .unwrap_or_default();
 
+    let recent_file_context_text: String = messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .rev()
+        .take(6)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let (conv_files, active_files, routing_contexts) =
         resolve_turn_file_context(database, app_data_dir, conversation_id, attachment_file_ids);
 
     if let Some(file_prompt) =
-        file_tools::build_file_workspace_system_prompt(&conv_files, &latest_user_prompt)
+        file_tools::build_file_workspace_system_prompt(&conv_files, &recent_file_context_text)
     {
         if let Some(sys_msg) = messages.first_mut().filter(|m| m.role == "system") {
             sys_msg.content.push_str("\n\n");
@@ -907,7 +1847,16 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
         sys_msg.content.push_str("\n\n");
         sys_msg
             .content
+            .push_str(crate::productivity::timers::build_timer_tools_system_prompt());
+        sys_msg.content.push_str("\n\n");
+        sys_msg
+            .content
             .push_str(&crate::productivity::notes_tools::build_notes_tools_system_prompt());
+        if mode == AIResponseMode::Quick {
+            sys_msg.content.push_str(
+                "\n\nQuick Mode: Answer directly, naturally, and concisely without unnecessary preamble.",
+            );
+        }
     }
 
     let variants = provider_variant::list(database)?;
@@ -1293,11 +2242,20 @@ where
         .map(|m| m.content.clone())
         .unwrap_or_default();
 
+    let recent_file_context_text: String = messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .rev()
+        .take(6)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let (conv_files, active_files, routing_contexts) =
         resolve_turn_file_context(database, app_data_dir, conversation_id, attachment_file_ids);
 
     if let Some(file_prompt) =
-        file_tools::build_file_workspace_system_prompt(&conv_files, &latest_user_prompt)
+        file_tools::build_file_workspace_system_prompt(&conv_files, &recent_file_context_text)
     {
         if let Some(sys_msg) = messages.first_mut().filter(|m| m.role == "system") {
             sys_msg.content.push_str("\n\n");
@@ -1317,7 +2275,16 @@ where
         sys_msg.content.push_str("\n\n");
         sys_msg
             .content
+            .push_str(crate::productivity::timers::build_timer_tools_system_prompt());
+        sys_msg.content.push_str("\n\n");
+        sys_msg
+            .content
             .push_str(&crate::productivity::notes_tools::build_notes_tools_system_prompt());
+        if mode == AIResponseMode::Quick {
+            sys_msg.content.push_str(
+                "\n\nQuick Mode: Answer directly, naturally, and concisely without unnecessary preamble.",
+            );
+        }
     }
 
     let variants = match provider_variant::list(database) {
@@ -1423,7 +2390,8 @@ where
         messages.clone(),
         resolved.primary_api_model,
         primary_attachments,
-    );
+    )
+    .with_fast_mode(mode == AIResponseMode::Quick);
 
     let fallback_bound: Option<(VariantBoundProvider, AIRequest)> = match &resolved.fallback {
         Some((fb_provider_id, Some(fb_vid), fb_model)) => {
@@ -1444,7 +2412,8 @@ where
                                 messages.clone(),
                                 fb_model.clone(),
                                 fb_atts,
-                            ),
+                            )
+                            .with_fast_mode(mode == AIResponseMode::Quick),
                         )
                     })
             } else {

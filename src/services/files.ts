@@ -204,3 +204,81 @@ export async function generateImageFile(
 export async function openStoredFile(fileId: string): Promise<string> {
   return await invoke<string>("open_stored_file", { fileId });
 }
+
+// ============================================================
+// REPORT TEMPLATES SERVICE
+// ============================================================
+
+export type ReportOutputFormat = "docx" | "pdf" | "both" | "same";
+
+export interface ReportTemplateProfile {
+  file_id: string;
+  filename: string;
+  format: "docx" | "pdf";
+  page_size: string;
+  margins_cm: { top?: number; bottom?: number; left?: number; right?: number };
+  primary_font: string;
+  line_spacing: string;
+  page_count: number;
+  table_count: number;
+  image_count: number;
+  headers: string[];
+  footers: string[];
+  placeholders: string[];
+  headings: { index?: number; page?: number; style?: string; text: string; font?: string | null; size_pt?: number | null }[];
+  sample_paragraphs: { index?: number; page?: number; style?: string; text: string }[];
+  summary: string;
+}
+
+export interface ReportTemplateRecord {
+  id: string;
+  file_id: string;
+  name: string;
+  description: string | null;
+  template_format: "docx" | "pdf";
+  default_output_format: ReportOutputFormat;
+  profile_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export const SELECT_REPORT_TEMPLATE_EVENT = "aera:select-report-template";
+export const REPORT_TEMPLATES_UPDATED_EVENT = "aera:report-templates-updated";
+
+export async function listReportTemplates(): Promise<ReportTemplateRecord[]> {
+  return await invoke<ReportTemplateRecord[]>("list_report_templates");
+}
+
+export async function saveReportTemplate(
+  fileId: string,
+  name: string,
+  description?: string | null,
+  defaultOutputFormat: ReportOutputFormat = "same",
+): Promise<ReportTemplateRecord> {
+  const rec = await invoke<ReportTemplateRecord>("save_report_template", {
+    fileId,
+    name,
+    description: description ?? null,
+    defaultOutputFormat,
+  });
+  window.dispatchEvent(new Event(REPORT_TEMPLATES_UPDATED_EVENT));
+  return rec;
+}
+
+export async function deleteReportTemplate(templateId: string): Promise<void> {
+  await invoke<void>("delete_report_template", { templateId });
+  window.dispatchEvent(new Event(REPORT_TEMPLATES_UPDATED_EVENT));
+}
+
+export async function inspectReportTemplate(fileId: string): Promise<ReportTemplateProfile> {
+  return await invoke<ReportTemplateProfile>("inspect_report_template_command", { fileId });
+}
+
+export function parseTemplateProfile(jsonStr: string | null): ReportTemplateProfile | null {
+  if (!jsonStr) return null;
+  try {
+    return JSON.parse(jsonStr) as ReportTemplateProfile;
+  } catch {
+    return null;
+  }
+}

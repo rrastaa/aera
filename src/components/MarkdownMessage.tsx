@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
-import { Check, CheckCircle2, Copy, RotateCcw, Send, XCircle } from "lucide-react";
+import { Check, CheckCircle2, Copy, ExternalLink, Maximize2, RotateCcw, Send, X, XCircle } from "lucide-react";
 import "highlight.js/styles/github-dark.css";
 import "katex/dist/katex.min.css";
 
@@ -46,6 +46,10 @@ function sanitizeHref(url: string): string {
   if (!trimmed) return "";
 
   if (trimmed.startsWith("#") || trimmed.startsWith("/")) {
+    return trimmed;
+  }
+
+  if (trimmed === "aera-underline://u") {
     return trimmed;
   }
 
@@ -244,7 +248,12 @@ function sanitizeNonCodeProse(segment: string): string {
     .replace(/<icon\b[^>]*\/?>/gi, (tag) => mapWidgetIcon(tag))
     .replace(/<(?:badge|pill|chip)\b[^>]*>([\s\S]*?)<\/(?:badge|pill|chip)>/gi, " `$1` ")
     .replace(/<title\b[^>]*>([\s\S]*?)<\/title>/gi, "**$1**")
-    .replace(/<text\b[^>]*>([\s\S]*?)<\/text>/gi, "$1");
+    .replace(/<text\b[^>]*>([\s\S]*?)<\/text>/gi, "$1")
+    .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, "**$1**")
+    .replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, "*$1*")
+    .replace(/<(?:s|del|strike)\b[^>]*>([\s\S]*?)<\/(?:s|del|strike)>/gi, "~~$1~~")
+    .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, "[$1](aera-underline://u)")
+    .replace(/\+\+([^\n+][\s\S]*?[^\n+]|[^\n+])\+\+/g, "[$1](aera-underline://u)");
 
   // 3. Gabungkan `<row>...</row>` sederhana (seperti skor pertandingan) menjadi 1 baris horizontal rapi
   out = out.replace(/<row\b[^>]*>([\s\S]*?)<\/row>/gi, (full, inner: string) => {
@@ -610,6 +619,118 @@ function CodeBlock({
   );
 }
 
+function InlineReferenceImage({ src, alt }: { src?: string; alt?: string }) {
+  const [failed, setFailed] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
+
+  const safeSrc = src ? sanitizeHref(src) : "";
+  if (!safeSrc || (!safeSrc.startsWith("https://") && !safeSrc.startsWith("http://"))) {
+    return null;
+  }
+
+  let domain = "web";
+  try {
+    domain = new URL(safeSrc).hostname.replace(/^www\./, "");
+  } catch {
+    // ignore
+  }
+
+  const caption = (alt || "").trim();
+
+  if (failed) {
+    return (
+      <a
+        href={safeSrc}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="my-2 inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11.5px] text-accent no-underline hover:bg-white/[0.08]"
+      >
+        <ExternalLink size={12} />
+        <span>{caption || "Open reference image"}</span>
+        <span className="text-[10.5px] text-text-muted">({domain})</span>
+      </a>
+    );
+  }
+
+  return (
+    <>
+      <span className="my-2.5 block w-full max-w-[440px] overflow-hidden rounded-xl border border-white/12 bg-[rgba(10,16,30,0.75)] shadow-[0_8px_24px_rgba(0,0,0,0.28)]">
+        <button
+          type="button"
+          onClick={() => setZoomed(true)}
+          className="group relative block w-full cursor-zoom-in border-none bg-black/25 p-0 text-left"
+          title="Click to zoom reference image"
+        >
+          <img
+            src={safeSrc}
+            alt={caption || "Reference image"}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setFailed(true)}
+            className="block max-h-[260px] w-full object-contain bg-black/20"
+          />
+          <span className="pointer-events-none absolute top-2 right-2 grid h-7 w-7 place-items-center rounded-lg bg-black/60 text-white/85 opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100">
+            <Maximize2 size={13} />
+          </span>
+        </button>
+        <span className="flex items-center justify-between gap-2 border-t border-white/[0.07] px-3 py-1.5 text-[11px] text-[#a9bbd9]">
+          <span className="min-w-0 truncate font-medium">
+            {caption || "Reference image"}
+          </span>
+          <a
+            href={safeSrc}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-accent no-underline hover:underline"
+          >
+            <span>{domain}</span>
+            <ExternalLink size={10} />
+          </a>
+        </span>
+      </span>
+
+      {zoomed && (
+        <span
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
+          onClick={() => setZoomed(false)}
+        >
+          <span
+            className="relative flex max-h-[90vh] max-w-[90vw] flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0d1526] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setZoomed(false)}
+              className="absolute top-3 right-3 z-10 grid h-8 w-8 cursor-pointer place-items-center rounded-full bg-black/65 text-white hover:bg-black/85"
+              aria-label="Close image preview"
+            >
+              <X size={15} />
+            </button>
+            <img
+              src={safeSrc}
+              alt={caption || "Reference image"}
+              referrerPolicy="no-referrer"
+              className="max-h-[80vh] max-w-[86vw] object-contain bg-black/30"
+            />
+            <span className="flex items-center justify-between gap-3 border-t border-white/10 px-4 py-2.5 text-[12px] text-[#dce7fa]">
+              <span className="truncate">{caption || "Reference image"}</span>
+              <a
+                href={safeSrc}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 text-accent no-underline hover:underline"
+              >
+                <span>{domain}</span>
+                <ExternalLink size={11} />
+              </a>
+            </span>
+          </span>
+        </span>
+      )}
+    </>
+  );
+}
+
 // Merender Markdown asisten secara aman tanpa raw HTML maupun tag UI eksternal yang bocor
 const MarkdownMessage = memo(function MarkdownMessage({
   content,
@@ -645,7 +766,17 @@ const MarkdownMessage = memo(function MarkdownMessage({
           blockquote({ children }) {
             return <blockquote>{children}</blockquote>;
           },
+          img({ src, alt }) {
+            return <InlineReferenceImage src={src} alt={alt} />;
+          },
           a({ href, children, ...props }) {
+            if (href === "aera-underline://u") {
+              return (
+                <u className="underline decoration-current underline-offset-2">
+                  {children}
+                </u>
+              );
+            }
             const safeHref = href ? sanitizeHref(urlOrHref(href)) : "";
             if (!safeHref) {
               return <span className="markdown-unsafe-link">{children}</span>;

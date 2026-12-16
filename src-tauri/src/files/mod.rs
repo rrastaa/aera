@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod generator;
 pub mod image_gen;
 pub mod python_pptx;
+pub mod python_reports;
 pub mod security;
 pub mod storage;
 pub mod tools;

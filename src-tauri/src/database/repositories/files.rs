@@ -588,3 +588,129 @@ pub fn finish_generation_job(
     .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+// ============================================================
+// REPORT TEMPLATES REPOSITORY
+// ============================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportTemplateRecord {
+    pub id: String,
+    pub file_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub template_format: String, // "docx" | "pdf"
+    pub default_output_format: String, // "docx" | "pdf" | "both" | "same"
+    pub profile_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn map_report_template_row(row: &rusqlite::Row<'_>) -> Result<ReportTemplateRecord, rusqlite::Error> {
+    Ok(ReportTemplateRecord {
+        id: row.get(0)?,
+        file_id: row.get(1)?,
+        name: row.get(2)?,
+        description: row.get(3)?,
+        template_format: row.get(4)?,
+        default_output_format: row.get(5)?,
+        profile_json: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+pub fn create_report_template(
+    db: &Database,
+    file_id: &str,
+    name: &str,
+    description: Option<&str>,
+    template_format: &str,
+    default_output_format: &str,
+    profile_json: Option<&str>,
+) -> Result<ReportTemplateRecord, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("Template name cannot be empty.".to_string());
+    }
+    let fmt = match template_format.trim().to_ascii_lowercase().as_str() {
+        "docx" => "docx",
+        "pdf" => "pdf",
+        other => return Err(format!("Unsupported template format '{other}'. Use .docx or .pdf.")),
+    };
+    let out_fmt = match default_output_format.trim().to_ascii_lowercase().as_str() {
+        "docx" => "docx",
+        "pdf" => "pdf",
+        "both" => "both",
+        _ => "same",
+    };
+
+    let id = Uuid::new_v4().to_string();
+    let conn = db.connection().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO report_templates (id, file_id, name, description, template_format, default_output_format, profile_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            file_id,
+            clean_name,
+            description.map(str::trim).filter(|s| !s.is_empty()),
+            fmt,
+            out_fmt,
+            profile_json
+        ],
+    )
+    .map_err(|e| format!("Failed saving report template: {e}"))?;
+
+    conn.query_row(
+        "SELECT id, file_id, name, description, template_format, default_output_format, profile_json, created_at, updated_at
+         FROM report_templates WHERE id = ?1",
+        params![id],
+        map_report_template_row,
+    )
+    .map_err(|e| format!("Failed loading created report template: {e}"))
+}
+
+pub fn list_report_templates(db: &Database) -> Result<Vec<ReportTemplateRecord>, String> {
+    let conn = db.connection().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, file_id, name, description, template_format, default_output_format, profile_json, created_at, updated_at
+             FROM report_templates
+             ORDER BY updated_at DESC, created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], map_report_template_row)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        if let Ok(rec) = r {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub fn get_report_template(
+    db: &Database,
+    template_id: &str,
+) -> Result<Option<ReportTemplateRecord>, String> {
+    let conn = db.connection().map_err(|e| e.to_string())?;
+    conn.query_row(
+        "SELECT id, file_id, name, description, template_format, default_output_format, profile_json, created_at, updated_at
+         FROM report_templates WHERE id = ?1",
+        params![template_id],
+        map_report_template_row,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub fn delete_report_template(db: &Database, template_id: &str) -> Result<(), String> {
+    let conn = db.connection().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM report_templates WHERE id = ?1", params![template_id])
+        .map_err(|e| format!("Failed deleting report template: {e}"))?;
+    Ok(())
+}

@@ -33,6 +33,21 @@ struct GeminiGenerateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     system_instruction: Option<GeminiInstruction>,
     contents: Vec<GeminiContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_config: Option<GeminiGenerationConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiGenerationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiThinkingConfig {
+    thinking_budget: u32,
 }
 
 #[derive(Serialize)]
@@ -145,13 +160,22 @@ fn sanitize_model_id(raw: &str) -> Result<&str, AIError> {
 
 /// Memisahkan pesan `system` ke `systemInstruction` dan memetakan `assistant` -> `model` sesuai kontrak Gemini API.
 #[cfg_attr(not(test), allow(dead_code))]
-fn build_gemini_payload(messages: &[AIMessage]) -> Result<GeminiGenerateRequest, AIError> {
-    build_gemini_payload_with_attachments(messages, &[])
+fn supports_zero_thinking_budget(model: &str) -> bool {
+    let lower = model.trim().to_lowercase();
+    (lower.contains("gemini-2.5-flash") || lower.contains("gemini-3") && lower.contains("flash"))
+        && !lower.contains("thinking")
 }
 
-fn build_gemini_payload_with_attachments(
+#[cfg(test)]
+fn build_gemini_payload(messages: &[AIMessage]) -> Result<GeminiGenerateRequest, AIError> {
+    build_gemini_payload_with_options(messages, &[], "", false)
+}
+
+fn build_gemini_payload_with_options(
     messages: &[AIMessage],
     attachments: &[AIFileAttachment],
+    model: &str,
+    fast_mode: bool,
 ) -> Result<GeminiGenerateRequest, AIError> {
     let mut system_parts: Vec<GeminiTextPart> = Vec::new();
     let mut contents: Vec<GeminiContent> = Vec::new();
@@ -232,9 +256,18 @@ fn build_gemini_payload_with_attachments(
         })
     };
 
+    let generation_config = if fast_mode && supports_zero_thinking_budget(model) {
+        Some(GeminiGenerationConfig {
+            thinking_config: Some(GeminiThinkingConfig { thinking_budget: 0 }),
+        })
+    } else {
+        None
+    };
+
     Ok(GeminiGenerateRequest {
         system_instruction,
         contents,
+        generation_config,
     })
 }
 
@@ -426,7 +459,12 @@ impl GeminiProvider {
 
         let model_id = sanitize_model_id(&request.model)?.to_string();
         let payload =
-            build_gemini_payload_with_attachments(&request.messages, &request.attachments)?;
+            build_gemini_payload_with_options(
+                &request.messages,
+                &request.attachments,
+                &request.model,
+                request.fast_mode,
+            )?;
 
         let endpoint = format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
@@ -522,7 +560,12 @@ impl GeminiProvider {
     ) -> Result<AIResponse, AIError> {
         let model_id = sanitize_model_id(&request.model)?.to_string();
         let payload =
-            build_gemini_payload_with_attachments(&request.messages, &request.attachments)?;
+            build_gemini_payload_with_options(
+                &request.messages,
+                &request.attachments,
+                &request.model,
+                request.fast_mode,
+            )?;
 
         let endpoint = format!(
             "{}/models/{}:generateContent",
@@ -663,6 +706,7 @@ mod tests {
                 },
             ],
             attachments: Vec::new(),
+            fast_mode: false,
         }
     }
 

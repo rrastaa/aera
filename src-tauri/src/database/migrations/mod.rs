@@ -7,6 +7,9 @@ const PROVIDER_VARIANTS_MIGRATION: &str = include_str!("0004_provider_variants.s
 const PRODUCTIVITY_SYSTEM_MIGRATION: &str = include_str!("0005_productivity_system.sql");
 const FILE_WORKSPACE_MIGRATION: &str = include_str!("0006_file_workspace.sql");
 const TASK_NOTES_MIGRATION: &str = include_str!("0007_task_notes.sql");
+const CONVERSATION_ENCRYPTION_MIGRATION: &str = include_str!("0008_conversation_encryption.sql");
+const TIMERS_AND_ALARMS_MIGRATION: &str = include_str!("0009_timers_and_alarms.sql");
+const REPORT_TEMPLATES_MIGRATION: &str = include_str!("0010_report_templates.sql");
 
 fn apply_migration(
     connection: &mut Connection,
@@ -74,6 +77,24 @@ pub fn run_migrations(connection: &mut Connection) -> Result<(), rusqlite::Error
     )?;
     apply_migration(connection, 6, "file_workspace", FILE_WORKSPACE_MIGRATION)?;
     apply_migration(connection, 7, "task_notes", TASK_NOTES_MIGRATION)?;
+    apply_migration(
+        connection,
+        8,
+        "conversation_encryption",
+        CONVERSATION_ENCRYPTION_MIGRATION,
+    )?;
+    apply_migration(
+        connection,
+        9,
+        "timers_and_alarms",
+        TIMERS_AND_ALARMS_MIGRATION,
+    )?;
+    apply_migration(
+        connection,
+        10,
+        "report_templates",
+        REPORT_TEMPLATES_MIGRATION,
+    )?;
 
     Ok(())
 }

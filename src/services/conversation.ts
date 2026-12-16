@@ -7,6 +7,8 @@ export interface Conversation {
   created_at: string;
   updated_at: string;
   archived_at: string | null;
+  is_locked?: boolean;
+  is_unlocked?: boolean;
 }
 
 export interface ConversationSearchResult extends Conversation {
@@ -146,4 +148,35 @@ export async function summarizeExistingConversationTitles(): Promise<number> {
 // Mengambil daftar percakapan yang diarsipkan
 export function listArchivedConversations() {
   return invoke<Conversation[]>("list_archived_conversations");
+}
+
+// Mengunci percakapan dengan password khusus (enkripsi ulang pesan dengan kunci turunan PBKDF2)
+export function lockConversation(conversationId: string, password: string) {
+  return invoke<void>("lock_conversation", {
+    conversationId,
+    password,
+  });
+}
+
+// Membuka percakapan terkunci ke RAM sesi aktif (terkunci kembali saat relock / restart AERA)
+export function unlockConversation(conversationId: string, password: string) {
+  return invoke<void>("unlock_conversation", {
+    conversationId,
+    password,
+  });
+}
+
+// Mengunci ulang percakapan yang sedang terbuka di RAM tanpa menghapus proteksi password
+export function relockConversation(conversationId: string) {
+  return invoke<void>("relock_conversation", {
+    conversationId,
+  });
+}
+
+// Menghapus kunci password secara permanen (kembali ke enkripsi database lokal otomatis)
+export function removeConversationLock(conversationId: string, password: string) {
+  return invoke<void>("remove_conversation_lock", {
+    conversationId,
+    password,
+  });
 }

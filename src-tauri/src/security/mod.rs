@@ -1,3 +1,5 @@
+pub mod conversation_crypto;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, OpenOptions};

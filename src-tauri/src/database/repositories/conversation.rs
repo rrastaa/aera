@@ -5,6 +5,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::database::Database;
+use crate::security::conversation_crypto;
 
 #[derive(Debug, Serialize)]
 pub struct Conversation {
@@ -13,6 +14,8 @@ pub struct Conversation {
     pub created_at: String,
     pub updated_at: String,
     pub archived_at: Option<String>,
+    pub is_locked: bool,
+    pub is_unlocked: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,16 +43,20 @@ pub fn create(database: &Database, title: String) -> Result<Conversation, String
 
     connection
         .query_row(
-            "SELECT id, title, created_at, updated_at, archived_at
+            "SELECT id, title, created_at, updated_at, archived_at, COALESCE(is_locked, 0)
          FROM conversations WHERE id = ?1",
             [&id],
             |row| {
+                let cid: String = row.get(0)?;
+                let is_locked = row.get::<_, i64>(5)? != 0;
                 Ok(Conversation {
-                    id: row.get(0)?,
+                    is_unlocked: !is_locked || conversation_crypto::is_conversation_unlocked_in_ram(&cid),
+                    id: cid,
                     title: row.get(1)?,
                     created_at: row.get(2)?,
                     updated_at: row.get(3)?,
                     archived_at: row.get(4)?,
+                    is_locked,
                 })
             },
         )
@@ -61,7 +68,7 @@ pub fn list(database: &Database) -> Result<Vec<Conversation>, String> {
 
     let mut statement = connection
         .prepare(
-            "SELECT id, title, created_at, updated_at, archived_at
+            "SELECT id, title, created_at, updated_at, archived_at, COALESCE(is_locked, 0)
          FROM conversations
          WHERE archived_at IS NULL
          ORDER BY updated_at DESC",
@@ -70,12 +77,16 @@ pub fn list(database: &Database) -> Result<Vec<Conversation>, String> {
 
     let rows = statement
         .query_map([], |row| {
+            let cid: String = row.get(0)?;
+            let is_locked = row.get::<_, i64>(5)? != 0;
             Ok(Conversation {
-                id: row.get(0)?,
+                is_unlocked: !is_locked || conversation_crypto::is_conversation_unlocked_in_ram(&cid),
+                id: cid,
                 title: row.get(1)?,
                 created_at: row.get(2)?,
                 updated_at: row.get(3)?,
                 archived_at: row.get(4)?,
+                is_locked,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -219,7 +230,7 @@ pub fn list_archived(database: &Database) -> Result<Vec<Conversation>, String> {
 
     let mut statement = connection
         .prepare(
-            "SELECT id, title, created_at, updated_at, archived_at
+            "SELECT id, title, created_at, updated_at, archived_at, COALESCE(is_locked, 0)
              FROM conversations
              WHERE archived_at IS NOT NULL
              ORDER BY archived_at DESC, updated_at DESC",
@@ -228,12 +239,16 @@ pub fn list_archived(database: &Database) -> Result<Vec<Conversation>, String> {
 
     let rows = statement
         .query_map([], |row| {
+            let cid: String = row.get(0)?;
+            let is_locked = row.get::<_, i64>(5)? != 0;
             Ok(Conversation {
-                id: row.get(0)?,
+                is_unlocked: !is_locked || conversation_crypto::is_conversation_unlocked_in_ram(&cid),
+                id: cid,
                 title: row.get(1)?,
                 created_at: row.get(2)?,
                 updated_at: row.get(3)?,
                 archived_at: row.get(4)?,
+                is_locked,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -362,6 +377,19 @@ pub fn search(
         for row in rows {
             let (id, title, created_at, updated_at, archived_at, source_type, content) =
                 row.map_err(|error| error.to_string())?;
+            // Skip encrypted message blobs in FTS (decrypted message search runs below)
+            if source_type == "message"
+                && (content.starts_with(conversation_crypto::APP_ENC_PREFIX)
+                    || content.starts_with(conversation_crypto::LOCK_ENC_PREFIX))
+            {
+                continue;
+            }
+            if source_type == "message"
+                && conversation_crypto::is_conversation_locked_in_db(database, &id).unwrap_or(false)
+                && !conversation_crypto::is_conversation_unlocked_in_ram(&id)
+            {
+                continue;
+            }
 
             if seen_ids.insert(id.clone()) {
                 let snippet = if source_type == "message" {
@@ -438,27 +466,28 @@ pub fn search(
         }
 
         if results.len() < max_results {
-            let remaining = (max_results - results.len()) as i64;
+            // Encrypted-at-rest message search: decrypts unlocked conversations in memory
+            // and completely skips password-locked conversations that are not unlocked in RAM!
+            let query_lower = trimmed.to_lowercase();
             let mut msg_stmt = connection
                 .prepare(
-                    "SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at, m.content
+                    "SELECT c.id, c.title, c.created_at, c.updated_at, c.archived_at, COALESCE(c.is_locked, 0), m.content
                      FROM messages m
                      INNER JOIN conversations c ON c.id = m.conversation_id
-                     WHERE m.content LIKE ?1 ESCAPE '\\'
-                     ORDER BY c.updated_at DESC, m.created_at DESC
-                     LIMIT ?2",
+                     ORDER BY c.updated_at DESC, m.created_at DESC",
                 )
                 .map_err(|error| error.to_string())?;
 
             let msg_rows = msg_stmt
-                .query_map(params![like_pattern, (remaining * 3)], |row| {
+                .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(5)? != 0,
+                        row.get::<_, String>(6)?,
                     ))
                 })
                 .map_err(|error| error.to_string())?;
@@ -467,9 +496,19 @@ pub fn search(
                 if results.len() >= max_results {
                     break;
                 }
-                let (id, title, created_at, updated_at, archived_at, content) =
+                let (id, title, created_at, updated_at, archived_at, is_locked, stored_content) =
                     row.map_err(|error| error.to_string())?;
-                if seen_ids.insert(id.clone()) {
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                if is_locked && !conversation_crypto::is_conversation_unlocked_in_ram(&id) {
+                    continue;
+                }
+                let Ok(plain) = conversation_crypto::decrypt_message_content(&id, &stored_content)
+                else {
+                    continue;
+                };
+                if plain.to_lowercase().contains(&query_lower) && seen_ids.insert(id.clone()) {
                     results.push(ConversationSearchResult {
                         id,
                         title,
@@ -477,7 +516,7 @@ pub fn search(
                         updated_at,
                         archived_at,
                         match_source: "message".to_string(),
-                        snippet: Some(extract_snippet(&content, trimmed)),
+                        snippet: Some(extract_snippet(&plain, trimmed)),
                     });
                 }
             }

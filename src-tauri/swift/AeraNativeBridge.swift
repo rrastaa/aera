@@ -903,6 +903,11 @@ private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @un
         }
     }
 
+    func resetPositions() {
+        customMinimizedOrigin = nil
+        customExpandedBottomCenter = nil
+    }
+
     func hide() {
         guard let p = panel, p.isVisible else { return }
         hideToken &+= 1
@@ -1032,6 +1037,19 @@ public func aera_start_floating_window_drag() -> Bool {
     return true
 }
 
+@_cdecl("aera_reset_floating_window_positions")
+public func aera_reset_floating_window_positions() -> Bool {
+    let apply = {
+        AeraFloatingPanelController.shared.resetPositions()
+    }
+    if Thread.isMainThread {
+        apply()
+    } else {
+        DispatchQueue.main.sync(execute: apply)
+    }
+    return true
+}
+
 @_cdecl("aera_clipboard_file_paths")
 public func aera_clipboard_file_paths() -> UnsafeMutablePointer<CChar>? {
     var paths: [String] = []
@@ -1060,13 +1078,15 @@ public func aera_clipboard_file_paths() -> UnsafeMutablePointer<CChar>? {
 
 // MARK: - Native macOS Voice Engine (AVAudioEngine + SFSpeechRecognizer + AVSpeechSynthesizer)
 
-private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate, @unchecked Sendable {
     static let shared = AeraVoiceEngine()
 
     private let lock = NSLock()
     private let audioQueue = DispatchQueue(label: "com.aera.voice.audio")
     private var audioEngine: AVAudioEngine?
     private let synthesizer = AVSpeechSynthesizer()
+    private var audioPlayer: AVAudioPlayer?
+    private var audioPlaybackQueue: [Data] = []
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechRecognizer: SFSpeechRecognizer?
@@ -1075,14 +1095,40 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
     private var audioLevel: Double = 0.0
     private var waveform: [Double] = Array(repeating: 0.08, count: 16)
     private var partialTranscript: String = ""
+    private var accumulatedTranscript: String = ""
     private var finalTranscript: String = ""
     private var utteranceReady: Bool = false
     private var speechFinished: Bool = false
+    private var pendingUtteranceCount: Int = 0
     private var lastError: String? = nil
     private var lastSpeechActivity: Date = Date.distantPast
     private var activeLocale: String = "id-ID"
     private var sessionToken: UInt64 = 0
+    private var recognitionTaskGeneration: UInt64 = 0
+    private var lastRotationTime: Date = Date.distantPast
     private var speakTick: Double = 0.0
+    private var useNativeSpeech: Bool = false
+    private var autoFinalizeOnSilence: Bool = true
+    private var silenceTimeoutSeconds: Double = 0.80
+    private var recordedSamples: [Int16] = []
+    private var preRollSamples: [Int16] = []
+    private var recordedSampleRate: Int = 16000
+    private var hasHeardVoiceInTurn: Bool = false
+    private var speechFramesCount: Int = 0
+    private var pendingAudioWavBase64: String? = nil
+
+    // Adaptive ambient noise-floor calibration so room/fan hum never locks VAD open
+    private var isCalibrating: Bool = false
+    private var calibrationStart: Date = Date.distantPast
+    private var calibrationReadings: [Double] = []
+    private var noiseFloor: Double = 0.05
+    private var speechStartThreshold: Double = 0.16
+    private var speechContinueThreshold: Double = 0.11
+    private var turnPeakLevel: Double = 0.0
+
+    private var isAppBundle: Bool {
+        Bundle.main.bundlePath.hasSuffix(".app")
+    }
 
     private override init() {
         super.init()
@@ -1108,36 +1154,40 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         @unknown default: speechStatus = "unknown"
         }
 
+        let canUseNativeSpeech = isAppBundle || speechStatus == "authorized"
+        let isReady = canUseNativeSpeech
+            ? (micStatus == "authorized" && speechStatus == "authorized")
+            : (micStatus == "authorized")
+
         return [
             "ok": true,
             "microphone": micStatus,
-            "speech": speechStatus,
-            "ready": (micStatus == "authorized" && speechStatus == "authorized")
+            "speech": canUseNativeSpeech ? speechStatus : "dev_fallback",
+            "ready": isReady
         ]
     }
 
     func requestPermissions() -> [String: Any] {
-        // Guard against macOS TCC SIGABRT if Info.plist usage descriptions are missing from the binary
-        let hasMicDesc = Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
-        let hasSpeechDesc = Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil
-        if !hasMicDesc || !hasSpeechDesc {
-            return [
-                "ok": true,
-                "microphone": "denied",
-                "speech": "denied",
-                "ready": false,
-                "error": "Missing macOS Info.plist privacy descriptions. Rebuild the app cleanly."
-            ]
-        }
+        // Request Microphone access (safe when parent terminal/IDE or app bundle has NSMicrophoneUsageDescription)
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            let sem = DispatchSemaphore(value: 0)
-            AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
-            _ = sem.wait(timeout: .now() + 25)
+            let hasMicDesc = Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil
+            if hasMicDesc || isAppBundle {
+                let sem = DispatchSemaphore(value: 0)
+                AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+                _ = sem.wait(timeout: .now() + 25)
+            }
         }
-        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            let sem = DispatchSemaphore(value: 0)
-            SFSpeechRecognizer.requestAuthorization { _ in sem.signal() }
-            _ = sem.wait(timeout: .now() + 25)
+        // CRITICAL: Never call SFSpeechRecognizer.requestAuthorization from a bare `tauri dev` binary!
+        // On macOS, TCC attributes bare child binaries to the parent Terminal/IDE, which lacks
+        // NSSpeechRecognitionUsageDescription and causes an immediate uncatchable SIGABRT force-close.
+        // In `tauri dev`, we safely use AVAudioEngine WAV capture + AI transcription instead.
+        if isAppBundle && SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            let hasSpeechDesc = Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil
+            if hasSpeechDesc {
+                let sem = DispatchSemaphore(value: 0)
+                SFSpeechRecognizer.requestAuthorization { _ in sem.signal() }
+                _ = sem.wait(timeout: .now() + 25)
+            }
         }
         return permissionsStatus()
     }
@@ -1179,15 +1229,17 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         }
     }
 
-    func startListening(localeId: String) -> [String: Any] {
+    func startListening(localeId: String, autoFinalize: Bool = true, silenceTimeout: Double = 0.80) -> [String: Any] {
         let mic = AVCaptureDevice.authorizationStatus(for: .audio)
-        let sp = SFSpeechRecognizer.authorizationStatus()
-        if mic != .authorized || sp != .authorized {
+        if mic != .authorized {
             return [
                 "ok": false,
-                "error": "Microphone and Speech Recognition permissions are required for Voice Mode."
+                "error": "Microphone permission is required for Voice Mode."
             ]
         }
+
+        let sp = SFSpeechRecognizer.authorizationStatus()
+        let nativeSpeechAvailable = isAppBundle && sp == .authorized
 
         // Serialize audio engine start/stop on audioQueue so concurrent calls never race
         return audioQueue.sync {
@@ -1202,15 +1254,14 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             teardownAudioHandles(prevHandles)
 
             let resolvedLocale = localeId.isEmpty ? "id-ID" : localeId
-            let recognizer = SFSpeechRecognizer(locale: Locale(identifier: resolvedLocale))
-                ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-                ?? SFSpeechRecognizer()
-            guard let recognizer = recognizer, recognizer.isAvailable else {
-                lock.lock()
-                lastError = "macOS Speech Recognizer is currently unavailable."
-                state = "idle"
-                lock.unlock()
-                return ["ok": false, "error": "macOS Speech Recognizer is currently unavailable."]
+            var activeRecognizer: SFSpeechRecognizer? = nil
+            if nativeSpeechAvailable {
+                let rec = SFSpeechRecognizer(locale: Locale(identifier: resolvedLocale))
+                    ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+                    ?? SFSpeechRecognizer()
+                if let rec = rec, rec.isAvailable {
+                    activeRecognizer = rec
+                }
             }
 
             let engine = AVAudioEngine()
@@ -1227,32 +1278,61 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
                 return ["ok": false, "error": "No active microphone input device detected."]
             }
 
-            let request = SFSpeechAudioBufferRecognitionRequest()
-            request.shouldReportPartialResults = true
+            let request: SFSpeechAudioBufferRecognitionRequest? = activeRecognizer != nil
+                ? {
+                    let r = SFSpeechAudioBufferRecognitionRequest()
+                    r.shouldReportPartialResults = true
+                    if #available(macOS 13.0, *) {
+                        r.addsPunctuation = true
+                    }
+                    if let rec = activeRecognizer, rec.supportsOnDeviceRecognition {
+                        r.requiresOnDeviceRecognition = true
+                    }
+                    return r
+                }()
+                : nil
 
             lock.lock()
             sessionToken &+= 1
             let myToken = sessionToken
             activeLocale = resolvedLocale
-            speechRecognizer = recognizer
+            useNativeSpeech = (activeRecognizer != nil)
+            autoFinalizeOnSilence = autoFinalize
+            silenceTimeoutSeconds = max(0.5, min(3.0, silenceTimeout))
+            speechRecognizer = activeRecognizer
             audioEngine = engine
             recognitionRequest = request
             partialTranscript = ""
+            accumulatedTranscript = ""
             finalTranscript = ""
             utteranceReady = false
             speechFinished = false
             lastError = nil
             lastSpeechActivity = Date.distantPast
+            hasHeardVoiceInTurn = false
+            speechFramesCount = 0
+            recordedSamples.removeAll(keepingCapacity: true)
+            preRollSamples.removeAll(keepingCapacity: true)
+            recordedSampleRate = 16000
+            pendingAudioWavBase64 = nil
+            // Only run 350ms ambient calibration in Auto-VAD mode; Manual & Meeting start recording at 0ms!
+            isCalibrating = autoFinalize
+            calibrationStart = Date()
+            calibrationReadings.removeAll(keepingCapacity: true)
+            noiseFloor = 0.05
+            speechStartThreshold = 0.18
+            speechContinueThreshold = 0.12
+            turnPeakLevel = 0.0
             audioLevel = 0.0
             waveform = Array(repeating: 0.08, count: 16)
-            state = "listening"
+            state = autoFinalize ? "calibrating" : "listening"
             lock.unlock()
 
-            // Remove any stale tap defensively, then install tap with hardware format (nil = native format)
+            // Remove any stale tap defensively, then install tap with hardware format
             inputNode.removeTap(onBus: 0)
             let tapFormat: AVAudioFormat? = validOut ? outFormat : nil
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self, weak request] buffer, _ in
-                request?.append(buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
+                self?.appendToActiveRecognitionRequest(buffer, expectedToken: myToken)
                 self?.processAudioBuffer(buffer, expectedToken: myToken)
             }
 
@@ -1269,62 +1349,197 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
                 return ["ok": false, "error": "Failed to start microphone audio engine: \(error.localizedDescription)"]
             }
 
-            let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                guard let self = self else { return }
-                var handlesToTeardown: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)? = nil
-
-                self.lock.lock()
-                if self.sessionToken != myToken {
-                    self.lock.unlock()
-                    return
-                }
-
-                if let result = result {
-                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty {
-                        self.partialTranscript = text
-                        self.lastSpeechActivity = Date()
-                        if self.state == "listening" {
-                            self.state = "user_speaking"
-                        }
-                        if result.isFinal {
-                            self.finalTranscript = text
-                            self.utteranceReady = true
-                            handlesToTeardown = self.detachAudioHandlesLocked()
-                            self.state = "paused"
-                        }
-                    }
-                }
-                if let error = error {
-                    let nsErr = error as NSError
-                    if self.state == "listening" || self.state == "user_speaking" {
-                        if !self.partialTranscript.isEmpty {
-                            self.finalTranscript = self.partialTranscript
-                            self.utteranceReady = true
-                            handlesToTeardown = self.detachAudioHandlesLocked()
-                            self.state = "paused"
-                        } else if nsErr.code != 216 && nsErr.code != 203 && nsErr.code != 1110 {
-                            self.lastError = error.localizedDescription
-                        }
-                    }
-                }
-                self.lock.unlock()
-
-                if let handles = handlesToTeardown {
-                    self.teardownAudioAsync(handles)
-                }
+            if let recognizer = activeRecognizer, let request = request {
+                self.startRecognitionTask(recognizer: recognizer, request: request, myToken: myToken)
             }
-
-            lock.lock()
-            if sessionToken == myToken {
-                recognitionTask = task
-            } else {
-                task.cancel()
-            }
-            lock.unlock()
 
             return ["ok": true, "state": "listening"]
         }
+    }
+
+    private func appendToActiveRecognitionRequest(_ buffer: AVAudioPCMBuffer, expectedToken: UInt64) {
+        guard lock.try() else { return }
+        let req = (sessionToken == expectedToken) ? recognitionRequest : nil
+        lock.unlock()
+        req?.append(buffer)
+    }
+
+    private func combinedNativeTranscriptLocked() -> String {
+        let acc = accumulatedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cur = partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if acc.isEmpty { return cur }
+        if cur.isEmpty { return acc }
+        return "\(acc) \(cur)"
+    }
+
+    private func rotateNativeRecognitionTaskLocked(expectedToken: UInt64) {
+        guard sessionToken == expectedToken,
+              let recognizer = speechRecognizer,
+              recognizer.isAvailable else { return }
+
+        // Prevent rapid rotation storms if Apple Speech emits back-to-back errors
+        let now = Date()
+        if now.timeIntervalSince(lastRotationTime) < 0.35 {
+            return
+        }
+        lastRotationTime = now
+
+        let cur = partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cur.isEmpty {
+            accumulatedTranscript = accumulatedTranscript.isEmpty ? cur : "\(accumulatedTranscript) \(cur)"
+            partialTranscript = ""
+        }
+
+        let oldReq = recognitionRequest
+        let oldTask = recognitionTask
+
+        // Bump task generation BEFORE cancelling oldTask so oldTask's async cancel callback is ignored!
+        recognitionTaskGeneration &+= 1
+        let nextTaskGen = recognitionTaskGeneration
+
+        let nextReq = SFSpeechAudioBufferRecognitionRequest()
+        nextReq.shouldReportPartialResults = true
+        if #available(macOS 13.0, *) {
+            nextReq.addsPunctuation = true
+        }
+        if recognizer.supportsOnDeviceRecognition {
+            nextReq.requiresOnDeviceRecognition = true
+        }
+        recognitionRequest = nextReq
+        recognitionTask = nil
+
+        audioQueue.async { [weak self] in
+            oldReq?.endAudio()
+            oldTask?.cancel()
+            guard let self = self else { return }
+            self.startRecognitionTask(
+                recognizer: recognizer,
+                request: nextReq,
+                myToken: expectedToken,
+                expectedTaskGen: nextTaskGen
+            )
+        }
+    }
+
+    private func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        myToken: UInt64,
+        expectedTaskGen: UInt64? = nil
+    ) {
+        let myTaskGen: UInt64
+        if let g = expectedTaskGen {
+            myTaskGen = g
+        } else {
+            lock.lock()
+            recognitionTaskGeneration &+= 1
+            myTaskGen = recognitionTaskGeneration
+            lock.unlock()
+        }
+
+        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self = self else { return }
+            var handlesToTeardown: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)? = nil
+
+            self.lock.lock()
+            // CRITICAL: Ignore stale callbacks from cancelled/rotated tasks so oldTask.cancel() never kills the new task!
+            if self.sessionToken != myToken || self.recognitionTaskGeneration != myTaskGen {
+                self.lock.unlock()
+                return
+            }
+
+            if let result = result {
+                let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    self.partialTranscript = text
+                    self.lastSpeechActivity = Date()
+                    if self.state == "listening" {
+                        self.state = "user_speaking"
+                    }
+                    if result.isFinal {
+                        if self.autoFinalizeOnSilence {
+                            self.finalTranscript = self.combinedNativeTranscriptLocked()
+                            self.accumulatedTranscript = ""
+                            self.utteranceReady = true
+                            handlesToTeardown = self.detachAudioHandlesLocked()
+                            self.state = "paused"
+                        } else {
+                            // Manual / Meeting mode: keep mic alive & rotate to a fresh recognition request seamlessly!
+                            self.rotateNativeRecognitionTaskLocked(expectedToken: myToken)
+                        }
+                    }
+                }
+            }
+            if let error = error {
+                let nsErr = error as NSError
+                if self.state == "listening" || self.state == "user_speaking" {
+                    if !self.autoFinalizeOnSilence {
+                        // Apple online task hit ~60s limit or transient silence reset: rotate seamlessly without stopping mic
+                        self.rotateNativeRecognitionTaskLocked(expectedToken: myToken)
+                    } else if !self.combinedNativeTranscriptLocked().isEmpty {
+                        self.finalTranscript = self.combinedNativeTranscriptLocked()
+                        self.accumulatedTranscript = ""
+                        self.utteranceReady = true
+                        handlesToTeardown = self.detachAudioHandlesLocked()
+                        self.state = "paused"
+                    } else if nsErr.code != 216 && nsErr.code != 203 && nsErr.code != 1110 {
+                        self.lastError = error.localizedDescription
+                    }
+                }
+            }
+            self.lock.unlock()
+
+            if let handles = handlesToTeardown {
+                self.teardownAudioAsync(handles)
+            }
+        }
+
+        lock.lock()
+        if sessionToken == myToken && recognitionTaskGeneration == myTaskGen {
+            recognitionTask = task
+        } else {
+            task.cancel()
+        }
+        lock.unlock()
+    }
+
+    private func encodeMonoWavBase64(samples: [Int16], sampleRate: Int) -> String {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = UInt32(sampleRate) * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign = numChannels * (bitsPerSample / 8)
+        let dataSize = UInt32(samples.count * 2)
+        let chunkSize = 36 + dataSize
+
+        var data = Data(capacity: Int(44 + dataSize))
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendU32(chunkSize)
+        data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(numChannels)
+        appendU32(UInt32(sampleRate))
+        appendU32(byteRate)
+        appendU16(blockAlign)
+        appendU16(bitsPerSample)
+        data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendU32(dataSize)
+        samples.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                data.append(UnsafeBufferPointer(start: UnsafeRawPointer(base).assumingMemoryBound(to: UInt8.self), count: samples.count * 2))
+            }
+        }
+        return data.base64EncodedString()
     }
 
     private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, expectedToken: UInt64) {
@@ -1354,21 +1569,182 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         let rms = sqrt(sumSq / Float(frameCount))
         let normalized = min(1.0, max(0.0, Double(rms) * 7.2))
 
+        // Downsample to ~16kHz Int16 outside the lock for fallback WAV transcription mode
+        let srcRate = max(8000.0, buffer.format.sampleRate)
+        let strideStep = max(1, Int((srcRate / 16000.0).rounded()))
+        let effectiveRate = Int((srcRate / Double(strideStep)).rounded())
+        var downsampled: [Int16] = []
+        downsampled.reserveCapacity(frameCount / strideStep + 1)
+        var idx = 0
+        while idx < frameCount {
+            let clamped = max(-1.0, min(1.0, channelData[idx]))
+            downsampled.append(Int16(clamped * 32767.0))
+            idx += strideStep
+        }
+
         // Non-blocking try() on CoreAudio real-time thread so it can NEVER deadlock with audioEngine.stop()!
         guard lock.try() else { return }
         if sessionToken == expectedToken {
-            audioLevel = audioLevel * 0.45 + normalized * 0.55
-            for b in 0..<bandCount {
-                waveform[b] = waveform[b] * 0.45 + bands[b] * 0.55
-            }
-            if normalized > 0.06 {
-                lastSpeechActivity = Date()
-                if state == "listening" {
-                    state = "user_speaking"
+            recordedSampleRate = effectiveRate
+
+            if isCalibrating {
+                calibrationReadings.append(normalized)
+                // Keep a short ~450ms pre-roll buffer so early words aren't clipped
+                preRollSamples.append(contentsOf: downsampled)
+                let maxPreRoll = effectiveRate / 2
+                if preRollSamples.count > maxPreRoll {
+                    preRollSamples.removeFirst(preRollSamples.count - maxPreRoll)
+                }
+
+                let elapsed = Date().timeIntervalSince(calibrationStart)
+                if elapsed >= 0.35 && calibrationReadings.count >= 4 {
+                    let sorted = calibrationReadings.sorted()
+                    // Use 90th percentile of ambient samples so natural room noise spikes never keep VAD open
+                    let p90 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.9))]
+                    noiseFloor = min(0.55, max(0.02, p90))
+                    speechStartThreshold = min(0.78, max(noiseFloor * 1.35, noiseFloor + 0.095))
+                    speechContinueThreshold = min(0.70, max(noiseFloor * 1.18, noiseFloor + 0.055))
+                    isCalibrating = false
+                    if state == "calibrating" {
+                        state = "listening"
+                    }
+                }
+                audioLevel = 0.06
+                waveform = Array(repeating: 0.1, count: bandCount)
+            } else {
+                // Visual level relative to calibrated noise floor so the orb reacts cleanly to actual speech
+                let relativeLevel = max(0.0, (normalized - noiseFloor * 0.85) / max(0.15, 1.0 - noiseFloor * 0.85))
+                audioLevel = audioLevel * 0.45 + min(1.0, relativeLevel * 1.35) * 0.55
+                for b in 0..<bandCount {
+                    let relBand = max(0.08, (bands[b] - noiseFloor * 0.7) * 1.3)
+                    waveform[b] = waveform[b] * 0.45 + min(1.0, relBand) * 0.55
+                }
+
+                // Once user speaks, raise continue-threshold proportionally to their voice peak so
+                // ambient room fluctuations right after they stop talking never reset the silence timer!
+                let dynamicContinue = turnPeakLevel > speechStartThreshold
+                    ? max(speechContinueThreshold, noiseFloor + (turnPeakLevel - noiseFloor) * 0.32)
+                    : speechContinueThreshold
+                let activeThreshold = (state == "user_speaking") ? dynamicContinue : speechStartThreshold
+                let voiceActiveNow = normalized > activeThreshold
+
+                if voiceActiveNow {
+                    lastSpeechActivity = Date()
+                    speechFramesCount += 1
+                    if normalized > turnPeakLevel {
+                        turnPeakLevel = normalized
+                    }
+                    if !hasHeardVoiceInTurn && speechFramesCount >= 2 {
+                        hasHeardVoiceInTurn = true
+                        if !useNativeSpeech && !preRollSamples.isEmpty {
+                            recordedSamples.append(contentsOf: preRollSamples)
+                            preRollSamples.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    if hasHeardVoiceInTurn && state == "listening" {
+                        state = "user_speaking"
+                    }
+                } else {
+                    if !hasHeardVoiceInTurn {
+                        speechFramesCount = 0
+                        // Slowly track gradual room-noise drift while waiting silently
+                        noiseFloor = min(0.55, max(0.02, noiseFloor * 0.94 + normalized * 0.06))
+                        speechStartThreshold = min(0.78, max(noiseFloor * 1.35, noiseFloor + 0.095))
+                        speechContinueThreshold = min(0.70, max(noiseFloor * 1.18, noiseFloor + 0.055))
+                        // Maintain rolling pre-roll buffer while waiting for user to start speaking
+                        if !useNativeSpeech {
+                            preRollSamples.append(contentsOf: downsampled)
+                            let maxPreRoll = effectiveRate / 2
+                            if preRollSamples.count > maxPreRoll {
+                                preRollSamples.removeFirst(preRollSamples.count - maxPreRoll)
+                            }
+                        }
+                    }
+                }
+
+                if !useNativeSpeech {
+                    if !autoFinalizeOnSilence {
+                        // In Manual & Meeting modes, continuously capture ALL audio (up to 60s per chunk)
+                        if recordedSamples.count < effectiveRate * 60 {
+                            recordedSamples.append(contentsOf: downsampled)
+                        }
+                    } else if hasHeardVoiceInTurn && recordedSamples.count < effectiveRate * 16 {
+                        recordedSamples.append(contentsOf: downsampled)
+                    }
                 }
             }
         }
         lock.unlock()
+    }
+
+    /// Atomically extracts the recorded audio chunk as WAV base64 (or native partial transcript)
+    /// WITHOUT stopping AVAudioEngine, enabling seamless long-form Meeting recording.
+    func flushAudioChunk() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == "listening" || state == "user_speaking" || state == "calibrating" else {
+            return ["ok": true, "has_chunk": false]
+        }
+        if useNativeSpeech {
+            let text = combinedNativeTranscriptLocked()
+            if text.isEmpty {
+                return ["ok": true, "has_chunk": false]
+            }
+            accumulatedTranscript = ""
+            partialTranscript = ""
+            rotateNativeRecognitionTaskLocked(expectedToken: sessionToken)
+            return ["ok": true, "has_chunk": true, "transcript": text]
+        } else {
+            guard recordedSamples.count >= recordedSampleRate / 2 else {
+                return ["ok": true, "has_chunk": false]
+            }
+            let b64 = encodeMonoWavBase64(samples: recordedSamples, sampleRate: recordedSampleRate)
+            recordedSamples.removeAll(keepingCapacity: true)
+            return ["ok": true, "has_chunk": true, "audio_wav_base64": b64]
+        }
+    }
+
+    func finishUtteranceNow() -> [String: Any] {
+        var handlesToTeardown: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)? = nil
+        var finalized = false
+
+        lock.lock()
+        if state == "calibrating" || state == "listening" || state == "user_speaking" {
+            if useNativeSpeech {
+                let text = combinedNativeTranscriptLocked()
+                if !text.isEmpty {
+                    finalTranscript = text
+                    accumulatedTranscript = ""
+                    partialTranscript = ""
+                    utteranceReady = true
+                    handlesToTeardown = detachAudioHandlesLocked()
+                    state = "paused"
+                    finalized = true
+                }
+            } else {
+                var samplesToSend = recordedSamples
+                if samplesToSend.count < recordedSampleRate / 4 && !preRollSamples.isEmpty {
+                    samplesToSend = preRollSamples + samplesToSend
+                }
+                if samplesToSend.count >= recordedSampleRate / 5 {
+                    pendingAudioWavBase64 = encodeMonoWavBase64(samples: samplesToSend, sampleRate: recordedSampleRate)
+                    recordedSamples.removeAll(keepingCapacity: true)
+                    preRollSamples.removeAll(keepingCapacity: true)
+                    hasHeardVoiceInTurn = false
+                    speechFramesCount = 0
+                    utteranceReady = true
+                    handlesToTeardown = detachAudioHandlesLocked()
+                    state = "paused"
+                    finalized = true
+                }
+            }
+        }
+        lock.unlock()
+
+        if let handles = handlesToTeardown {
+            teardownAudioAsync(handles)
+        }
+        return ["ok": true, "finalized": finalized]
     }
 
     func pauseListening() -> [String: Any] {
@@ -1389,23 +1765,29 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         lock.lock()
         let handles = detachAudioHandlesLocked()
         let shouldStopTTS = synthesizer.isSpeaking
+        let prevPlayer = audioPlayer
+        audioPlayer = nil
+        audioPlaybackQueue.removeAll()
         state = "idle"
         audioLevel = 0.0
         waveform = Array(repeating: 0.08, count: 16)
         partialTranscript = ""
+        accumulatedTranscript = ""
         finalTranscript = ""
         utteranceReady = false
         speechFinished = false
+        pendingUtteranceCount = 0
         lastError = nil
         lock.unlock()
         teardownAudioAsync(handles)
         if shouldStopTTS {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        prevPlayer?.stop()
         return ["ok": true, "state": "idle"]
     }
 
-    func speakText(_ rawText: String, localeId: String) -> [String: Any] {
+    func speakText(_ rawText: String, localeId: String, rateMultiplier: Double = 1.03, enqueue: Bool = false) -> [String: Any] {
         let cleaned = sanitizeForSpeech(rawText)
         guard !cleaned.isEmpty else {
             return ["ok": false, "error": "Empty speech text"]
@@ -1413,10 +1795,15 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
 
         lock.lock()
         let handles = detachAudioHandlesLocked()
-        let shouldStopTTS = synthesizer.isSpeaking
+        let shouldStopTTS = !enqueue && synthesizer.isSpeaking
         speechFinished = false
+        if enqueue {
+            pendingUtteranceCount += 1
+        } else {
+            pendingUtteranceCount = 1
+            speakTick = 0.0
+        }
         state = "speaking"
-        speakTick = 0.0
         lock.unlock()
 
         teardownAudioAsync(handles)
@@ -1431,16 +1818,101 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             ?? AVSpeechSynthesisVoice(language: "en-US") {
             utterance.voice = voice
         }
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.03
+        let clampedRate = Float(max(0.75, min(1.45, rateMultiplier)))
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * clampedRate
         utterance.pitchMultiplier = 1.0
         synthesizer.speak(utterance)
 
         return ["ok": true, "state": "speaking"]
     }
 
+    func playAudioData(_ audioData: Data, enqueue: Bool = false) -> [String: Any] {
+        guard !audioData.isEmpty else {
+            return ["ok": false, "error": "Empty audio payload"]
+        }
+
+        lock.lock()
+        let handles = detachAudioHandlesLocked()
+        let shouldStopTTS = synthesizer.isSpeaking
+        var prevPlayer: AVAudioPlayer? = nil
+        speechFinished = false
+
+        if !enqueue {
+            prevPlayer = audioPlayer
+            audioPlayer = nil
+            audioPlaybackQueue.removeAll()
+            speakTick = 0.0
+        }
+
+        let alreadyPlaying = (audioPlayer != nil && audioPlayer?.isPlaying == true)
+        if enqueue && alreadyPlaying {
+            audioPlaybackQueue.append(audioData)
+            state = "speaking"
+            lock.unlock()
+            teardownAudioAsync(handles)
+            if shouldStopTTS { synthesizer.stopSpeaking(at: .immediate) }
+            return ["ok": true, "state": "speaking"]
+        }
+
+        state = "speaking"
+        lock.unlock()
+
+        teardownAudioAsync(handles)
+        if shouldStopTTS { synthesizer.stopSpeaking(at: .immediate) }
+        prevPlayer?.stop()
+
+        return startNextAudioPlayer(with: audioData)
+    }
+
+    private func startNextAudioPlayer(with data: Data) -> [String: Any] {
+        do {
+            let player = try AVAudioPlayer(data: data)
+            player.delegate = self
+            player.prepareToPlay()
+            lock.lock()
+            audioPlayer = player
+            state = "speaking"
+            lock.unlock()
+            player.play()
+            return ["ok": true, "state": "speaking"]
+        } catch {
+            lock.lock()
+            audioPlayer = nil
+            audioPlaybackQueue.removeAll()
+            if state == "speaking" {
+                state = "paused"
+                speechFinished = true
+            }
+            lock.unlock()
+            return ["ok": false, "error": "Failed to play ElevenLabs audio: \(error.localizedDescription)"]
+        }
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        lock.lock()
+        if !audioPlaybackQueue.isEmpty {
+            let nextData = audioPlaybackQueue.removeFirst()
+            lock.unlock()
+            _ = startNextAudioPlayer(with: nextData)
+            return
+        }
+        audioPlayer = nil
+        if state == "speaking" && pendingUtteranceCount == 0 {
+            state = "paused"
+            audioLevel = 0.0
+            waveform = Array(repeating: 0.08, count: 16)
+            speechFinished = true
+        }
+        lock.unlock()
+    }
+
     func stopSpeaking() -> [String: Any] {
         lock.lock()
         let shouldStopTTS = synthesizer.isSpeaking
+        let prevPlayer = audioPlayer
+        audioPlayer = nil
+        audioPlaybackQueue.removeAll()
+        pendingUtteranceCount = 0
         if state == "speaking" {
             state = "paused"
             speechFinished = true
@@ -1449,6 +1921,7 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         if shouldStopTTS {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        prevPlayer?.stop()
         return ["ok": true]
     }
 
@@ -1456,19 +1929,35 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
         var handlesToTeardown: (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?)? = nil
 
         lock.lock()
-        // Auto-finalize utterance after 1.35s of silence once user has spoken words
-        if (state == "listening" || state == "user_speaking")
-            && !partialTranscript.isEmpty
-            && lastSpeechActivity != Date.distantPast
-            && Date().timeIntervalSince(lastSpeechActivity) >= 1.35 {
-            finalTranscript = partialTranscript
-            utteranceReady = true
-            handlesToTeardown = detachAudioHandlesLocked()
-            state = "paused"
+        // Auto-finalize utterance after configured silence timeout (or 15s safety max) ONLY when autoFinalizeOnSilence is true!
+        let silenceElapsed = lastSpeechActivity != Date.distantPast
+            ? Date().timeIntervalSince(lastSpeechActivity)
+            : 0.0
+        let reachedSilence = autoFinalizeOnSilence && silenceElapsed >= silenceTimeoutSeconds
+        let reachedMaxDuration = autoFinalizeOnSilence && !useNativeSpeech && hasHeardVoiceInTurn && recordedSamples.count >= recordedSampleRate * 15
+
+        if (state == "listening" || state == "user_speaking") && (reachedSilence || reachedMaxDuration) {
+            if useNativeSpeech && !combinedNativeTranscriptLocked().isEmpty {
+                finalTranscript = combinedNativeTranscriptLocked()
+                accumulatedTranscript = ""
+                utteranceReady = true
+                handlesToTeardown = detachAudioHandlesLocked()
+                state = "paused"
+            } else if !useNativeSpeech && hasHeardVoiceInTurn && recordedSamples.count > recordedSampleRate / 3 {
+                pendingAudioWavBase64 = encodeMonoWavBase64(samples: recordedSamples, sampleRate: recordedSampleRate)
+                recordedSamples.removeAll(keepingCapacity: true)
+                preRollSamples.removeAll(keepingCapacity: true)
+                hasHeardVoiceInTurn = false
+                speechFramesCount = 0
+                utteranceReady = true
+                handlesToTeardown = detachAudioHandlesLocked()
+                state = "paused"
+            }
         }
 
-        // Gentle organic waveform motion while AVSpeechSynthesizer is speaking
-        if state == "speaking" && synthesizer.isSpeaking {
+        // Gentle organic waveform motion while AVSpeechSynthesizer or ElevenLabs AVAudioPlayer is speaking
+        let isAudioPlaying = synthesizer.isSpeaking || (audioPlayer?.isPlaying == true)
+        if state == "speaking" && isAudioPlaying {
             speakTick += 0.35
             var bars: [Double] = []
             for i in 0..<16 {
@@ -1481,8 +1970,10 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
 
         let readyNow = utteranceReady
         let finalNow = finalTranscript
+        let wavNow = pendingAudioWavBase64
         if utteranceReady {
             utteranceReady = false
+            pendingAudioWavBase64 = nil
         }
 
         let finishedNow = speechFinished
@@ -1490,15 +1981,20 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
             speechFinished = false
         }
 
+        let liveTranscript = useNativeSpeech ? combinedNativeTranscriptLocked() : partialTranscript
+        let hasSpeechNow = hasHeardVoiceInTurn || !liveTranscript.isEmpty
+
         let snapshot: [String: Any] = [
             "ok": true,
             "state": state,
             "audio_level": audioLevel,
             "waveform": waveform,
-            "partial_transcript": partialTranscript,
+            "partial_transcript": liveTranscript,
             "final_transcript": finalNow,
+            "audio_wav_base64": wavNow as Any,
+            "has_speech": hasSpeechNow,
             "utterance_ready": readyNow,
-            "is_speaking": synthesizer.isSpeaking,
+            "is_speaking": isAudioPlaying,
             "speech_finished": finishedNow,
             "error": lastError as Any
         ]
@@ -1513,17 +2009,22 @@ private final class AeraVoiceEngine: NSObject, AVSpeechSynthesizerDelegate, @unc
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         lock.lock()
-        if state == "speaking" {
-            state = "paused"
+        pendingUtteranceCount = max(0, pendingUtteranceCount - 1)
+        // Only mark finished once ALL queued streaming TTS utterances have completed!
+        if pendingUtteranceCount == 0 {
+            if state == "speaking" {
+                state = "paused"
+            }
+            audioLevel = 0.0
+            waveform = Array(repeating: 0.08, count: 16)
+            speechFinished = true
         }
-        audioLevel = 0.0
-        waveform = Array(repeating: 0.08, count: 16)
-        speechFinished = true
         lock.unlock()
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         lock.lock()
+        pendingUtteranceCount = 0
         if state == "speaking" {
             state = "paused"
         }
@@ -1561,9 +2062,9 @@ public func aera_voice_request_permissions() -> UnsafeMutablePointer<CChar>? {
 }
 
 @_cdecl("aera_voice_start_listening")
-public func aera_voice_start_listening(_ localePtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+public func aera_voice_start_listening(_ localePtr: UnsafePointer<CChar>?, _ autoFinalize: Bool, _ silenceTimeout: Double) -> UnsafeMutablePointer<CChar>? {
     let locale = localePtr.map { String(cString: $0) } ?? "id-ID"
-    return makeCString(AeraVoiceEngine.shared.startListening(localeId: locale))
+    return makeCString(AeraVoiceEngine.shared.startListening(localeId: locale, autoFinalize: autoFinalize, silenceTimeout: silenceTimeout))
 }
 
 @_cdecl("aera_voice_pause_listening")
@@ -1590,10 +2091,35 @@ public func aera_voice_speak_text(_ payloadPtr: UnsafePointer<CChar>?) -> Unsafe
         return makeCString(["ok": false, "error": "Missing text"])
     }
     let locale = (dict["locale"] as? String) ?? "id-ID"
-    return makeCString(AeraVoiceEngine.shared.speakText(text, localeId: locale))
+    let rate = (dict["rate"] as? Double) ?? 1.03
+    let enqueue = (dict["enqueue"] as? Bool) ?? false
+    return makeCString(AeraVoiceEngine.shared.speakText(text, localeId: locale, rateMultiplier: rate, enqueue: enqueue))
 }
 
 @_cdecl("aera_voice_stop_speaking")
 public func aera_voice_stop_speaking() -> UnsafeMutablePointer<CChar>? {
     return makeCString(AeraVoiceEngine.shared.stopSpeaking())
+}
+
+@_cdecl("aera_voice_finish_utterance")
+public func aera_voice_finish_utterance() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.finishUtteranceNow())
+}
+
+@_cdecl("aera_voice_flush_chunk")
+public func aera_voice_flush_chunk() -> UnsafeMutablePointer<CChar>? {
+    return makeCString(AeraVoiceEngine.shared.flushAudioChunk())
+}
+
+@_cdecl("aera_voice_play_audio_base64")
+public func aera_voice_play_audio_base64(_ payloadPtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let raw = payloadPtr.map({ String(cString: $0) }),
+          let data = raw.data(using: .utf8),
+          let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let b64 = dict["audio_base64"] as? String,
+          let audioData = Data(base64Encoded: b64) else {
+        return makeCString(["ok": false, "error": "Invalid audio_base64 payload"])
+    }
+    let enqueue = (dict["enqueue"] as? Bool) ?? false
+    return makeCString(AeraVoiceEngine.shared.playAudioData(audioData, enqueue: enqueue))
 }

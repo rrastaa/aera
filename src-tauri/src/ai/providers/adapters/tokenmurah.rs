@@ -128,12 +128,22 @@ struct StreamChatResponse {
 
 #[derive(Deserialize)]
 struct StreamChoice {
+    #[serde(default)]
     delta: StreamDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct StreamDelta {
     content: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedSseLine {
+    delta: Option<String>,
+    finish_reason: Option<String>,
+    done: bool,
 }
 
 // Memetakan seluruh AIMessage ke format pesan OpenAI-compatible dengan dukungan lampiran multimodal
@@ -199,37 +209,55 @@ fn build_chat_messages_with_attachments<'a>(
         .collect()
 }
 
-// Mengekstrak teks delta dari satu baris SSE OpenAI-compatible
-fn parse_sse_line(line: &str) -> Result<Option<String>, ()> {
+// Mengekstrak teks delta, finish_reason, dan status [DONE] dari satu baris SSE OpenAI-compatible
+fn parse_sse_line(line: &str) -> ParsedSseLine {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
-        return Ok(None);
+        return ParsedSseLine {
+            delta: None,
+            finish_reason: None,
+            done: false,
+        };
     }
 
     let Some(data) = trimmed.strip_prefix("data:") else {
-        return Ok(None);
+        return ParsedSseLine {
+            delta: None,
+            finish_reason: None,
+            done: false,
+        };
     };
 
     let data = data.trim();
     if data == "[DONE]" {
-        return Err(());
+        return ParsedSseLine {
+            delta: None,
+            finish_reason: None,
+            done: true,
+        };
     }
 
     if let Ok(parsed) = serde_json::from_str::<StreamChatResponse>(data) {
-        let delta = parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.delta.content)
-            .filter(|text| !text.is_empty());
-        return Ok(delta);
+        if let Some(choice) = parsed.choices.into_iter().next() {
+            let delta = choice.delta.content.filter(|text| !text.is_empty());
+            return ParsedSseLine {
+                delta,
+                finish_reason: choice.finish_reason,
+                done: false,
+            };
+        }
     }
 
-    Ok(None)
+    ParsedSseLine {
+        delta: None,
+        finish_reason: None,
+        done: false,
+    }
 }
 
 impl TokenMurahProvider {
-    // Mengirim request streaming SSE dengan kredensial eksplisit dan meneruskan chunk secara progresif
+    // Mengirim request streaming SSE dengan kredensial eksplisit, UTF-8 safe buffering,
+    // dan auto-continuation otomatis bila proxy memutus stream di tengah jalan atau terkena limit panjang.
     pub async fn generate_stream_for_key<F>(
         &self,
         request: AIRequest,
@@ -248,78 +276,147 @@ impl TokenMurahProvider {
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
         );
-
-        let payload = ChatRequest {
-            model: &request.model,
-            messages: build_chat_messages_with_attachments(&request.messages, &request.attachments),
-            stream: Some(true),
-        };
-
-        let send_result = await_or_cancel(
-            self.client
-                .post(&endpoint)
-                .bearer_auth(api_key)
-                .timeout(self.config.timeout)
-                .json(&payload)
-                .send(),
-            cancel_token,
-        )
-        .await;
-
-        let mut response = match send_result {
-            Some(Ok(resp)) => resp,
-            Some(Err(error)) => return Err(classify_request_error(error)),
-            None => return Err(AIError::Cancelled),
-        };
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(classify_http_error(status));
-        }
-
-        let mut buffer = String::new();
+        let stream_timeout = self.config.timeout.max(std::time::Duration::from_secs(300));
         let mut full_content = String::new();
-        let mut done = false;
+        let mut current_messages = request.messages.clone();
 
-        while !done {
-            // Menghentikan pembacaan HTTP body segera ketika pengguna membatalkan stream
-            let chunk_result = await_or_cancel(response.chunk(), cancel_token).await;
-            let chunk = match chunk_result {
-                Some(Ok(Some(bytes))) => bytes,
-                Some(Ok(None)) => break,
-                Some(Err(error)) => return Err(classify_request_error(error)),
+        for pass in 0..=2usize {
+            if cancel_token.is_cancelled() {
+                return Err(AIError::Cancelled);
+            }
+
+            let attachments = if pass == 0 {
+                request.attachments.as_slice()
+            } else {
+                &[]
+            };
+            let payload = ChatRequest {
+                model: &request.model,
+                messages: build_chat_messages_with_attachments(&current_messages, attachments),
+                stream: Some(true),
+            };
+
+            let send_result = await_or_cancel(
+                self.client
+                    .post(&endpoint)
+                    .bearer_auth(api_key)
+                    .timeout(stream_timeout)
+                    .json(&payload)
+                    .send(),
+                cancel_token,
+            )
+            .await;
+
+            let mut response = match send_result {
+                Some(Ok(resp)) => resp,
+                Some(Err(error)) => {
+                    if !full_content.is_empty() && pass > 0 {
+                        break;
+                    }
+                    return Err(classify_request_error(error));
+                }
                 None => return Err(AIError::Cancelled),
             };
 
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            let status = response.status();
+            if !status.is_success() {
+                if !full_content.is_empty() && pass > 0 {
+                    break;
+                }
+                return Err(classify_http_error(status));
+            }
 
-            while let Some(newline_idx) = buffer.find('\n') {
-                let line = buffer[..newline_idx].to_string();
-                buffer.drain(..=newline_idx);
+            let mut raw_buf: Vec<u8> = Vec::new();
+            let mut done = false;
+            let mut finish_reason: Option<String> = None;
+            let mut pass_content = String::new();
+            let mut transport_cut = false;
 
-                match parse_sse_line(&line) {
-                    Ok(Some(delta)) => {
+            while !done {
+                // Menghentikan pembacaan HTTP body segera ketika pengguna membatalkan stream
+                let chunk_result = await_or_cancel(response.chunk(), cancel_token).await;
+                let chunk = match chunk_result {
+                    Some(Ok(Some(bytes))) => bytes,
+                    Some(Ok(None)) => break,
+                    Some(Err(error)) => {
+                        if !full_content.is_empty() {
+                            transport_cut = true;
+                            break;
+                        }
+                        return Err(classify_request_error(error));
+                    }
+                    None => return Err(AIError::Cancelled),
+                };
+
+                raw_buf.extend_from_slice(&chunk);
+
+                while let Some(newline_idx) = raw_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = raw_buf.drain(..=newline_idx).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let parsed = parse_sse_line(&line);
+                    if let Some(reason) = parsed.finish_reason {
+                        finish_reason = Some(reason);
+                    }
+                    if let Some(delta) = parsed.delta {
+                        pass_content.push_str(&delta);
                         full_content.push_str(&delta);
                         if !on_chunk(&delta) || cancel_token.is_cancelled() {
                             return Err(AIError::Cancelled);
                         }
                     }
-                    Ok(None) => {}
-                    Err(()) => {
+                    if parsed.done {
                         done = true;
                         break;
                     }
                 }
             }
-        }
 
-        if !done && !buffer.trim().is_empty() {
-            if let Ok(Some(delta)) = parse_sse_line(&buffer) {
-                full_content.push_str(&delta);
-                if !on_chunk(&delta) || cancel_token.is_cancelled() {
-                    return Err(AIError::Cancelled);
+            if !done && !raw_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&raw_buf);
+                let parsed = parse_sse_line(&tail);
+                if let Some(reason) = parsed.finish_reason {
+                    finish_reason = Some(reason);
+                }
+                if let Some(delta) = parsed.delta {
+                    pass_content.push_str(&delta);
+                    full_content.push_str(&delta);
+                    if !on_chunk(&delta) || cancel_token.is_cancelled() {
+                        return Err(AIError::Cancelled);
+                    }
+                }
+                if parsed.done {
+                    done = true;
                 }
             }
+
+            let hit_length_limit = finish_reason
+                .as_deref()
+                .map(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens"))
+                .unwrap_or(false);
+            let ended_cleanly = finish_reason
+                .as_deref()
+                .map(|r| r.eq_ignore_ascii_case("stop") || r.eq_ignore_ascii_case("tool_calls"))
+                .unwrap_or(false);
+            let premature_eof = !done && !ended_cleanly;
+
+            if (hit_length_limit || premature_eof || transport_cut)
+                && !full_content.is_empty()
+                && pass < 2
+                && !pass_content.is_empty()
+            {
+                current_messages = request.messages.clone();
+                current_messages.push(AIMessage {
+                    role: "assistant".to_string(),
+                    content: full_content.clone(),
+                });
+                current_messages.push(AIMessage {
+                    role: "user".to_string(),
+                    content: "Your previous response was cut off mid-stream. Continue seamlessly from the exact last character without repeating anything already written.".to_string(),
+                });
+                continue;
+            }
+
+            break;
         }
 
         if full_content.is_empty() {
@@ -480,17 +577,19 @@ mod tests {
 
     #[test]
     fn parses_openai_sse_lines() {
-        assert_eq!(parse_sse_line(""), Ok(None));
-        assert_eq!(parse_sse_line(": keep-alive"), Ok(None));
-        assert_eq!(
-            parse_sse_line(r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#),
-            Ok(Some("Hello".to_string()))
-        );
-        assert_eq!(
-            parse_sse_line(r#"data: {"choices":[{"delta":{}}]}"#),
-            Ok(None)
-        );
-        assert_eq!(parse_sse_line("data: [DONE]"), Err(()));
+        assert_eq!(parse_sse_line("").delta, None);
+        assert!(!parse_sse_line("").done);
+        assert_eq!(parse_sse_line(": keep-alive").delta, None);
+
+        let hello = parse_sse_line(r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#);
+        assert_eq!(hello.delta.as_deref(), Some("Hello"));
+        assert!(!hello.done);
+
+        let empty = parse_sse_line(r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#);
+        assert_eq!(empty.delta, None);
+        assert_eq!(empty.finish_reason.as_deref(), Some("length"));
+
+        assert!(parse_sse_line("data: [DONE]").done);
     }
 
     #[test]

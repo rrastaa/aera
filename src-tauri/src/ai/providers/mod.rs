@@ -65,6 +65,8 @@ pub struct AIRequest {
     pub messages: Vec<AIMessage>,
     pub model: String,
     pub attachments: Vec<AIFileAttachment>,
+    /// When true (Quick mode), instructs supporting models (e.g. Gemini 2.5 Flash) to minimize hidden thinking tokens for sub-second TTFB.
+    pub fast_mode: bool,
 }
 
 impl AIRequest {
@@ -73,11 +75,17 @@ impl AIRequest {
             messages,
             model: model.into(),
             attachments: Vec::new(),
+            fast_mode: false,
         }
     }
 
     pub fn with_attachments(mut self, attachments: Vec<AIFileAttachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    pub fn with_fast_mode(mut self, fast_mode: bool) -> Self {
+        self.fast_mode = fast_mode;
         self
     }
 }

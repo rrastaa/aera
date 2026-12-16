@@ -121,6 +121,19 @@
     line-height: 1.65;
   }
 
+  .aera-floating-surface {
+    font-size: calc(13px * var(--aera-font-scale, 1));
+    transition: border-color 180ms ease, background-image 220ms ease;
+  }
+
+  :root[data-density="compact"] .aera-floating-surface {
+    --aera-floating-pad: 0.75rem;
+  }
+
+  :root[data-density="spacious"] .aera-floating-surface {
+    --aera-floating-pad: 1.15rem;
+  }
+
   * {
     box-sizing: border-box;
     scrollbar-width: thin;

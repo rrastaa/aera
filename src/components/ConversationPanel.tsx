@@ -3,6 +3,8 @@ import {
   Archive,
   ArchiveRestore,
   Check,
+  Lock,
+  LockOpen,
   MessageSquare,
   Pencil,
   Plus,
@@ -376,7 +378,23 @@ export default function ConversationPanel({
                       onClick={() => onSelectConversation(conversation.id)}
                       title={conversation.title}
                     >
-                      <MessageSquare size={14} className="shrink-0" />
+                      {conversation.is_locked ? (
+                        conversation.is_unlocked ? (
+                          <LockOpen
+                            size={14}
+                            className="shrink-0 text-[#5de6b2]"
+                            aria-label="Unlocked in this session"
+                          />
+                        ) : (
+                          <Lock
+                            size={14}
+                            className="shrink-0 text-[#f5c26b]"
+                            aria-label="Locked conversation"
+                          />
+                        )
+                      ) : (
+                        <MessageSquare size={14} className="shrink-0" />
+                      )}
                       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="truncate text-[12px]">

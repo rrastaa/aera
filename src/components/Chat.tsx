@@ -22,12 +22,17 @@ import {
   FileSpreadsheet,
   Presentation,
   Image as ImageIcon,
+  LayoutTemplate,
   FileCode2,
   Loader2,
   Download,
   ExternalLink,
   Eye,
   AlertCircle,
+  Lock,
+  LockOpen,
+  Mic,
+  ShieldOff,
 } from "lucide-react";
 
 import type {
@@ -42,15 +47,20 @@ import {
 } from "../services/ai";
 import {
   ACCEPTED_FILE_EXTENSIONS,
+  REPORT_TEMPLATES_UPDATED_EVENT,
+  SELECT_REPORT_TEMPLATE_EVENT,
   exportStoredFile,
   formatFileSize,
   getFilePreview,
   linkFilesToMessage,
   listConversationFiles,
+  listReportTemplates,
   openStoredFile,
   uploadBrowserFile,
   uploadFileFromPath,
   type FileRecord,
+  type ReportOutputFormat,
+  type ReportTemplateRecord,
 } from "../services/files";
 import FilePreviewModal from "./FilePreviewModal";
 import GeneratedImageCard from "./GeneratedImageCard";
@@ -59,7 +69,11 @@ import {
   createMessage,
   editUserMessage,
   listMessages,
+  lockConversation,
   prepareRegenerateAssistantMessage,
+  relockConversation,
+  removeConversationLock,
+  unlockConversation,
   updateConversationTitle,
   generateConversationTitle,
   type Conversation,
@@ -79,6 +93,25 @@ import {
 } from "../services/productivity";
 import { emitProductivityUpdated } from "../services/productivityEvents";
 import { usePersistentState } from "../services/uiPreferences";
+import {
+  finishVoiceUtterance,
+  getVoicePermissions,
+  pollVoiceState,
+  requestVoicePermissions,
+  startVoiceListening,
+  stopVoiceSession,
+  transcribeVoiceAudio,
+} from "../services/floatingBar";
+import { loadFloatingVoiceSettings } from "../services/floatingVoiceSettings";
+import {
+  applyInlineFormat,
+  handleFormatShortcut,
+  type InlineFormatKind,
+} from "../services/textFormatting";
+import GrillMeCard, {
+  parseGrillMeBlocks,
+  stripGrillMeDirective,
+} from "./GrillMeCard";
 
 // Pilihan mode respons AI
 const responseModes = [
@@ -87,13 +120,52 @@ const responseModes = [
   { id: "deep", label: "Deep", icon: Brain },
 ] as const;
 
-// Hapus tag internal <aera_tool_call>...</aera_tool_call> (termasuk tag parsial saat streaming)
+// Hapus tag internal <aera_tool_call>...</aera_tool_call> & JSON tool-call mentah (termasuk parsial saat streaming)
+function isInternalToolJson(candidate: string): boolean {
+  const t = candidate.trim();
+  if (!t) return false;
+  if (/"tool_name"\s*:/.test(t) && /"arguments"\s*:/.test(t)) return true;
+  if (
+    /"prompt"\s*:/.test(t) &&
+    (/"aspect_ratio"\s*:/.test(t) ||
+      /"style"\s*:/.test(t) ||
+      /"filename"\s*:\s*"[^"]+\.(png|jpe?g|webp)"/i.test(t))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function stripToolCallTags(text: string): string {
-  if (!text || !text.includes("<aera_tool_call")) return text;
-  const cleaned = text
+  if (!text) return text;
+  let cleaned = text
     .replace(/```[a-zA-Z0-9_-]*\s*<aera_tool_call>[\s\S]*?<\/aera_tool_call>\s*```/g, "")
     .replace(/<aera_tool_call>[\s\S]*?<\/aera_tool_call>/g, "")
-    .replace(/<aera_tool_call[\s\S]*$/g, "");
+    .replace(/<aera_tool_call[\s\S]*$/g, "")
+    .replace(/```[a-zA-Z0-9_-]*\s*<aera_python_code>[\s\S]*?<\/aera_python_code>\s*```/g, "")
+    .replace(/<aera_python_code>[\s\S]*?<\/aera_python_code>/g, "")
+    .replace(/<aera_python_code[\s\S]*$/g, "")
+    .replace(/\{\s*"tool_name"\s*:[\s\S]*$/g, "")
+    .replace(/```(?:xml|json|python)?\s*```/gi, "")
+    .replace(/```(?:xml|json|python)?\s*$/gi, "");
+
+  // Strip fenced ```json blocks containing internal tool-call payloads (complete or partial while streaming)
+  cleaned = cleaned.replace(/```(?:json)?\s*\n([\s\S]*?)```/gi, (match, body: string) =>
+    isInternalToolJson(body) ? "" : match,
+  );
+  cleaned = cleaned.replace(/```(?:json)?\s*\n([\s\S]*)$/i, (match, body: string) =>
+    isInternalToolJson(body) ? "" : match,
+  );
+
+  // Strip standalone unwrapped JSON tool-call payload if entire response is raw JSON
+  const trimmed = cleaned.trim();
+  if (
+    (trimmed.startsWith("[") || trimmed.startsWith("{")) &&
+    isInternalToolJson(trimmed)
+  ) {
+    return "";
+  }
+
   return cleaned.trim();
 }
 
@@ -240,6 +312,174 @@ export default function Chat({
   const activeConversationRef = useRef(conversationId);
   activeConversationRef.current = conversationId;
 
+  // Per-conversation password lock & unlock state
+  const [isConversationLocked, setIsConversationLocked] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [unlockError, setUnlockError] = useState("");
+  const [isUnlocking, setIsUnlocking] = useState(false);
+  const [lockModalMode, setLockModalMode] = useState<"lock" | "remove" | null>(null);
+  const [lockPassword, setLockPassword] = useState("");
+  const [lockConfirmPassword, setLockConfirmPassword] = useState("");
+  const [lockModalError, setLockModalError] = useState("");
+  const [isLockSaving, setIsLockSaving] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  // Desktop Chat live speech-to-text dictation state
+  const [isDictating, setIsDictating] = useState(false);
+
+  // Saved Report Templates picker state
+  const [savedTemplates, setSavedTemplates] = useState<ReportTemplateRecord[]>([]);
+  const [selectedTemplate, setSelectedTemplate] = useState<ReportTemplateRecord | null>(null);
+  const [templateOutputFormat, setTemplateOutputFormat] = useState<"docx" | "pdf" | "both">("docx");
+  const [templateGrillMeEnabled, setTemplateGrillMeEnabled] = useState<boolean>(true);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+
+  const slashQuery = input.startsWith("/") && !input.includes(" ") ? input.toLowerCase() : null;
+  const showSlashMenu =
+    slashQuery !== null && "/grill-me".startsWith(slashQuery) && slashQuery !== "/grill-me";
+
+  useEffect(() => {
+    const loadTpls = () => {
+      void listReportTemplates().then(setSavedTemplates).catch(() => {});
+    };
+    loadTpls();
+    const onSelectTemplate = (e: Event) => {
+      const tpl = (e as CustomEvent<ReportTemplateRecord>).detail;
+      if (!tpl) return;
+      setSelectedTemplate(tpl);
+      const resolvedFmt: "docx" | "pdf" | "both" =
+        tpl.default_output_format === "same"
+          ? tpl.template_format
+          : tpl.default_output_format;
+      setTemplateOutputFormat(resolvedFmt);
+      setTemplatePickerOpen(false);
+      window.setTimeout(() => textareaRef.current?.focus(), 80);
+    };
+    window.addEventListener(REPORT_TEMPLATES_UPDATED_EVENT, loadTpls);
+    window.addEventListener(SELECT_REPORT_TEMPLATE_EVENT, onSelectTemplate);
+    return () => {
+      window.removeEventListener(REPORT_TEMPLATES_UPDATED_EVENT, loadTpls);
+      window.removeEventListener(SELECT_REPORT_TEMPLATE_EVENT, onSelectTemplate);
+    };
+  }, []);
+  const [isDictationTranscribing, setIsDictationTranscribing] = useState(false);
+  const dictationBaseInputRef = useRef("");
+  const dictationLocaleRef = useRef<"id-ID" | "en-US">("id-ID");
+  const dictationBusyRef = useRef(false);
+
+  const toggleDesktopDictation = useCallback(async () => {
+    if (dictationBusyRef.current) return;
+    if (isDictating) {
+      dictationBusyRef.current = true;
+      setIsDictating(false);
+      try {
+        await finishVoiceUtterance().catch(() => {});
+        // Wait briefly for native final_transcript or WAV buffer
+        let finalText = "";
+        let wavB64: string | null = null;
+        for (let i = 0; i < 12; i++) {
+          const st = await pollVoiceState().catch(() => null);
+          if (st?.final_transcript?.trim()) {
+            finalText = st.final_transcript.trim();
+            break;
+          }
+          if (st?.audio_wav_base64) {
+            wavB64 = st.audio_wav_base64;
+            break;
+          }
+          if (st?.partial_transcript?.trim()) {
+            finalText = st.partial_transcript.trim();
+          }
+          await new Promise((r) => window.setTimeout(r, 80));
+        }
+        await stopVoiceSession().catch(() => {});
+
+        if (!finalText && wavB64) {
+          setIsDictationTranscribing(true);
+          try {
+            const cfg = await loadFloatingVoiceSettings();
+            const opts =
+              cfg.transcriptionMode === "custom"
+                ? {
+                    provider: cfg.transcriptionProvider,
+                    variantId: cfg.transcriptionVariantId,
+                    model: cfg.transcriptionModel,
+                  }
+                : undefined;
+            finalText = (
+              await transcribeVoiceAudio(wavB64, dictationLocaleRef.current, opts)
+            ).trim();
+          } finally {
+            setIsDictationTranscribing(false);
+          }
+        }
+
+        if (finalText) {
+          const base = dictationBaseInputRef.current.trim();
+          const merged = base ? `${base} ${finalText}` : finalText;
+          setInput(merged);
+          window.requestAnimationFrame(() => textareaRef.current?.focus());
+        }
+      } catch (err) {
+        emitToast(`Dictation failed: ${String(err)}`, "error");
+      } finally {
+        dictationBusyRef.current = false;
+      }
+      return;
+    }
+
+    // Start dictation
+    dictationBusyRef.current = true;
+    try {
+      const cfg = await loadFloatingVoiceSettings();
+      dictationLocaleRef.current = cfg.defaultLocale;
+      let perms = await getVoicePermissions().catch(() => null);
+      if (perms && !perms.ready) {
+        perms = await requestVoicePermissions().catch(() => perms);
+      }
+      if (perms && perms.microphone !== "authorized") {
+        emitToast(
+          "Akses mikrofon belum diizinkan. Aktifkan di System Settings → Privacy & Security → Microphone.",
+          "error",
+        );
+        return;
+      }
+      dictationBaseInputRef.current = input;
+      await startVoiceListening(cfg.defaultLocale, false, cfg.vadSilenceSeconds);
+      setIsDictating(true);
+    } catch (err) {
+      emitToast(`Gagal memulai mikrofon: ${String(err)}`, "error");
+    } finally {
+      dictationBusyRef.current = false;
+    }
+  }, [isDictating, input]);
+
+  useEffect(() => {
+    if (!isDictating) return;
+    const timer = window.setInterval(() => {
+      void pollVoiceState()
+        .then((st) => {
+          if (st.partial_transcript?.trim()) {
+            const base = dictationBaseInputRef.current.trim();
+            const live = st.partial_transcript.trim();
+            setInput(base ? `${base} ${live}` : live);
+          }
+        })
+        .catch(() => {});
+    }, 110);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [isDictating]);
+
+  useEffect(() => {
+    return () => {
+      if (isDictating) {
+        void stopVoiceSession().catch(() => {});
+      }
+    };
+  }, [isDictating]);
+
   // Memuat riwayat pesan setiap kali percakapan aktif berubah
   useEffect(() => {
     let cancelled = false;
@@ -251,6 +491,9 @@ export default function Chat({
     draftInputRef.current = "";
     isNearBottomRef.current = true;
     setShowScrollToBottom(false);
+    setIsConversationLocked(false);
+    setUnlockPassword("");
+    setUnlockError("");
 
     async function loadMessages() {
       if (!conversationId) {
@@ -284,6 +527,7 @@ export default function Chat({
         }
 
         if (!cancelled) {
+          setIsConversationLocked(false);
           setMessages(
             savedMessages.map((message) => ({
               id: message.id,
@@ -298,7 +542,12 @@ export default function Chat({
           );
         }
       } catch (error) {
-        console.error("Failed to load messages:", error);
+        if (!cancelled && String(error).includes("CONVERSATION_LOCKED")) {
+          setIsConversationLocked(true);
+          setMessages([]);
+        } else {
+          console.error("Failed to load messages:", error);
+        }
       } finally {
         if (!cancelled) {
           setIsInitializing(false);
@@ -316,7 +565,7 @@ export default function Chat({
         activeStreamIdRef.current = null;
       }
     };
-  }, [conversationId]);
+  }, [conversationId, reloadNonce]);
 
   // Menyesuaikan tinggi textarea secara otomatis sesuai isi
   useEffect(() => {
@@ -646,6 +895,17 @@ export default function Chat({
             Math.min(accumulatedContent.length, revealedLength + step),
           );
           revealedLength = nextIdx;
+          // Jika sedang melewati blok XML <aera_grill_...> yang sudah lengkap, lompat langsung ke akhir tag agar kartu segera tampil & bisa diklik
+          const grillStart = accumulatedContent.indexOf("<aera_grill_");
+          if (grillStart !== -1 && revealedLength >= grillStart) {
+            const qEnd = accumulatedContent.indexOf("</aera_grill_question>", grillStart);
+            const rEnd = accumulatedContent.indexOf("</aera_grill_ready>", grillStart);
+            if (qEnd !== -1) {
+              revealedLength = Math.max(revealedLength, qEnd + "</aera_grill_question>".length);
+            } else if (rEnd !== -1) {
+              revealedLength = Math.max(revealedLength, rEnd + "</aera_grill_ready>".length);
+            }
+          }
         }
 
         pushDisplayedContent(accumulatedContent.slice(0, revealedLength));
@@ -668,7 +928,11 @@ export default function Chat({
 
     const waitUntilRevealDrained = () => {
       streamFinished = true;
-      if (revealedLength >= accumulatedContent.length || document.hidden) {
+      if (
+        revealedLength >= accumulatedContent.length ||
+        document.hidden ||
+        accumulatedContent.includes("<aera_grill_")
+      ) {
         stopRevealLoop();
         revealedLength = accumulatedContent.length;
         pushDisplayedContent(accumulatedContent);
@@ -890,33 +1154,61 @@ export default function Chat({
   }
 
   // Mengirim pesan baru dan menyimpannya ke SQLite
-  async function handleSend() {
-    const readyAttachments = pendingAttachments
-      .filter((item) => item.status === "ready" && item.file)
-      .map((item) => item.file!);
-    const hasUploading = pendingAttachments.some((item) => item.status === "uploading");
+  async function handleSend(overrideText?: string) {
+    const isDirectAnswer = typeof overrideText === "string" && overrideText.trim().length > 0;
+    const readyAttachments = isDirectAnswer
+      ? []
+      : pendingAttachments
+          .filter((item) => item.status === "ready" && item.file)
+          .map((item) => item.file!);
+    const hasUploading =
+      !isDirectAnswer && pendingAttachments.some((item) => item.status === "uploading");
     if (hasUploading) {
       emitToast("Please wait for file upload to finish.", "info");
       return;
     }
 
-    const rawInput = input.trim();
-    const content =
+    const rawInput = isDirectAnswer ? overrideText.trim() : input.trim();
+    const baseContent =
       rawInput ||
       (readyAttachments.length > 0
         ? `Please analyze the attached file${readyAttachments.length > 1 ? "s" : ""}.`
         : "");
-    if (!conversationId || !content || isLoading) return;
+    if (!conversationId || !baseContent || isLoading) return;
+
+    const activeTpl = isDirectAnswer ? null : selectedTemplate;
+    const outputDirective =
+      templateOutputFormat === "both"
+        ? "BOTH Word (.docx) and PDF (.pdf) (use run_docx_python with also_export_pdf=true)"
+        : templateOutputFormat === "pdf"
+          ? "PDF (.pdf) (if template is .docx use run_docx_python with also_export_pdf=true; if .pdf use run_pdf_python)"
+          : "Word (.docx) (use run_docx_python cloning template_file_id)";
+
+    const grillPrefix =
+      activeTpl && templateGrillMeEnabled && !/^\/grill-me(?:\s|$)/i.test(baseContent)
+        ? "[GRILL_ME_MODE] "
+        : "";
+
+    const content = activeTpl
+      ? `${grillPrefix}[Use Report Template: "${activeTpl.name}" | template_file_id="${activeTpl.file_id}" | format=.${activeTpl.template_format} | Requested Output: ${outputDirective}]\n\n${baseContent}`
+      : baseContent;
 
     const isFirstMessage = messages.length === 0;
     const attachmentIds = readyAttachments.map((f) => f.id);
-    pendingAttachments.forEach((item) => {
-      if (item.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(item.previewUrl);
-    });
-    setPendingAttachments([]);
-    setInput("");
-    setHistoryIndex(null);
-    draftInputRef.current = "";
+    if (activeTpl && !attachmentIds.includes(activeTpl.file_id)) {
+      attachmentIds.push(activeTpl.file_id);
+    }
+    if (!isDirectAnswer) {
+      setSelectedTemplate(null);
+      setTemplatePickerOpen(false);
+      pendingAttachments.forEach((item) => {
+        if (item.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(item.previewUrl);
+      });
+      setPendingAttachments([]);
+      setInput("");
+      setHistoryIndex(null);
+      draftInputRef.current = "";
+    }
     setIsLoading(true);
     isNearBottomRef.current = true;
 
@@ -1227,8 +1519,17 @@ export default function Chat({
     void handleFilesSelected(normalizedImages);
   }
 
-  // Mengirim pesan saat pengguna menekan Enter, serta navigasi history ArrowUp/ArrowDown seperti terminal
+  // Mengirim pesan saat pengguna menekan Enter, shortcut format teks (⌘B/⌘I/⌘U/⌘⇧S/⌘E), serta navigasi history
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (showSlashMenu && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
+      event.preventDefault();
+      setInput("/grill-me ");
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+    if (handleFormatShortcut(event, textareaRef.current, input, setInput)) {
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void handleSend();
@@ -1293,6 +1594,82 @@ export default function Chat({
     conversations.find((c) => c.id === conversationId) ??
     archivedConversations.find((c) => c.id === conversationId) ??
     null;
+
+  const effectivelyLocked =
+    isConversationLocked ||
+    Boolean(activeConversation?.is_locked && !activeConversation?.is_unlocked);
+
+  async function handleUnlockSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!conversationId || isUnlocking) return;
+    if (!unlockPassword) {
+      setUnlockError("Masukkan password percakapan.");
+      return;
+    }
+    setIsUnlocking(true);
+    setUnlockError("");
+    try {
+      await unlockConversation(conversationId, unlockPassword);
+      setUnlockPassword("");
+      setIsConversationLocked(false);
+      window.dispatchEvent(new Event("conversation-updated"));
+      setReloadNonce((n) => n + 1);
+      emitToast("Percakapan terbuka untuk sesi ini.", "success");
+    } catch (err) {
+      setUnlockError(String(err));
+    } finally {
+      setIsUnlocking(false);
+    }
+  }
+
+  async function handleRelockNow() {
+    if (!conversationId) return;
+    try {
+      await relockConversation(conversationId);
+      setMessages([]);
+      setIsConversationLocked(true);
+      window.dispatchEvent(new Event("conversation-updated"));
+      emitToast("Percakapan dikunci kembali.", "info");
+    } catch (err) {
+      emitToast(String(err), "error");
+    }
+  }
+
+  async function handleLockModalSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!conversationId || !lockModalMode || isLockSaving) return;
+    if (lockPassword.length < 4) {
+      setLockModalError("Password minimal 4 karakter.");
+      return;
+    }
+    if (lockModalMode === "lock" && lockPassword !== lockConfirmPassword) {
+      setLockModalError("Konfirmasi password tidak cocok.");
+      return;
+    }
+    setIsLockSaving(true);
+    setLockModalError("");
+    try {
+      if (lockModalMode === "lock") {
+        await lockConversation(conversationId, lockPassword);
+        setMessages([]);
+        setIsConversationLocked(true);
+        emitToast("Percakapan berhasil dienkripsi & dikunci dengan password.", "success");
+      } else {
+        await removeConversationLock(conversationId, lockPassword);
+        setIsConversationLocked(false);
+        emitToast("Kunci password dihapus (tetap terenkripsi di database).", "success");
+      }
+      setLockModalMode(null);
+      setLockPassword("");
+      setLockConfirmPassword("");
+      window.dispatchEvent(new Event("conversation-updated"));
+      setReloadNonce((n) => n + 1);
+    } catch (err) {
+      setLockModalError(String(err));
+    } finally {
+      setIsLockSaving(false);
+    }
+  }
 
   const toolbarBtnClasses =
     "inline-flex shrink-0 items-center gap-[7px] rounded-[9px] border border-[rgba(155,190,255,0.14)] bg-[rgba(20,31,52,0.65)] px-[11px] py-1.5 text-[12px] font-medium text-text-secondary hover:border-[rgba(120,157,255,0.4)] hover:bg-[rgba(30,46,76,0.75)] hover:text-text";
@@ -1425,15 +1802,69 @@ export default function Chat({
             </span>
           )}
 
-          <button
-            type="button"
-            className={toolbarBtnClasses}
-            onClick={onNewChat}
-            title="New Chat"
-          >
-            <Plus size={14} />
-            <span>New chat</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {activeConversation && !activeConversation.is_locked && (
+              <button
+                type="button"
+                className={toolbarBtnClasses}
+                onClick={() => {
+                  setLockModalMode("lock");
+                  setLockPassword("");
+                  setLockConfirmPassword("");
+                  setLockModalError("");
+                }}
+                title="Lock conversation with password"
+              >
+                <Lock size={13} />
+                <span>Lock</span>
+              </button>
+            )}
+
+            {activeConversation && activeConversation.is_locked && !effectivelyLocked && (
+              <>
+                <button
+                  type="button"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-[9px] border border-[rgba(245,194,107,0.35)] bg-[rgba(245,194,107,0.12)] px-2.5 py-1.5 text-[12px] font-medium text-[#f8d084] transition-colors hover:bg-[rgba(245,194,107,0.2)]"
+                  onClick={() => void handleRelockNow()}
+                  title="Re-lock this conversation now"
+                >
+                  <Lock size={13} />
+                  <span>Lock now</span>
+                </button>
+                <button
+                  type="button"
+                  className={toolbarBtnClasses}
+                  onClick={() => {
+                    setLockModalMode("remove");
+                    setLockPassword("");
+                    setLockConfirmPassword("");
+                    setLockModalError("");
+                  }}
+                  title="Remove password lock permanently"
+                >
+                  <ShieldOff size={13} />
+                  <span>Remove lock</span>
+                </button>
+              </>
+            )}
+
+            {activeConversation && effectivelyLocked && (
+              <span className="inline-flex items-center gap-1.5 rounded-[9px] border border-[rgba(245,194,107,0.35)] bg-[rgba(245,194,107,0.12)] px-2.5 py-1.5 text-[11.5px] font-medium text-[#f8d084]">
+                <Lock size={12} />
+                Locked
+              </span>
+            )}
+
+            <button
+              type="button"
+              className={toolbarBtnClasses}
+              onClick={onNewChat}
+              title="New Chat"
+            >
+              <Plus size={14} />
+              <span>New chat</span>
+            </button>
+          </div>
         </div>
 
         {/* Area percakapan */}
@@ -1478,6 +1909,48 @@ export default function Chat({
             <p className="mt-4 text-[13px] text-[#8998b2]">
               Loading your conversation...
             </p>
+          </div>
+        ) : effectivelyLocked ? (
+          <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+            <div className="w-full max-w-[380px] rounded-2xl border border-[rgba(245,194,107,0.28)] bg-[rgba(16,25,45,0.9)] p-6 shadow-[0_20px_50px_rgba(0,0,0,0.45)]">
+              <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl border border-[rgba(245,194,107,0.35)] bg-[rgba(245,194,107,0.12)] text-[#f5c26b]">
+                <Lock size={25} />
+              </div>
+              <h2 className="mt-4 mb-1 text-[18px] font-semibold text-white">
+                Percakapan Terkunci
+              </h2>
+              <p className="m-0 text-[12px] text-[#96a7c4]">
+                Isi percakapan ini dienkripsi dengan password khusus (ChaCha20-Poly1305).
+                Masukkan password untuk membuka di sesi ini.
+              </p>
+
+              <form onSubmit={(e) => void handleUnlockSubmit(e)} className="mt-4 flex flex-col gap-2.5">
+                <input
+                  type="password"
+                  value={unlockPassword}
+                  onChange={(e) => {
+                    setUnlockPassword(e.target.value);
+                    if (unlockError) setUnlockError("");
+                  }}
+                  placeholder="Masukkan password percakapan..."
+                  autoFocus
+                  className="w-full rounded-xl border border-white/12 bg-black/30 px-3.5 py-2.5 text-[13px] text-white outline-none placeholder:text-white/35 focus:border-[#f5c26b]/70"
+                />
+                {unlockError && (
+                  <p className="m-0 text-left text-[11.5px] text-[#ff8a96]">
+                    {unlockError}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={isUnlocking || !unlockPassword}
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl border-none bg-[#527ff0] px-4 py-2.5 text-[13px] font-semibold text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <LockOpen size={15} />
+                  {isUnlocking ? "Membuka..." : "Buka Percakapan"}
+                </button>
+              </form>
+            </div>
           </div>
         ) : messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
@@ -1623,24 +2096,56 @@ export default function Chat({
                       />
                     ) : (
                       <>
-                        <div
-                          className={`max-w-full min-w-0 rounded-[14px] border px-[15px] py-3 text-[13px] leading-[1.7] [overflow-wrap:anywhere] ${
-                            message.isError
-                              ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
-                              : isUser
-                                ? "border-[rgba(114,152,255,0.2)] bg-[rgba(83,124,220,0.16)] whitespace-pre-wrap text-[#e8edf8]"
-                                : "border-[#26334d] bg-[#121a2b] text-[#e8edf8]"
-                          }`}
-                        >
-                          {message.role === "assistant" ? (
-                            <MarkdownMessage
-                              content={stripToolCallTags(message.content)}
-                              onSelectOptions={handleSelectOptions}
-                            />
-                          ) : (
-                            message.content
-                          )}
-                        </div>
+                        {(() => {
+                          const isLatestMessage =
+                            messages.length > 0 && messages[messages.length - 1]?.id === message.id;
+                          if (message.role === "assistant") {
+                            const parsedGrill = parseGrillMeBlocks(
+                              stripToolCallTags(message.content),
+                            );
+                            return (
+                              <>
+                                {(parsedGrill.visibleText ||
+                                  (!parsedGrill.questionCard && !parsedGrill.readyCard)) && (
+                                  <div
+                                    className={`max-w-full min-w-0 rounded-[14px] border px-[15px] py-3 text-[13px] leading-[1.7] [overflow-wrap:anywhere] ${
+                                      message.isError
+                                        ? "border-[rgba(255,90,90,0.35)] bg-[rgba(255,90,90,0.1)] text-[#ffb4b4]"
+                                        : "border-[#26334d] bg-[#121a2b] text-[#e8edf8]"
+                                    }`}
+                                  >
+                                    <MarkdownMessage
+                                      content={parsedGrill.visibleText}
+                                      onSelectOptions={handleSelectOptions}
+                                    />
+                                  </div>
+                                )}
+                                {(parsedGrill.questionCard || parsedGrill.readyCard) && (
+                                  <GrillMeCard
+                                    questionCard={parsedGrill.questionCard}
+                                    readyCard={parsedGrill.readyCard}
+                                    isInteractive={isLatestMessage && !message.isStreaming}
+                                    isBusy={isLoading}
+                                    onSelectAnswer={(ans) => void handleSend(ans)}
+                                  />
+                                )}
+                              </>
+                            );
+                          }
+
+                          const userGrill = stripGrillMeDirective(message.content);
+                          return (
+                            <div className="max-w-full min-w-0 rounded-[14px] border border-[rgba(114,152,255,0.2)] bg-[rgba(83,124,220,0.16)] px-[15px] py-3 text-[13px] leading-[1.7] whitespace-pre-wrap text-[#e8edf8] [overflow-wrap:anywhere]">
+                              {userGrill.isGrillMe && (
+                                <div className="mb-1.5 inline-flex items-center gap-1 rounded-full bg-indigo-500/25 px-2 py-0.5 text-[10.5px] font-semibold text-indigo-200">
+                                  <Sparkles size={10} />
+                                  <span>/grill-me</span>
+                                </div>
+                              )}
+                              <MarkdownMessage content={userGrill.displayContent} />
+                            </div>
+                          );
+                        })()}
                         {isActivelyWorking && (
                           <ThinkingStatus
                             promptText={message.thinkingPrompt ?? ""}
@@ -2073,6 +2578,147 @@ export default function Chat({
             })}
           </div>
         )}
+        {/* Active Report Template Bar above Chat Composer */}
+        {selectedTemplate && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/40 bg-accent/12 px-3 py-2 text-[11.5px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <LayoutTemplate size={14} className="shrink-0 text-accent" />
+              <span className="truncate font-semibold text-text">
+                Template: {selectedTemplate.name}
+              </span>
+              <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-accent uppercase">
+                .{selectedTemplate.template_format}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[10.5px] text-text-muted">Output:</span>
+              <div className="inline-flex rounded-lg border border-white/10 bg-black/25 p-0.5 text-[10.5px]">
+                {(
+                  [
+                    { id: "docx" as const, label: "Word" },
+                    { id: "pdf" as const, label: "PDF" },
+                    { id: "both" as const, label: "Both" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setTemplateOutputFormat(opt.id)}
+                    className={`cursor-pointer rounded-md px-2 py-0.5 font-semibold transition-colors ${
+                      templateOutputFormat === opt.id
+                        ? "bg-accent text-white"
+                        : "text-text-secondary hover:text-text"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setTemplateGrillMeEnabled((v) => !v)}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                  templateGrillMeEnabled
+                    ? "border-indigo-400/50 bg-indigo-500/25 text-indigo-200"
+                    : "border-white/10 bg-white/[0.04] text-text-muted hover:text-text"
+                }`}
+                title="Jika aktif, AERA akan menanyakan detail penting (cover, struktur, gaya) satu per satu sebelum membuat laporan"
+              >
+                <Sparkles size={10} />
+                <span>Grill Me: {templateGrillMeEnabled ? "ON" : "OFF"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedTemplate(null)}
+                className="grid h-6 w-6 cursor-pointer place-items-center rounded-md text-text-muted hover:bg-white/10 hover:text-text"
+                title="Remove selected template"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Saved Report Templates Popover */}
+        {templatePickerOpen && (
+          <div className="mb-2 flex flex-col gap-1.5 rounded-xl border border-border-strong bg-[#0e172a] p-2.5 shadow-xl">
+            <div className="flex items-center justify-between px-1 text-[11px] font-semibold text-text-secondary">
+              <span>Choose Report Template</span>
+              <button
+                type="button"
+                onClick={() => setTemplatePickerOpen(false)}
+                className="cursor-pointer text-text-muted hover:text-text"
+              >
+                <X size={12} />
+              </button>
+            </div>
+            {savedTemplates.length === 0 ? (
+              <div className="px-2 py-2 text-[11.5px] text-text-muted">
+                Belum ada template tersimpan. Buka <strong>Files → Report Templates</strong> untuk menambahkan template <code>.docx</code> atau <code>.pdf</code>.
+              </div>
+            ) : (
+              <div className="flex max-h-[160px] flex-col gap-1 overflow-y-auto">
+                {savedTemplates.map((tpl) => {
+                  const isActive = selectedTemplate?.id === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTemplate(tpl);
+                        const resolved: "docx" | "pdf" | "both" =
+                          tpl.default_output_format === "same"
+                            ? tpl.template_format
+                            : (tpl.default_output_format as Exclude<ReportOutputFormat, "same">);
+                        setTemplateOutputFormat(resolved);
+                        setTemplatePickerOpen(false);
+                        textareaRef.current?.focus();
+                      }}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                        isActive
+                          ? "bg-accent/20 font-semibold text-white"
+                          : "text-text-secondary hover:bg-white/[0.06] hover:text-text"
+                      }`}
+                    >
+                      <span className="truncate">{tpl.name}</span>
+                      <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] uppercase">
+                        .{tpl.template_format}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Slash Command Autocomplete Popover */}
+        {showSlashMenu && (
+          <div className="mb-2 flex flex-col gap-1 rounded-xl border border-indigo-400/35 bg-[#0e172a] p-1.5 shadow-xl">
+            <button
+              type="button"
+              onClick={() => {
+                setInput("/grill-me ");
+                textareaRef.current?.focus();
+              }}
+              className="flex cursor-pointer items-center justify-between gap-3 rounded-lg bg-indigo-500/15 px-3 py-2 text-left transition hover:bg-indigo-500/25"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-indigo-200">
+                  <Sparkles size={13} className="text-indigo-400" />
+                  <span>/grill-me</span>
+                </div>
+                <div className="text-[11px] text-text-muted">
+                  Wawancara interaktif 1-per-1 sebelum eksekusi (cocok untuk laporan & tugas kompleks)
+                </div>
+              </div>
+              <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-text-secondary">
+                Tab / Enter
+              </span>
+            </button>
+          </div>
+        )}
+
         {/* Pending file attachments bar */}
         {pendingAttachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
@@ -2146,7 +2792,11 @@ export default function Chat({
           }}
         />
 
-        <div className="flex min-h-16 w-full items-center gap-2.5 rounded-[20px] border border-white/10 bg-white/[0.045] py-2.5 pr-3 pl-3 focus-within:border-[#7298ff]">
+        <div
+          className={`flex min-h-16 w-full items-center gap-2.5 rounded-[20px] border border-white/10 bg-white/[0.045] py-2.5 pr-3 pl-3 focus-within:border-[#7298ff] ${
+            effectivelyLocked ? "pointer-events-none opacity-40" : ""
+          }`}
+        >
           <button
             type="button"
             disabled={!conversationId || isLoading}
@@ -2193,6 +2843,34 @@ export default function Chat({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border p-0 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+                  isDictating
+                    ? "animate-pulse border-[rgba(255,105,120,0.65)] bg-[rgba(229,72,77,0.28)] text-[#ffb0ba]"
+                    : isDictationTranscribing
+                      ? "border-accent/50 bg-accent/20 text-accent"
+                      : "border-white/10 bg-white/[0.05] text-[#b9ceff] hover:bg-white/[0.1]"
+                }`}
+                disabled={!conversationId || isLoading || isDictationTranscribing}
+                title={
+                  isDictating
+                    ? "Stop dictation & keep text in input"
+                    : isDictationTranscribing
+                      ? "Transcribing speech..."
+                      : "Dictate message with microphone"
+                }
+                aria-label={isDictating ? "Stop dictation" : "Dictate message"}
+                onClick={() => void toggleDesktopDictation()}
+              >
+                {isDictationTranscribing ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : isDictating ? (
+                  <Square size={12} fill="currentColor" />
+                ) : (
+                  <Mic size={15} />
+                )}
+              </button>
+              <button
+                type="button"
                 className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border border-white/10 bg-white/[0.05] p-0 text-[#b9ceff] hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
                 disabled={!input.trim() || isProposingTask}
                 title="Turn message into a reviewable Task Proposal"
@@ -2229,7 +2907,7 @@ export default function Chat({
         </div>
 
         <div className="mt-3 flex items-center justify-between gap-3 max-[650px]:flex-col max-[650px]:items-start">
-          <div className="flex flex-wrap gap-[5px]">
+          <div className="flex flex-wrap items-center gap-[5px]">
             {responseModes.map((item) => {
               const Icon = item.icon;
 
@@ -2249,6 +2927,53 @@ export default function Chat({
                 </button>
               );
             })}
+
+            <span className="mx-1 h-4 w-[1px] bg-white/10" />
+
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={() => {
+                void listReportTemplates().then(setSavedTemplates).catch(() => {});
+                setTemplatePickerOpen((v) => !v);
+              }}
+              className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-[6px] text-[10.5px] font-medium transition-colors disabled:opacity-40 ${
+                selectedTemplate || templatePickerOpen
+                  ? "border-accent/45 bg-accent/15 text-accent"
+                  : "border-transparent bg-transparent text-[#8ea0bd] hover:border-white/10 hover:bg-white/[0.06] hover:text-white"
+              }`}
+              title="Use a saved Report Template (.docx / .pdf)"
+            >
+              <LayoutTemplate size={12} />
+              <span>Template</span>
+            </button>
+
+            <span className="mx-1 h-4 w-[1px] bg-white/10" />
+
+            {(
+              [
+                { id: "bold" as InlineFormatKind, label: "B", cls: "font-bold", title: "Bold (⌘B)" },
+                { id: "italic" as InlineFormatKind, label: "I", cls: "italic", title: "Italic (⌘I)" },
+                { id: "underline" as InlineFormatKind, label: "U", cls: "underline", title: "Underline (⌘U)" },
+                { id: "strike" as InlineFormatKind, label: "S", cls: "line-through", title: "Strikethrough (⌘⇧S)" },
+                { id: "code" as InlineFormatKind, label: "</>", cls: "font-mono text-[9.5px]", title: "Inline Code (⌘E)" },
+              ] as const
+            ).map((fmt) => (
+              <button
+                key={fmt.id}
+                type="button"
+                disabled={isLoading}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  applyInlineFormat(textareaRef.current, input, setInput, fmt.id)
+                }
+                className={`grid h-6 min-w-6 cursor-pointer place-items-center rounded-md border border-transparent bg-transparent px-1.5 text-[11px] text-[#8ea0bd] transition-colors hover:border-white/10 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 ${fmt.cls}`}
+                title={fmt.title}
+                aria-label={fmt.title}
+              >
+                {fmt.label}
+              </button>
+            ))}
           </div>
 
           <span className="text-right text-[10px] text-[#71809b] max-[650px]:text-left">
@@ -2261,6 +2986,110 @@ export default function Chat({
         fileId={previewFileId}
         onClose={() => setPreviewFileId(null)}
       />
+
+      {lockModalMode && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!isLockSaving) setLockModalMode(null);
+          }}
+        >
+          <div
+            className="w-full max-w-[400px] rounded-2xl border border-white/12 bg-[#10192d] p-5 shadow-[0_24px_64px_rgba(0,0,0,0.6)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="grid h-9 w-9 place-items-center rounded-xl border border-[rgba(245,194,107,0.35)] bg-[rgba(245,194,107,0.12)] text-[#f5c26b]">
+                  {lockModalMode === "lock" ? <Lock size={16} /> : <ShieldOff size={16} />}
+                </div>
+                <div>
+                  <h3 className="m-0 text-[14.5px] font-semibold text-white">
+                    {lockModalMode === "lock"
+                      ? "Kunci Percakapan dengan Password"
+                      : "Hapus Kunci Password"}
+                  </h3>
+                  <p className="m-0 text-[11px] text-[#8fa2c4]">
+                    {lockModalMode === "lock"
+                      ? "Pesan akan dienkripsi ulang dengan password khusus percakapan ini."
+                      : "Masukkan password saat ini untuk melepas kunci permanen."}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !isLockSaving && setLockModalMode(null)}
+                className="grid h-7 w-7 cursor-pointer place-items-center rounded-lg border-none bg-transparent text-[#8fa2c4] hover:bg-white/10 hover:text-white"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleLockModalSubmit(e)} className="mt-4 flex flex-col gap-3">
+              <div className="flex flex-col gap-1">
+                <label className="text-[11.5px] font-medium text-[#b8c7e0]">
+                  {lockModalMode === "lock" ? "Password Baru (min. 4 karakter)" : "Password Saat Ini"}
+                </label>
+                <input
+                  type="password"
+                  value={lockPassword}
+                  onChange={(e) => {
+                    setLockPassword(e.target.value);
+                    if (lockModalError) setLockModalError("");
+                  }}
+                  autoFocus
+                  placeholder="••••••••"
+                  className="w-full rounded-xl border border-white/12 bg-black/30 px-3 py-2 text-[13px] text-white outline-none focus:border-accent"
+                />
+              </div>
+
+              {lockModalMode === "lock" && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-[11.5px] font-medium text-[#b8c7e0]">
+                    Konfirmasi Password
+                  </label>
+                  <input
+                    type="password"
+                    value={lockConfirmPassword}
+                    onChange={(e) => {
+                      setLockConfirmPassword(e.target.value);
+                      if (lockModalError) setLockModalError("");
+                    }}
+                    placeholder="Ulangi password..."
+                    className="w-full rounded-xl border border-white/12 bg-black/30 px-3 py-2 text-[13px] text-white outline-none focus:border-accent"
+                  />
+                </div>
+              )}
+
+              {lockModalError && (
+                <p className="m-0 text-[11.5px] text-[#ff8a96]">{lockModalError}</p>
+              )}
+
+              <div className="mt-1 flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isLockSaving}
+                  onClick={() => setLockModalMode(null)}
+                  className="cursor-pointer rounded-xl border border-white/12 bg-white/[0.04] px-3.5 py-2 text-[12px] font-medium text-[#b8c7e0] hover:bg-white/[0.08]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isLockSaving}
+                  className="cursor-pointer rounded-xl border-none bg-[#527ff0] px-4 py-2 text-[12px] font-semibold text-white hover:brightness-110 disabled:opacity-45"
+                >
+                  {isLockSaving
+                    ? "Memproses..."
+                    : lockModalMode === "lock"
+                      ? "Kunci Sekarang"
+                      : "Hapus Kunci"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

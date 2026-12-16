@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  BookmarkPlus,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   Eye,
@@ -8,6 +11,8 @@ import {
   FileSpreadsheet,
   FileText,
   Image as ImageIcon,
+  LayoutTemplate,
+  MessageSquare,
   Pencil,
   Presentation,
   Search,
@@ -22,24 +27,35 @@ import SolidSelect from "./SolidSelect";
 import { emitToast } from "./ToastNotice";
 import {
   ACCEPTED_FILE_EXTENSIONS,
+  REPORT_TEMPLATES_UPDATED_EVENT,
+  SELECT_REPORT_TEMPLATE_EVENT,
+  deleteReportTemplate,
   deleteStoredFile,
   exportStoredFile,
   formatFileSize,
   generateImageFile,
   listFiles,
+  listReportTemplates,
   openStoredFile,
+  parseTemplateProfile,
   renameStoredFile,
+  saveReportTemplate,
   uploadBrowserFile,
   type FileCategory,
   type FileRecord,
   type FileSourceKind,
+  type ReportOutputFormat,
+  type ReportTemplateRecord,
 } from "../services/files";
 import { usePersistentState } from "../services/uiPreferences";
 
-const SOURCE_TABS: { id: "all" | FileSourceKind; label: string }[] = [
+type ExtendedSourceFilter = "all" | FileSourceKind | "templates";
+
+const SOURCE_TABS: { id: ExtendedSourceFilter; label: string }[] = [
   { id: "all", label: "All Files" },
   { id: "uploaded", label: "Uploaded" },
   { id: "generated", label: "AI Generated" },
+  { id: "templates", label: "Report Templates" },
 ];
 
 const CATEGORY_TABS: { id: "all" | FileCategory; label: string }[] = [
@@ -80,11 +96,11 @@ function formatDate(raw: string): string {
 }
 
 export default function FilesPage() {
-  const [sourceFilter, setSourceFilter] = usePersistentState<"all" | FileSourceKind>(
+  const [sourceFilter, setSourceFilter] = usePersistentState<ExtendedSourceFilter>(
     "files:sourceFilter",
     "all",
-    (v): v is "all" | FileSourceKind =>
-      v === "all" || v === "uploaded" || v === "generated",
+    (v): v is ExtendedSourceFilter =>
+      v === "all" || v === "uploaded" || v === "generated" || v === "templates",
   );
   const [categoryFilter, setCategoryFilter] = usePersistentState<"all" | FileCategory>(
     "files:categoryFilter",
@@ -115,6 +131,76 @@ export default function FilesPage() {
   const [deleteTarget, setDeleteTarget] = useState<FileRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  // Saved Report Templates state
+  const [templates, setTemplates] = useState<ReportTemplateRecord[]>([]);
+  const [loadingTemplates, setLoadingTemplates] = useState(false);
+  const [savingTemplateFileId, setSavingTemplateFileId] = useState<string | null>(null);
+  const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(null);
+  const [uploadingTemplate, setUploadingTemplate] = useState(false);
+  const [newTplName, setNewTplName] = useState("");
+  const [newTplOutput, setNewTplOutput] = useState<ReportOutputFormat>("same");
+  const templateUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadTemplates = useCallback(async () => {
+    setLoadingTemplates(true);
+    try {
+      const list = await listReportTemplates();
+      setTemplates(list);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingTemplates(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTemplates();
+    const onTplUpdated = () => void loadTemplates();
+    window.addEventListener(REPORT_TEMPLATES_UPDATED_EVENT, onTplUpdated);
+    return () => window.removeEventListener(REPORT_TEMPLATES_UPDATED_EVENT, onTplUpdated);
+  }, [loadTemplates]);
+
+  async function handleSaveExistingAsTemplate(file: FileRecord) {
+    setSavingTemplateFileId(file.id);
+    try {
+      const cleanName = file.display_name.replace(/\.(docx|pdf)$/i, "");
+      await saveReportTemplate(file.id, cleanName, null, "same");
+      emitToast(`Saved "${cleanName}" as a Report Template (auto-inspected).`, "success");
+      await loadTemplates();
+    } catch (err) {
+      emitToast(`Failed saving template: ${String(err)}`, "error");
+    } finally {
+      setSavingTemplateFileId(null);
+    }
+  }
+
+  async function handleUploadNewTemplate(fileList: FileList) {
+    const file = fileList[0];
+    if (!file) return;
+    setUploadingTemplate(true);
+    try {
+      const uploaded = await uploadBrowserFile(file, null, null);
+      const label =
+        newTplName.trim() || uploaded.file.display_name.replace(/\.(docx|pdf)$/i, "");
+      await saveReportTemplate(uploaded.file.id, label, null, newTplOutput);
+      setNewTplName("");
+      emitToast(`Report template "${label}" uploaded & analyzed!`, "success");
+      await loadTemplates();
+    } catch (err) {
+      emitToast(`Failed adding template: ${String(err)}`, "error");
+    } finally {
+      setUploadingTemplate(false);
+    }
+  }
+
+  function handleUseTemplateInChat(tpl: ReportTemplateRecord) {
+    window.dispatchEvent(
+      new CustomEvent<ReportTemplateRecord>(SELECT_REPORT_TEMPLATE_EVENT, {
+        detail: tpl,
+      }),
+    );
+  }
+
   // Direct AI Image Generation form
   const [showImageGenForm, setShowImageGenForm] = useState(false);
   const [imgPrompt, setImgPrompt] = useState("");
@@ -127,7 +213,7 @@ export default function FilesPage() {
   const loadFiles = useCallback(async () => {
     try {
       const list = await listFiles({
-        source_kind: sourceFilter,
+        source_kind: sourceFilter === "templates" ? "all" : sourceFilter,
         category: categoryFilter,
         search: search.trim() || undefined,
       });
@@ -402,25 +488,202 @@ export default function FilesPage() {
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {CATEGORY_TABS.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              onClick={() => setCategoryFilter(cat.id)}
-              className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                categoryFilter === cat.id
-                  ? "border-[#3f5d96] bg-[#162745] text-[#dce8ff]"
-                  : "border-border bg-surface text-text-muted hover:text-text"
-              }`}
-            >
-              {cat.label}
-            </button>
-          ))}
-        </div>
+        {sourceFilter !== "templates" && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CATEGORY_TABS.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setCategoryFilter(cat.id)}
+                className={`cursor-pointer rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  categoryFilter === cat.id
+                    ? "border-[#3f5d96] bg-[#162745] text-[#dce8ff]"
+                    : "border-border bg-surface text-text-muted hover:text-text"
+                }`}
+              >
+                {cat.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* File list */}
+      {/* Report Templates Tab */}
+      {sourceFilter === "templates" ? (
+        <div className="flex flex-col gap-3.5">
+          <div className="flex flex-wrap items-end justify-between gap-3 rounded-[14px] border border-border bg-surface p-4">
+            <div className="flex min-w-[220px] flex-1 flex-col gap-1">
+              <label className="text-[11px] font-semibold text-text-secondary">
+                Template Name (optional)
+              </label>
+              <input
+                type="text"
+                value={newTplName}
+                onChange={(e) => setNewTplName(e.target.value)}
+                placeholder="e.g. Laporan Praktikum, Laporan Magang..."
+                className="h-9 rounded-lg border border-border bg-bg/70 px-3 text-[12.5px] text-text outline-none focus:border-accent"
+              />
+            </div>
+
+            <div className="flex w-[180px] flex-col gap-1">
+              <label className="text-[11px] font-semibold text-text-secondary">
+                Default Output
+              </label>
+              <SolidSelect
+                id="tpl-default-output"
+                value={newTplOutput}
+                options={[
+                  { value: "same", label: "Match Template" },
+                  { value: "docx", label: "Word (.docx)" },
+                  { value: "pdf", label: "PDF (.pdf)" },
+                  { value: "both", label: "Both (.docx + .pdf)" },
+                ]}
+                onChange={(v) => setNewTplOutput(v as ReportOutputFormat)}
+              />
+            </div>
+
+            <input
+              ref={templateUploadInputRef}
+              type="file"
+              accept=".docx,.pdf"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  void handleUploadNewTemplate(e.target.files);
+                }
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploadingTemplate}
+              onClick={() => templateUploadInputRef.current?.click()}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-3.5 text-[12px] font-semibold text-white hover:brightness-110 disabled:opacity-50"
+            >
+              <Upload size={13} />
+              {uploadingTemplate ? "Inspecting..." : "Add Template (.docx / .pdf)"}
+            </button>
+          </div>
+
+          {loadingTemplates ? (
+            <div className="rounded-[14px] border border-border bg-surface p-8 text-center text-[13px] text-text-muted">
+              Loading report templates...
+            </div>
+          ) : templates.length === 0 ? (
+            <div className="rounded-[14px] border border-dashed border-border bg-surface/60 p-10 text-center text-[13px] text-text-muted">
+              Belum ada Report Template tersimpan. Upload contoh laporan <code>.docx</code> atau <code>.pdf</code> di atas, atau klik <strong>Template</strong> pada file di tab All Files.
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2.5">
+              {templates.map((tpl) => {
+                const profile = parseTemplateProfile(tpl.profile_json);
+                const isExpanded = expandedTemplateId === tpl.id;
+                return (
+                  <div
+                    key={tpl.id}
+                    className="flex flex-col gap-2.5 rounded-[14px] border border-border bg-surface px-4 py-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <div className="grid h-10 w-10 shrink-0 place-items-center rounded-[11px] border border-accent/30 bg-accent/15 text-accent">
+                          <LayoutTemplate size={17} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-[13.5px] font-semibold text-text">
+                              {tpl.name}
+                            </span>
+                            <span className="rounded bg-[#1a2945] px-1.5 py-0.5 text-[10px] font-semibold text-[#9ec0ff] uppercase">
+                              {tpl.template_format}
+                            </span>
+                            <span className="rounded-full border border-border bg-elevated px-2 py-0.5 text-[10px] text-text-secondary">
+                              Output: {tpl.default_output_format.toUpperCase()}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-[11px] text-text-muted">
+                            {profile
+                              ? profile.summary
+                              : "Ready to inspect & use in AI Chat"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleUseTemplateInChat(tpl)}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[11.5px] font-semibold text-white hover:brightness-110"
+                        >
+                          <MessageSquare size={12} />
+                          Use in Chat
+                        </button>
+                        {profile && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedTemplateId(isExpanded ? null : tpl.id)
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-elevated px-2.5 py-1.5 text-[11px] text-text-secondary hover:text-text"
+                          >
+                            {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                            Details
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void deleteReportTemplate(tpl.id)
+                              .then(() => {
+                                emitToast(`Removed template "${tpl.name}".`, "info");
+                                void loadTemplates();
+                              })
+                              .catch((e) => emitToast(String(e), "error"))
+                          }
+                          className="grid h-8 w-8 cursor-pointer place-items-center rounded-lg border border-border bg-elevated text-text-secondary hover:bg-danger/15 hover:text-danger"
+                          title="Delete template"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && profile && (
+                      <div className="rounded-xl border border-border/70 bg-bg/50 p-3 text-[11.5px] text-text-secondary">
+                        <div className="flex flex-wrap gap-3 text-[11px]">
+                          <span><strong>Page:</strong> {profile.page_size}</span>
+                          <span><strong>Font:</strong> {profile.primary_font}</span>
+                          <span><strong>Spacing:</strong> {profile.line_spacing}</span>
+                          <span>
+                            <strong>Margins (cm):</strong> T:{profile.margins_cm.top ?? "-"} B:{profile.margins_cm.bottom ?? "-"} L:{profile.margins_cm.left ?? "-"} R:{profile.margins_cm.right ?? "-"}
+                          </span>
+                        </div>
+                        {profile.headings.length > 0 && (
+                          <div className="mt-2">
+                            <div className="mb-1 text-[10.5px] font-semibold text-text-muted uppercase">
+                              Detected Outline ({profile.headings.length})
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {profile.headings.slice(0, 14).map((h, i) => (
+                                <span
+                                  key={i}
+                                  className="rounded-md border border-border bg-white/[0.03] px-2 py-0.5 text-[11px] text-text"
+                                >
+                                  {h.text}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+      /* File list */
       <div className="flex flex-col gap-2.5">
         {loading ? (
           <div className="rounded-[14px] border border-border bg-surface p-8 text-center text-[13px] text-text-muted">
@@ -511,6 +774,19 @@ export default function FilesPage() {
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {(file.extension.toLowerCase() === "docx" ||
+                    file.extension.toLowerCase() === "pdf") && (
+                    <button
+                      type="button"
+                      disabled={savingTemplateFileId === file.id}
+                      onClick={() => void handleSaveExistingAsTemplate(file)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-accent/30 bg-accent/10 px-2.5 py-1.5 text-[11px] font-medium text-accent hover:bg-accent/20 disabled:opacity-50"
+                      title="Save as Report Template"
+                    >
+                      <BookmarkPlus size={12} />
+                      {savingTemplateFileId === file.id ? "Saving..." : "Template"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setPreviewFileId(file.id)}
@@ -573,6 +849,7 @@ export default function FilesPage() {
           })
         )}
       </div>
+      )}
 
       <FilePreviewModal
         fileId={previewFileId}

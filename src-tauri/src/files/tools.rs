@@ -20,7 +20,7 @@ use crate::productivity::tools::{
     ToolCallRequest, ToolDefinition, ToolExecutionResult, ToolRiskLevel,
 };
 
-pub const MAX_FILE_TOOL_STEPS: usize = 4;
+pub const MAX_FILE_TOOL_STEPS: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileToolContext {
@@ -301,6 +301,54 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "list_report_templates",
+            description: "List all saved user report templates (.docx and .pdf) along with their cached style profiles and default output formats.",
+            risk_level: ToolRiskLevel::Read,
+            parameters_schema: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDefinition {
+            name: "inspect_report_template",
+            description: "Inspect an uploaded or saved .docx or .pdf report template via Python to extract its exact page size, margins, primary font, line spacing, headers/footers, logos, placeholders, table count, and chapter/section outline.",
+            risk_level: ToolRiskLevel::Read,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["file_id"],
+                "properties": { "file_id": { "type": "string" } }
+            }),
+        },
+        ToolDefinition {
+            name: "run_docx_python",
+            description: "Generate a custom or template-cloned Word (.docx) report by executing a sandboxed `python-docx` script. Supports cloning an uploaded .docx template (`template_file_id` -> pre-defined `TEMPLATE_PATH`) to preserve cover/logos/headers/footers/styles 100%, and optionally exporting a matching PDF copy (`also_export_pdf: true`).",
+            risk_level: ToolRiskLevel::LowRiskMutation,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["title", "python_code"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "template_file_id": { "type": "string", "description": "Optional .docx template file_id staged as `TEMPLATE_PATH` so you can call `Document(TEMPLATE_PATH)`." },
+                    "also_export_pdf": { "type": "boolean", "description": "Set true to also convert the generated .docx to .pdf via LibreOffice and return both files." },
+                    "asset_file_ids": { "type": "array", "items": { "type": "string" } },
+                    "python_code": { "type": "string", "description": "Complete `python-docx` script saving to `OUTPUT_PATH`." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "run_pdf_python",
+            description: "Generate a custom, style-matched PDF (.pdf) report by executing a sandboxed `reportlab` Python script writing to `OUTPUT_PATH`.",
+            risk_level: ToolRiskLevel::LowRiskMutation,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["title", "python_code"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "asset_file_ids": { "type": "array", "items": { "type": "string" } },
+                    "python_code": { "type": "string", "description": "Complete `reportlab` script writing to `OUTPUT_PATH`." }
+                }
+            }),
+        },
+        ToolDefinition {
             name: "generate_image",
             description: "Generate an AI image (PNG/JPG) from a detailed visual prompt using the user's configured OpenAI, Google Gemini, or TokenMurah image generation model, and save it to File Library.",
             risk_level: ToolRiskLevel::LowRiskMutation,
@@ -340,6 +388,53 @@ pub fn execute_file_tool(
 ) -> (ToolExecutionResult, Option<FileRecord>) {
     let name = call.tool_name.as_str();
     match name {
+        "list_report_templates" => match repo::list_report_templates(db) {
+            Ok(templates) => (
+                ToolExecutionResult {
+                    tool_name: name.into(),
+                    ok: true,
+                    risk_level: ToolRiskLevel::Read,
+                    summary: format!("Found {} saved report template(s).", templates.len()),
+                    data: json!({ "templates": templates }),
+                    error: None,
+                    affected_domains: vec!["files".into()],
+                },
+                None,
+            ),
+            Err(e) => (err_result(name, ToolRiskLevel::Read, &e), None),
+        },
+        "inspect_report_template" => {
+            let Some(file_id) = call.arguments.get("file_id").and_then(Value::as_str) else {
+                return (
+                    err_result(
+                        name,
+                        ToolRiskLevel::Read,
+                        "Missing required argument 'file_id'.",
+                    ),
+                    None,
+                );
+            };
+            match crate::files::python_reports::inspect_report_template(db, app_data_dir, file_id) {
+                Ok(profile) => (
+                    ToolExecutionResult {
+                        tool_name: name.into(),
+                        ok: true,
+                        risk_level: ToolRiskLevel::Read,
+                        summary: format!(
+                            "Inspected {} template '{}': {}",
+                            profile.format.to_uppercase(),
+                            profile.filename,
+                            profile.summary
+                        ),
+                        data: serde_json::to_value(&profile).unwrap_or(Value::Null),
+                        error: None,
+                        affected_domains: vec!["files".into()],
+                    },
+                    None,
+                ),
+                Err(e) => (err_result(name, ToolRiskLevel::Read, &e), None),
+            }
+        }
         "inspect_attachment" | "get_file_metadata" => {
             let Some(file_id) = call.arguments.get("file_id").and_then(Value::as_str) else {
                 return (
@@ -1206,6 +1301,17 @@ pub fn build_file_workspace_system_prompt(
             "artwork",
             "desain",
             "design",
+            "generate",
+            "render",
+            "visual",
+            "picture",
+            "kartun",
+            "cartoon",
+            "anime",
+            "3d",
+            "bikin gambar",
+            "buat gambar",
+            "buatkan gambar",
         ]
         .iter()
         .any(|kw| lower.contains(kw));
@@ -1263,52 +1369,431 @@ pub fn build_file_workspace_system_prompt(
          - create_spreadsheet: {{\"title\": \"...\", \"filename\": \"data.xlsx\", \"format\": \"xlsx|csv\", \"sheets\": [{{\"name\": \"Summary\", \"headers\": [...], \"rows\": [[...]]}}]}}\n\
          - create_presentation: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"deck.pptx\", \"theme\": \"white|dark|minimal|corporate|warm\", \"background_color\": \"#FFFFFF\", \"title_color\": \"#0F172A\", \"text_color\": \"#334155\", \"accent_color\": \"#2563EB\", \"font_family\": \"Calibri\", \"template_file_id\": \"optional-uploaded-pptx-id\", \"background_image_file_id\": \"optional-bg-image-id\", \"slides\": [{{\"title\": \"...\", \"subtitle\": \"...\", \"layout\": \"cover|title_and_bullets|two_column|section_header|image_right|image_left|full_image\", \"source_template_slide\": 1, \"slot_texts\": [\"optional explicit text per template slot\"], \"bullets\": [\"...\"], \"second_column_bullets\": [\"...\"], \"image_file_id\": \"optional-image-id\", \"image_caption\": \"...\", \"table\": {{\"headers\": [...], \"rows\": [[...]]}}, \"notes\": \"...\"}}]}}\n\
          - run_pptx_python: {{\"title\": \"...\", \"filename\": \"custom-deck.pptx\", \"asset_file_ids\": [\"optional-image-or-pptx-file-id\"], \"python_code\": \"from pptx import Presentation\\nfrom pptx.util import Inches, Pt\\n...\\nprs.save(OUTPUT_PATH)\"}}\n\
+         - list_report_templates: {{}}\n\
+         - inspect_report_template: {{\"file_id\": \"...\"}}\n\
+         - run_docx_python: {{\"title\": \"...\", \"filename\": \"laporan.docx\", \"template_file_id\": \"optional-docx-template-id\", \"also_export_pdf\": false, \"asset_file_ids\": [\"optional-image-ids\"], \"python_code\": \"from docx import Document\\n...\\ndoc.save(OUTPUT_PATH)\"}}\n\
+         - run_pdf_python: {{\"title\": \"...\", \"filename\": \"laporan.pdf\", \"asset_file_ids\": [\"optional-image-ids\"], \"python_code\": \"from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer\\n...\\ndoc.build(story)\"}}\n\
          - generate_image: {{\"prompt\": \"detailed visual prompt in English\", \"aspect_ratio\": \"1:1|16:9|9:16|4:3|3:4\", \"style\": \"optional style\", \"filename\": \"image.png\"}}\n\
          - list_generated_files: {{}}\n\n\
+         EXAMPLE-DRIVEN REPORT GENERATION (WORD .docx & PDF):\n\
+         - Whenever the user asks to create a report matching an example/template (.docx or .pdf) or selects a saved Report Template, ALWAYS call `inspect_report_template` on the template `file_id` first (or `list_report_templates` if the user refers to a saved template by name) to get exact page size, margins, primary font, line spacing, headers/footers, cover page paragraphs, logos, placeholders, table previews, and section outline.\n\
+         - If the template is `.docx`, prefer `run_docx_python` with `template_file_id` so your script opens `Document(TEMPLATE_PATH)` directly — preserving cover page, logos, headers/footers, margins, and Word styles 100% — and populates the sections with the user's material. Set `also_export_pdf: true` if the user requested PDF or Both (.docx + .pdf)!\n\
+         - ZERO-ESCAPE PYTHON SYNTAX (STRONGLY PREFERRED for `run_docx_python`, `run_pdf_python`, `run_pptx_python`): NEVER wrap `<aera_tool_call>` in markdown ```xml fences! Put the metadata JSON in `<aera_tool_call>{{\"tool_name\": \"run_docx_python\", \"arguments\": {{\"title\": \"...\", \"filename\": \"laporan.docx\", \"template_file_id\": \"...\", \"also_export_pdf\": false}}}}</aera_tool_call>` and put the raw Python script right after it inside `<aera_python_code>\\nfrom docx import Document\\n...\\ndoc.save(OUTPUT_PATH)\\n</aera_python_code>`. This avoids JSON string escaping bugs completely!\n\
+         - CRITICAL `python-docx` RULES (pre-defined helpers are already injected in the sandbox — ALWAYS use them):\n\
+           1. NEVER clear a template by looping only over `doc.paragraphs`! In `python-docx`, `doc.paragraphs` does NOT include tables, so old template tables would remain orphaned and stacked at the top of the document!\n\
+           2. Instead, ALWAYS call `has_cover = clear_body_after_cover(doc)` (if the template has a cover page you want to keep) OR `clear_body(doc)` (if rebuilding the entire document including cover from scratch). Both helpers safely remove BOTH old paragraphs AND old tables while preserving margins, headers, footers, and styles.\n\
+           3. When preserving a cover page (`has_cover == True`), call `replace_text_in_doc(doc, {{old_cover_line: new_cover_line, ...}})` using the exact `cover_paragraphs` from `inspect_report_template` so the cover title, author/NIM, course, institution, and date are updated WITHOUT deleting logos or breaking alignment.\n\
+           4. If `has_cover == False` and the user wants a cover page, build a clean centered cover page first (title, subtitle, author/NIM/group, institution, year) followed by `doc.add_page_break()` before Daftar Isi / Chapter 1.\n\
+           5. SMART COVER PLACEHOLDERS: If the user has NOT specified certain cover fields (e.g., author name, NIM, lecturer, study program, or date), NEVER block or invent fake people — simply insert clean bracketed placeholders in the user's language such as `[Masukkan Nama Kamu]`, `[Masukkan NIM]`, `[Masukkan Program Studi]`, `[Masukkan Nama Dosen]` so the user can fill them in directly in Word!\n\
+           6. VERBATIM USER MATERIAL & MARKDOWN RENDERING (CRITICAL — NEVER ABBREVIATE WITH `...`!): The sandbox automatically injects `USER_MATERIAL` containing the user's complete verbatim draft/material from this chat! Whenever the user already provided their report draft/text, DO NOT manually re-type or shorten it with `...`! Instead, simply call:\n\
+              - `add_table_of_contents(doc, title='DAFTAR ISI', entries=extract_markdown_toc(USER_MATERIAL), font_name=..., font_size_pt=...)`\n\
+              - `add_markdown_content(doc, USER_MATERIAL, font_name=..., font_size_pt=..., line_spacing=...)`\n\
+              This renders 100% of the user's words verbatim with clean Word Heading 1/2/3 styles, bold/italic, numbered lists, and single bullets — ZERO `###` leakage, ZERO `• •` double bullets, and ZERO missing sentences!\n\
+           7. ALWAYS place a descriptive heading or table caption paragraph (e.g. `Tabel 1. ...`) before EVERY table, and call `style_table(table, header_bg_hex='1F4E79', font_name='Times New Roman', font_size_pt=10)` so every table has clean borders, cell padding, repeating headers, and no broken row splits.\n\
+         - If the template is `.pdf`, replicate its extracted page size, margins, typography, color palette, and chapter outline using `run_docx_python` (for Word output) and/or `run_pdf_python` (`reportlab`, for PDF output). If a Python script errors or fails sanity checks, AERA returns the diagnostic so you can fix and retry automatically.\n\n\
+         INTERACTIVE `/grill-me` INTERVIEW MODE (ULTRA-CONCISE):\n\
+         - Whenever the user's message starts with `/grill-me` or contains `[GRILL_ME_MODE]` (and the user has NOT yet confirmed execution with 'Lanjut buat sekarang' or similar), enter Concise Interview Mode:\n\
+           1. Always match the user's language (Indonesian if Indonesian!). NEVER write long introductory walls of text or repeat the same question outside the card — write AT MOST 1 short sentence outside `<aera_grill_question>`.\n\
+           2. You MAY silently run `inspect_report_template` in the same turn before asking your first question, NEVER say 'Aku cek template dulu' without actually emitting `<aera_tool_call>` in that exact same response!\n\
+           3. Ask AT MOST 1–2 high-value structural questions total (e.g., apakah perlu Daftar Isi, atau penyesuaian bab/kedalaman). NEVER ask separate turns for Nama, NIM, Dosen, Prodi, atau Tanggal — any missing cover fields MUST be filled automatically with clean placeholders like `[Masukkan Nama Kamu]` / `[Masukkan NIM]`.\n\
+           4. Emit each question using:\n\
+              <aera_grill_question>{{\"step\": 1, \"total_estimate\": 2, \"question\": \"...\", \"options\": [{{\"label\": \"...\", \"recommended\": true}}, {{\"label\": \"...\", \"recommended\": false}}], \"allow_custom\": true, \"custom_placeholder\": \"Atau ketik detail lainnya...\"}}</aera_grill_question>\n\
+           5. After 1–2 answers, immediately present the concise locked brief using:\n\
+              <aera_grill_ready>{{\"title\": \"Ringkasan Brief Siap Dieksekusi\", \"summary_points\": [\"Point 1\", \"Point 2\", \"Point 3\"], \"cta_label\": \"Lanjut Buat Sekarang\"}}</aera_grill_ready>\n\
+           6. As soon as the user clicks the confirmation button or confirms ('Lanjut buat sekarang', 'gass', 'lanjut'), IMMEDIATELY emit `<aera_tool_call>` + `<aera_python_code>` to generate the file right away — do NOT reply with only 'Aku mulai membaca template...' without executing the tool!\n\n\
          PDF VISUALS & POWERPOINT STYLING CAPABILITIES:\n\
          1. PDF Color, Font & Visual Perception: Attached PDFs automatically include rendered visual page previews AND deterministic `[PDF Visual, Color & Typography Metadata]` (dominant page background hex such as `#FFFFFF`, accent/foreground hex colors, embedded font names, and embedded image count). You can also call `inspect_pdf_visuals` on any attached PDF to get per-page hex palettes, font families, and extract embedded illustrations (`extract_images: true`) or rendered page snapshots (`render_pages_as_images: true`) as reusable image `file_id`s.\n\
          2. Full PowerPoint Styling & Templates (`create_presentation` vs `run_pptx_python`): \n\
             - Prefer `run_pptx_python` whenever the user wants visually rich, custom-designed slides (flowcharts/diagrams with arrows, timelines, KPI cards, multi-box infographics, custom vector shapes, or faithfully recreating a reference PDF's visual design & layout). In `run_pptx_python`, `OUTPUT_PATH` (string) and `ASSETS` (dict mapping each `asset_file_ids` entry to its local path) are pre-defined; always set widescreen 16:9 (`prs.slide_width = Inches(13.333); prs.slide_height = Inches(7.5)`), use blank layout (`prs.slide_layouts[6]`), ensure crisp typography with zero overlapping text, and call `prs.save(OUTPUT_PATH)`. If a script fails, AERA returns the Python traceback so you can fix and retry automatically.\n\
             - Prefer `create_presentation` for fast structured decks (defaults to clean white `#FFFFFF` with full custom hex colors, `font_family`, layouts, native tables, and embedded images) OR when cloning an uploaded `.pptx` template via `template_file_id` + `source_template_slide`.\n\
          3. Matching a Reference PDF or PPTX Template: When the user uploads a `.pptx` template and asks to match its shapes/design, call `inspect_pptx_template` to see each template slide's decorative shapes and text slots, then pass `template_file_id` + per-slide `source_template_slide` (and optional `slot_texts` for multi-card slides) into `create_presentation` (or open `ASSETS[tpl_id]` with `Presentation(ASSETS[tpl_id])` in `run_pptx_python`). For PDF references, inspect visual metadata / call `inspect_pdf_visuals` and recreate the matched palette, typography, diagrams, and extracted/generated illustrations cleanly. NEVER claim that AERA cannot control PPT background color, fonts, shapes, diagrams, or illustrations, or that PDF reading lacks color/visual information.\n\n\
-         When generating a file or image (e.g. a presentation, Word doc, PDF, Excel workbook, or AI image/illustration), plan rich, complete content or visual prompt and emit the <aera_tool_call> block together with a concise explanation for the user."
+         When generating a file or image (e.g. a presentation, Word doc, PDF, Excel workbook, or AI image/illustration), plan rich, complete content or visual prompt and ALWAYS wrap the call in `<aera_tool_call>{{\"tool_name\": \"generate_image\", \"arguments\": {{...}}}}</aera_tool_call>` (NEVER output bare JSON or markdown ```json blocks without `<aera_tool_call>` tags) together with a concise explanation for the user. CRITICAL: NEVER claim that you already generated or are showing an image/file (e.g. \"Ini dia hasilnya\") unless you ACTUALLY emit the `<aera_tool_call>` block in the exact same response!"
     ))
+}
+
+/// Escapes raw newline/CR/tab control characters inside JSON string literals so slightly malformed
+/// LLM tool-call JSON (common when embedding multi-line Python code) still parses cleanly.
+fn repair_json_control_chars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    out.push(ch);
+                    escaped = true;
+                }
+                '"' => {
+                    out.push(ch);
+                    in_string = false;
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => out.push(ch),
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_tool_call_json_tolerant(json_str: &str) -> Result<Vec<ToolCallRequest>, String> {
+    if let Ok(req) = serde_json::from_str::<ToolCallRequest>(json_str) {
+        return Ok(vec![req]);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+        let parsed = parse_tool_calls_from_json_value(&val);
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+    let repaired = repair_json_control_chars(json_str);
+    if let Ok(req) = serde_json::from_str::<ToolCallRequest>(&repaired) {
+        return Ok(vec![req]);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&repaired) {
+        let parsed = parse_tool_calls_from_json_value(&val);
+        if !parsed.is_empty() {
+            return Ok(parsed);
+        }
+    }
+    Err(serde_json::from_str::<ToolCallRequest>(&repaired)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "Unrecognized tool call JSON structure".to_string()))
+}
+
+/// Extracts `<aera_tool_call>{...}</aera_tool_call>` (and optional `<aera_python_code>...</aera_python_code>`)
+/// blocks from an AI response, returning `(cleaned_visible_text, parsed_tool_calls, malformed_diagnostics)`.
+pub fn extract_tool_calls_with_diagnostics(
+    raw: &str,
+) -> (String, Vec<ToolCallRequest>, Vec<String>) {
+    const OPEN: &str = "<aera_tool_call>";
+    const CLOSE: &str = "</aera_tool_call>";
+    const PY_OPEN: &str = "<aera_python_code>";
+    const PY_CLOSE: &str = "</aera_python_code>";
+
+    let mut visible = String::new();
+    let mut calls: Vec<ToolCallRequest> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    let mut python_blocks: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < raw.len() {
+        let slice = &raw[cursor..];
+        let next_tool = slice.find(OPEN);
+        let next_py = slice.find(PY_OPEN);
+
+        match (next_tool, next_py) {
+            (Some(ti), py_opt) if py_opt.map_or(true, |pi| ti < pi) => {
+                let abs_open = cursor + ti;
+                visible.push_str(&raw[cursor..abs_open]);
+                let json_start = abs_open + OPEN.len();
+                if let Some(close_rel) = raw[json_start..].find(CLOSE) {
+                    let json_str = raw[json_start..json_start + close_rel].trim();
+                    match parse_tool_call_json_tolerant(json_str) {
+                        Ok(parsed) => calls.extend(parsed),
+                        Err(err) => {
+                            diagnostics.push(format!(
+                                "Malformed JSON inside <aera_tool_call>: {err}"
+                            ));
+                        }
+                    }
+                    cursor = json_start + close_rel + CLOSE.len();
+                } else {
+                    diagnostics.push(
+                        "Truncated <aera_tool_call> tag (missing closing </aera_tool_call>)."
+                            .to_string(),
+                    );
+                    cursor = raw.len();
+                    break;
+                }
+            }
+            (_, Some(pi)) => {
+                let abs_open = cursor + pi;
+                visible.push_str(&raw[cursor..abs_open]);
+                let code_start = abs_open + PY_OPEN.len();
+                if let Some(close_rel) = raw[code_start..].find(PY_CLOSE) {
+                    let code_str = raw[code_start..code_start + close_rel].trim().to_string();
+                    python_blocks.push(code_str);
+                    cursor = code_start + close_rel + PY_CLOSE.len();
+                } else {
+                    diagnostics.push(
+                        "Truncated <aera_python_code> block (missing closing </aera_python_code>)."
+                            .to_string(),
+                    );
+                    cursor = raw.len();
+                    break;
+                }
+            }
+            (None, None) => {
+                visible.push_str(&raw[cursor..]);
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    // Fallback: some fast/lite models (e.g. Flash in Quick mode) forget `<aera_tool_call>` tags
+    // and emit a fenced ```json block, standalone JSON, or inline `{"tool_name":...}` after prose.
+    if calls.is_empty() {
+        let (fallback_visible, fallback_calls) = extract_unwrapped_json_tool_calls(&visible);
+        if !fallback_calls.is_empty() {
+            visible = fallback_visible;
+            calls = fallback_calls;
+        }
+    }
+
+    // Attach extracted `<aera_python_code>` blocks to Python tool calls that omitted inline `python_code`
+    if !python_blocks.is_empty() {
+        let mut py_iter = python_blocks.into_iter();
+        for call in &mut calls {
+            if matches!(
+                call.tool_name.as_str(),
+                "run_docx_python" | "run_pdf_python" | "run_pptx_python"
+            ) {
+                let needs_code = call
+                    .arguments
+                    .get("python_code")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if needs_code {
+                    if let Some(code) = py_iter.next() {
+                        if let Some(obj) = call.arguments.as_object_mut() {
+                            obj.insert("python_code".to_string(), Value::String(code));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean empty markdown code fences (including unclosed trailing fences) left behind when tags were stripped
+    let cleaned = strip_empty_code_fences(&visible);
+    (cleaned, calls, diagnostics)
 }
 
 /// Extracts `<aera_tool_call>{...}</aera_tool_call>` blocks from an AI response, returning
 /// `(cleaned_visible_text, parsed_tool_calls)`.
 pub fn extract_tool_calls_from_response(raw: &str) -> (String, Vec<ToolCallRequest>) {
-    const OPEN: &str = "<aera_tool_call>";
-    const CLOSE: &str = "</aera_tool_call>";
+    let (cleaned, calls, _) = extract_tool_calls_with_diagnostics(raw);
+    (cleaned, calls)
+}
 
+fn looks_like_image_gen_args(obj: &serde_json::Map<String, Value>) -> bool {
+    let has_prompt = obj
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_prompt {
+        return false;
+    }
+    let has_aspect = obj.get("aspect_ratio").and_then(Value::as_str).is_some();
+    let has_style = obj.get("style").and_then(Value::as_str).is_some();
+    let has_img_filename = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(|f| {
+            let lower = f.to_ascii_lowercase();
+            lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp")
+        })
+        .unwrap_or(false);
+    has_aspect || has_style || has_img_filename
+}
+
+fn parse_single_tool_call_value(val: &Value) -> Option<ToolCallRequest> {
+    let obj = val.as_object()?;
+    if let Some(name) = obj
+        .get("tool_name")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+    {
+        if let Some(args) = obj.get("arguments") {
+            return Some(ToolCallRequest {
+                tool_name: name.to_string(),
+                arguments: args.clone(),
+            });
+        }
+    }
+    if looks_like_image_gen_args(obj) {
+        return Some(ToolCallRequest {
+            tool_name: "generate_image".to_string(),
+            arguments: Value::Object(obj.clone()),
+        });
+    }
+    None
+}
+
+fn parse_tool_calls_from_json_value(val: &Value) -> Vec<ToolCallRequest> {
+    match val {
+        Value::Object(_) => parse_single_tool_call_value(val).into_iter().collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(parse_single_tool_call_value)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_unwrapped_json_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
     let mut visible = String::new();
     let mut calls = Vec::new();
     let mut cursor = 0usize;
 
-    while let Some(open_rel) = raw[cursor..].find(OPEN) {
-        let abs_open = cursor + open_rel;
-        visible.push_str(&raw[cursor..abs_open]);
-        let json_start = abs_open + OPEN.len();
-        if let Some(close_rel) = raw[json_start..].find(CLOSE) {
-            let json_str = raw[json_start..json_start + close_rel].trim();
-            if let Ok(req) = serde_json::from_str::<ToolCallRequest>(json_str) {
-                calls.push(req);
-            }
-            cursor = json_start + close_rel + CLOSE.len();
-        } else {
-            // Unclosed tool tag: strip it from visible text rather than leaking raw XML to user
-            cursor = raw.len();
+    // 1. Scan markdown fenced ```json ... ``` (or bare ``` ... ```) blocks
+    while let Some(fence_rel) = text[cursor..].find("```") {
+        let abs_start = cursor + fence_rel;
+        let after_open = abs_start + 3;
+        let Some(nl_rel) = text[after_open..].find('\n') else {
             break;
+        };
+        let lang = text[after_open..after_open + nl_rel].trim().to_ascii_lowercase();
+        let body_start = after_open + nl_rel + 1;
+        let Some(close_rel) = text[body_start..].find("```") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let abs_end = body_end + 3;
+
+        if lang.is_empty() || lang == "json" {
+            let candidate = text[body_start..body_end].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                let parsed = parse_tool_calls_from_json_value(&val);
+                if !parsed.is_empty() {
+                    visible.push_str(&text[cursor..abs_start]);
+                    calls.extend(parsed);
+                    cursor = abs_end;
+                    continue;
+                }
+            }
+        }
+
+        visible.push_str(&text[cursor..abs_end]);
+        cursor = abs_end;
+    }
+
+    if cursor < text.len() {
+        visible.push_str(&text[cursor..]);
+    }
+
+    if !calls.is_empty() {
+        return (visible, calls);
+    }
+
+    // 2. Fallback: entire response is a standalone raw JSON object/array (no fences at all)
+    let trimmed = text.trim();
+    if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+    {
+        if let Ok(parsed) = parse_tool_call_json_tolerant(trimmed) {
+            if !parsed.is_empty() {
+                return (String::new(), parsed);
+            }
         }
     }
 
-    if cursor < raw.len() {
-        visible.push_str(&raw[cursor..]);
+    // 3. Fallback: bare inline `{"tool_name": ..., "arguments": ...}` embedded after prose
+    // (common with Flash models in Quick mode when they forget `<aera_tool_call>` tags).
+    if text.contains("\"tool_name\"") {
+        let mut out_visible = String::new();
+        let mut inline_calls = Vec::new();
+        let mut pos = 0usize;
+        let bytes = text.as_bytes();
+
+        while pos < bytes.len() {
+            let Some(rel_key) = text[pos..].find("\"tool_name\"") else {
+                out_visible.push_str(&text[pos..]);
+                break;
+            };
+            let key_abs = pos + rel_key;
+            // Walk backwards from `"tool_name"` to find the enclosing `{`
+            let mut open_idx = None;
+            let mut back = key_abs;
+            while back > pos {
+                back -= 1;
+                match bytes[back] {
+                    b'{' => {
+                        open_idx = Some(back);
+                        break;
+                    }
+                    b' ' | b'\t' | b'\n' | b'\r' => continue,
+                    _ => break,
+                }
+            }
+            let Some(start_brace) = open_idx else {
+                out_visible.push_str(&text[pos..key_abs + "\"tool_name\"".len()]);
+                pos = key_abs + "\"tool_name\"".len();
+                continue;
+            };
+
+            // Scan forward from `start_brace` tracking balanced `{}` while respecting strings/escapes
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut end_brace = None;
+            for (offset, ch) in text[start_brace..].char_indices() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                end_brace = Some(start_brace + offset + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(end_idx) = end_brace {
+                let candidate = &text[start_brace..end_idx];
+                if let Ok(parsed) = parse_tool_call_json_tolerant(candidate) {
+                    if !parsed.is_empty() {
+                        out_visible.push_str(&text[pos..start_brace]);
+                        inline_calls.extend(parsed);
+                        pos = end_idx;
+                        continue;
+                    }
+                }
+            }
+
+            out_visible.push_str(&text[pos..key_abs + "\"tool_name\"".len()]);
+            pos = key_abs + "\"tool_name\"".len();
+        }
+
+        if !inline_calls.is_empty() {
+            return (out_visible, inline_calls);
+        }
     }
 
-    // Clean empty markdown code fences left behind if a model wrapped `<aera_tool_call>` in backticks
-    let cleaned = strip_empty_code_fences(&visible);
-    (cleaned, calls)
+    (text.to_string(), Vec::new())
 }
 
 fn strip_empty_code_fences(text: &str) -> String {
@@ -1326,6 +1811,10 @@ fn strip_empty_code_fences(text: &str) -> String {
                 i = j + 1;
                 continue;
             }
+            // Also strip an unclosed empty trailing fence (e.g. ```xml left after stripping truncated tag)
+            if j == lines.len() {
+                break;
+            }
         }
         out.push(lines[i]);
         i += 1;
@@ -1333,11 +1822,12 @@ fn strip_empty_code_fences(text: &str) -> String {
     out.join("\n").trim().to_string()
 }
 
-/// Incremental streaming filter that suppresses `<aera_tool_call>...</aera_tool_call>` blocks
-/// before they are emitted as visible chat chunks, even when tags span arbitrary chunk boundaries.
+/// Incremental streaming filter that suppresses `<aera_tool_call>...</aera_tool_call>` and
+/// `<aera_python_code>...</aera_python_code>` blocks before they are emitted as visible chat chunks,
+/// even when tags span arbitrary chunk boundaries.
 pub struct ToolCallStreamFilter {
     pending: String,
-    inside_tool_tag: bool,
+    active_close_tag: Option<&'static str>,
 }
 
 impl Default for ToolCallStreamFilter {
@@ -1347,13 +1837,15 @@ impl Default for ToolCallStreamFilter {
 }
 
 impl ToolCallStreamFilter {
-    const OPEN: &'static str = "<aera_tool_call>";
-    const CLOSE: &'static str = "</aera_tool_call>";
+    const TAG_PAIRS: [(&'static str, &'static str); 2] = [
+        ("<aera_tool_call>", "</aera_tool_call>"),
+        ("<aera_python_code>", "</aera_python_code>"),
+    ];
 
     pub fn new() -> Self {
         Self {
             pending: String::new(),
-            inside_tool_tag: false,
+            active_close_tag: None,
         }
     }
 
@@ -1363,14 +1855,13 @@ impl ToolCallStreamFilter {
         let mut emit = String::new();
 
         loop {
-            if self.inside_tool_tag {
-                if let Some(close_idx) = self.pending.find(Self::CLOSE) {
-                    self.pending.drain(..close_idx + Self::CLOSE.len());
-                    self.inside_tool_tag = false;
+            if let Some(close_tag) = self.active_close_tag {
+                if let Some(close_idx) = self.pending.find(close_tag) {
+                    self.pending.drain(..close_idx + close_tag.len());
+                    self.active_close_tag = None;
                     continue;
                 }
-                // Keep only a small suffix in case `</aera_tool_call>` spans chunks
-                let keep = Self::CLOSE.len().saturating_sub(1);
+                let keep = close_tag.len().saturating_sub(1);
                 if self.pending.len() > keep {
                     let mut drain_to = self.pending.len() - keep;
                     while drain_to > 0 && !self.pending.is_char_boundary(drain_to) {
@@ -1381,15 +1872,28 @@ impl ToolCallStreamFilter {
                 break;
             }
 
-            if let Some(open_idx) = self.pending.find(Self::OPEN) {
+            let mut earliest: Option<(usize, &'static str, &'static str)> = None;
+            for (open_tag, close_tag) in Self::TAG_PAIRS {
+                if let Some(idx) = self.pending.find(open_tag) {
+                    if earliest.map_or(true, |(best, _, _)| idx < best) {
+                        earliest = Some((idx, open_tag, close_tag));
+                    }
+                }
+            }
+
+            if let Some((open_idx, open_tag, close_tag)) = earliest {
                 emit.push_str(&self.pending[..open_idx]);
-                self.pending.drain(..open_idx + Self::OPEN.len());
-                self.inside_tool_tag = true;
+                self.pending.drain(..open_idx + open_tag.len());
+                self.active_close_tag = Some(close_tag);
                 continue;
             }
 
-            // Hold back only a trailing prefix that could still complete `<aera_tool_call>`
-            let hold_len = longest_tag_prefix_suffix(&self.pending, Self::OPEN);
+            // Hold back only the longest trailing prefix that could still complete any open tag
+            let hold_len = Self::TAG_PAIRS
+                .iter()
+                .map(|(open_tag, _)| longest_tag_prefix_suffix(&self.pending, open_tag))
+                .max()
+                .unwrap_or(0);
             let safe_len = self.pending.len() - hold_len;
             if safe_len > 0 {
                 emit.push_str(&self.pending[..safe_len]);
@@ -1403,7 +1907,7 @@ impl ToolCallStreamFilter {
 
     /// Flushes any remaining safe non-tag text at end-of-stream.
     pub fn finish(&mut self) -> String {
-        if self.inside_tool_tag {
+        if self.active_close_tag.is_some() {
             self.pending.clear();
             return String::new();
         }
@@ -1458,5 +1962,54 @@ mod stream_filter_tests {
         let (clean, calls) = extract_tool_calls_from_response(raw);
         assert_eq!(calls.len(), 1);
         assert_eq!(clean, "Done!");
+    }
+
+    #[test]
+    fn recovers_unwrapped_json_image_generation_calls() {
+        let raw = "```json\n[{\"prompt\": \"Patrick Star selling Mie Ayam in Jakarta\", \"aspect_ratio\": \"16:9\", \"style\": \"3D Animated\", \"filename\": \"patrick_jualan_mie_ayam.png\"}]\n```";
+        let (clean, calls) = extract_tool_calls_from_response(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool_name, "generate_image");
+        assert_eq!(
+            calls[0].arguments.get("filename").and_then(Value::as_str),
+            Some("patrick_jualan_mie_ayam.png")
+        );
+        assert!(clean.is_empty());
+
+        // Regular non-tool JSON code blocks must remain untouched
+        let regular = "Here is an example:\n```json\n{\"hello\": \"world\"}\n```";
+        let (clean_regular, regular_calls) = extract_tool_calls_from_response(regular);
+        assert!(regular_calls.is_empty());
+        assert!(clean_regular.contains("\"hello\": \"world\""));
+    }
+
+    #[test]
+    fn attaches_aera_python_code_and_repairs_raw_newlines() {
+        let raw = "```xml\n<aera_tool_call>{\"tool_name\":\"run_docx_python\",\"arguments\":{\"title\":\"Laporan\",\"filename\":\"laporan.docx\"}}</aera_tool_call>\n<aera_python_code>\nfrom docx import Document\ndoc = Document()\ndoc.save(OUTPUT_PATH)\n</aera_python_code>\n```";
+        let (clean, calls, diags) = extract_tool_calls_with_diagnostics(raw);
+        assert!(diags.is_empty());
+        assert_eq!(clean, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool_name, "run_docx_python");
+        assert!(calls[0]
+            .arguments
+            .get("python_code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("doc.save(OUTPUT_PATH)"));
+
+        // Truncated tag inside ```xml fence reports diagnostic and strips empty fence
+        let truncated = "```xml\n<aera_tool_call>{\"tool_name\":\"run_docx_python\",\"arguments\":{\"python_code\":\"abc";
+        let (clean_t, calls_t, diags_t) = extract_tool_calls_with_diagnostics(truncated);
+        assert!(calls_t.is_empty());
+        assert!(!diags_t.is_empty());
+        assert_eq!(clean_t, "");
+
+        // Bare inline JSON after Indonesian prose (Flash model forgetting XML tags)
+        let inline_raw = "Siap Rasta, aku cek struktur template dulu.{\"tool_name\": \"inspect_report_template\", \"arguments\": {\"file_id\": \"df8658cb\"}}";
+        let (clean_i, calls_i, _) = extract_tool_calls_with_diagnostics(inline_raw);
+        assert_eq!(calls_i.len(), 1);
+        assert_eq!(calls_i[0].tool_name, "inspect_report_template");
+        assert_eq!(clean_i, "Siap Rasta, aku cek struktur template dulu.");
     }
 }

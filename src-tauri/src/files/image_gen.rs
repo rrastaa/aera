@@ -20,6 +20,61 @@ use crate::database::repositories::{
 use crate::files::storage;
 use crate::security::CredentialStore;
 
+pub const IMAGE_GEN_SETTINGS_KEY: &str = "image_gen.config";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenSettings {
+    #[serde(default = "default_image_gen_mode")]
+    pub mode: String, // "auto" | "custom"
+    #[serde(default)]
+    pub provider: String, // "openai" | "gemini" | "tokenmurah"
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub custom_model: String,
+    #[serde(default = "default_true")]
+    pub auto_fallback: bool,
+    #[serde(default = "default_aspect_ratio_setting")]
+    pub default_aspect_ratio: String, // "auto" | "1:1" | "16:9" | "9:16" | "4:3" | "3:4"
+}
+
+fn default_image_gen_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_aspect_ratio_setting() -> String {
+    "auto".to_string()
+}
+
+impl Default for ImageGenSettings {
+    fn default() -> Self {
+        Self {
+            mode: default_image_gen_mode(),
+            provider: PROVIDER_OPENAI.to_string(),
+            variant_id: None,
+            model: String::new(),
+            custom_model: String::new(),
+            auto_fallback: true,
+            default_aspect_ratio: default_aspect_ratio_setting(),
+        }
+    }
+}
+
+fn load_image_gen_settings(db: &Database) -> ImageGenSettings {
+    settings::get(db, IMAGE_GEN_SETTINGS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<ImageGenSettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageGenerationSpec {
     pub prompt: String,
@@ -126,7 +181,9 @@ fn resolve_image_targets(
     db: &Database,
     credentials: &dyn CredentialStore,
     preferred_provider: Option<&str>,
+    preferred_variant_id: Option<&str>,
     preferred_model: Option<&str>,
+    allow_fallback: bool,
 ) -> Result<Vec<ResolvedImageTarget>, String> {
     let variants: Vec<ProviderVariantRecord> = provider_variant::list(db)?;
     let mut active: Vec<ProviderVariantRecord> = variants
@@ -140,18 +197,23 @@ fn resolve_image_targets(
         );
     }
 
-    // Order variants: explicit preference first, then OpenAI -> Gemini -> TokenMurah
+    // Order variants: exact preferred variant first, then preferred provider, then OpenAI -> Gemini -> TokenMurah
     active.sort_by_key(|v| {
-        if let Some(pref) = preferred_provider {
-            if v.provider_id.eq_ignore_ascii_case(pref) {
+        if let Some(pref_var) = preferred_variant_id {
+            if v.id == pref_var {
                 return 0;
             }
         }
+        if let Some(pref) = preferred_provider {
+            if v.provider_id.eq_ignore_ascii_case(pref) {
+                return 1;
+            }
+        }
         match v.provider_id.as_str() {
-            PROVIDER_OPENAI => 1,
-            PROVIDER_GEMINI => 2,
-            PROVIDER_TOKENMURAH => 3,
-            _ => 4,
+            PROVIDER_OPENAI => 2,
+            PROVIDER_GEMINI => 3,
+            PROVIDER_TOKENMURAH => 4,
+            _ => 5,
         }
     });
 
@@ -160,13 +222,24 @@ fn resolve_image_targets(
         let Ok(Some(api_key)) = credentials.get_variant(&var.id) else {
             continue;
         };
+        let is_preferred_variant = preferred_variant_id
+            .map(|id| id == var.id)
+            .unwrap_or_else(|| {
+                preferred_provider
+                    .map(|p| p.eq_ignore_ascii_case(&var.provider_id))
+                    .unwrap_or(false)
+            });
+
+        if !allow_fallback && (preferred_provider.is_some() || preferred_variant_id.is_some()) && !is_preferred_variant {
+            continue;
+        }
+
         let cached = load_cached_variant_models(db, &var.id);
         let model_id = if let Some(explicit_model) =
             preferred_model.map(str::trim).filter(|s| !s.is_empty())
         {
-            if preferred_provider
-                .map(|p| p.eq_ignore_ascii_case(&var.provider_id))
-                .unwrap_or(true)
+            if is_preferred_variant
+                || (preferred_provider.is_none() && preferred_variant_id.is_none())
             {
                 explicit_model.to_string()
             } else {
@@ -196,6 +269,10 @@ fn resolve_image_targets(
             model_id,
             base_url,
         });
+
+        if !allow_fallback && is_preferred_variant {
+            break;
+        }
     }
 
     if targets.is_empty() {
@@ -534,11 +611,74 @@ pub async fn generate_and_store_image(
         None => trimmed_prompt.to_string(),
     };
 
+    let saved_cfg = load_image_gen_settings(db);
+    let is_custom_cfg = saved_cfg.mode.eq_ignore_ascii_case("custom");
+
+    let cfg_provider = if is_custom_cfg && !saved_cfg.provider.trim().is_empty() {
+        Some(saved_cfg.provider.trim().to_string())
+    } else {
+        None
+    };
+    let cfg_variant_id = if is_custom_cfg {
+        saved_cfg
+            .variant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let cfg_model = if is_custom_cfg {
+        let custom = saved_cfg.custom_model.trim();
+        let selected = saved_cfg.model.trim();
+        if !custom.is_empty() {
+            Some(custom.to_string())
+        } else if !selected.is_empty() {
+            Some(selected.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let effective_provider = spec
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(cfg_provider);
+    let effective_model = spec
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(cfg_model);
+    let effective_aspect_ratio = spec
+        .aspect_ratio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let def = saved_cfg.default_aspect_ratio.trim();
+            if matches!(def, "1:1" | "16:9" | "9:16" | "4:3" | "3:4") {
+                Some(def.to_string())
+            } else {
+                None
+            }
+        });
+
     let targets = resolve_image_targets(
         db,
         credentials,
-        spec.provider.as_deref(),
-        spec.model.as_deref(),
+        effective_provider.as_deref(),
+        cfg_variant_id.as_deref(),
+        effective_model.as_deref(),
+        saved_cfg.auto_fallback,
     )?;
 
     let short_title: String = trimmed_prompt.chars().take(60).collect();
@@ -554,7 +694,7 @@ pub async fn generate_and_store_image(
         spec_json.as_deref(),
     )?;
 
-    let mut last_error = String::new();
+    let mut attempt_errors: Vec<String> = Vec::new();
     let mut chosen_result: Option<(ResolvedImageTarget, ImageEndpointResult)> = None;
 
     for target in targets {
@@ -566,7 +706,7 @@ pub async fn generate_and_store_image(
                     &target.api_key,
                     &target.model_id,
                     &full_prompt,
-                    spec.aspect_ratio.as_deref(),
+                    effective_aspect_ratio.as_deref(),
                 )
                 .await
             }
@@ -577,7 +717,7 @@ pub async fn generate_and_store_image(
                     &target.api_key,
                     &target.model_id,
                     &full_prompt,
-                    spec.aspect_ratio.as_deref(),
+                    effective_aspect_ratio.as_deref(),
                 )
                 .await
             }
@@ -591,19 +731,26 @@ pub async fn generate_and_store_image(
                 break;
             }
             Err(err) => {
-                last_error = format!("{} ({}): {}", target.provider_id, target.model_id, err);
+                attempt_errors.push(format!("{} ({}): {}", target.provider_id, target.model_id, err));
             }
         }
     }
 
     let Some((target, img)) = chosen_result else {
-        let _ =
-            file_repo::finish_generation_job(db, &job.id, "failed", None, None, Some(&last_error));
-        return Err(if last_error.is_empty() {
+        let combined_error = if attempt_errors.is_empty() {
             "Image generation failed across all configured providers.".to_string()
         } else {
-            last_error
-        });
+            attempt_errors.join(" | ")
+        };
+        let _ = file_repo::finish_generation_job(
+            db,
+            &job.id,
+            "failed",
+            None,
+            None,
+            Some(&combined_error),
+        );
+        return Err(combined_error);
     };
 
     let desired_name = spec

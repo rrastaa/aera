@@ -449,6 +449,15 @@ fn floating_bar_start_drag(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn floating_bar_reset_positions() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = native::macos_bridge::reset_floating_window_positions();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn clipboard_get_file_paths() -> Vec<String> {
     native::macos_bridge::clipboard_file_paths()
 }
@@ -478,11 +487,19 @@ async fn voice_request_permissions() -> Result<native::macos_bridge::NativeVoice
 }
 
 #[tauri::command]
-async fn voice_start_listening(locale: Option<String>) -> Result<String, String> {
+async fn voice_start_listening(
+    locale: Option<String>,
+    auto_finalize: Option<bool>,
+    silence_timeout: Option<f64>,
+) -> Result<String, String> {
     let loc = locale.unwrap_or_else(|| "id-ID".to_string());
-    tauri::async_runtime::spawn_blocking(move || native::macos_bridge::voice_start_listening(&loc))
-        .await
-        .map_err(|e| format!("Voice start task failed: {e}"))?
+    let auto_fin = auto_finalize.unwrap_or(true);
+    let silence_sec = silence_timeout.unwrap_or(0.80).clamp(0.5, 3.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        native::macos_bridge::voice_start_listening(&loc, auto_fin, silence_sec)
+    })
+    .await
+    .map_err(|e| format!("Voice start task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -501,13 +518,33 @@ fn voice_poll_state() -> Result<native::macos_bridge::NativeVoiceState, String> 
 }
 
 #[tauri::command]
-fn voice_speak_text(text: String, locale: Option<String>) -> Result<(), String> {
-    native::macos_bridge::voice_speak_text(&text, locale.as_deref().unwrap_or("id-ID"))
+fn voice_speak_text(
+    text: String,
+    locale: Option<String>,
+    rate: Option<f64>,
+    enqueue: Option<bool>,
+) -> Result<(), String> {
+    native::macos_bridge::voice_speak_text(
+        &text,
+        locale.as_deref().unwrap_or("id-ID"),
+        rate.unwrap_or(1.03).clamp(0.75, 1.45),
+        enqueue.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
 fn voice_stop_speaking() -> Result<(), String> {
     native::macos_bridge::voice_stop_speaking()
+}
+
+#[tauri::command]
+fn voice_finish_utterance() -> Result<bool, String> {
+    native::macos_bridge::voice_finish_utterance()
+}
+
+#[tauri::command]
+fn voice_flush_chunk() -> Result<native::macos_bridge::NativeVoiceChunk, String> {
+    native::macos_bridge::voice_flush_chunk()
 }
 
 // Menyelaraskan posisi, ukuran, dan visibilitas floating sidebar terhadap main window
@@ -587,6 +624,10 @@ pub fn run() {
             let database_path = app_data_dir.join("aera.db");
 
             let database = database::Database::new(&database_path)?;
+
+            // Inisialisasi kunci enkripsi percakapan lokal & enkripsi pesan plaintext lama secara idempoten
+            let _ = security::conversation_crypto::init_app_data_dir(&app_data_dir);
+            let _ = security::conversation_crypto::encrypt_plaintext_messages_at_rest(&database);
 
             // Jalankan migrasi kredensial provider-level lama ke provider_variants secara aman & idempoten
             let credential_store = security::EncryptedVaultStore::new(&app_data_dir);
@@ -868,6 +909,7 @@ pub fn run() {
             floating_bar_set_layout,
             floating_bar_hide,
             floating_bar_start_drag,
+            floating_bar_reset_positions,
             clipboard_get_file_paths,
             floating_bar_open_in_main,
             voice_get_permissions,
@@ -878,6 +920,15 @@ pub fn run() {
             voice_poll_state,
             voice_speak_text,
             voice_stop_speaking,
+            voice_finish_utterance,
+            voice_flush_chunk,
+            commands::ai::voice_transcribe_audio,
+            commands::ai::save_elevenlabs_api_key,
+            commands::ai::delete_elevenlabs_api_key,
+            commands::ai::has_elevenlabs_api_key,
+            commands::ai::elevenlabs_list_voices,
+            commands::ai::elevenlabs_get_subscription,
+            commands::ai::voice_speak_elevenlabs,
             commands::database::get_database_status,
             commands::conversation::create_conversation,
             commands::conversation::list_conversations,
@@ -887,6 +938,10 @@ pub fn run() {
             commands::conversation::archive_conversation,
             commands::conversation::restore_conversation,
             commands::conversation::list_archived_conversations,
+            commands::conversation::lock_conversation,
+            commands::conversation::unlock_conversation,
+            commands::conversation::relock_conversation,
+            commands::conversation::remove_conversation_lock,
             commands::message::create_message,
             commands::message::list_messages,
             commands::message::edit_user_message,
@@ -1011,6 +1066,20 @@ pub fn run() {
             commands::files::list_file_tools,
             commands::files::execute_file_tool_command,
             commands::files::generate_image_file,
+            commands::files::list_report_templates,
+            commands::files::save_report_template,
+            commands::files::delete_report_template,
+            commands::files::inspect_report_template_command,
+            commands::productivity::list_timers_alarms,
+            commands::productivity::create_timer_command,
+            commands::productivity::create_alarm_command,
+            commands::productivity::pause_timer_command,
+            commands::productivity::resume_timer_command,
+            commands::productivity::reset_timer_command,
+            commands::productivity::snooze_timer_command,
+            commands::productivity::dismiss_timer_command,
+            commands::productivity::delete_timer_command,
+            commands::productivity::play_alarm_sound_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aera");

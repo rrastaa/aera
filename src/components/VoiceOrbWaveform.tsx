@@ -2,6 +2,7 @@ import { useMemo } from "react";
 
 export type VoiceVisualState =
   | "idle"
+  | "calibrating"
   | "listening"
   | "user_speaking"
   | "processing"
@@ -23,6 +24,7 @@ export function AeraMiniOrb({
   audioLevel?: number;
 }) {
   const isActive =
+    state === "calibrating" ||
     state === "listening" ||
     state === "user_speaking" ||
     state === "processing" ||
@@ -90,6 +92,14 @@ export default function VoiceOrbWaveform({
 
   const statusMeta = useMemo(() => {
     switch (state) {
+      case "calibrating":
+        return {
+          label: "Calibrating mic...",
+          ring: "border-[#93c5fd]/40",
+          glow: "rgba(147, 197, 253, 0.28)",
+          barColor: "from-[#93c5fd] to-[#6b9cff]",
+          orbGrad: "from-[#93c5fd] via-[#6b9cff] to-[#477ff5]",
+        };
       case "listening":
         return {
           label: "Listening...",

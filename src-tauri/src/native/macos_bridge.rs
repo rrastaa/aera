@@ -85,15 +85,23 @@ mod ffi {
         fn aera_floating_panel_blur_generation() -> u64;
         fn aera_floating_panel_escape_generation() -> u64;
         fn aera_start_floating_window_drag() -> bool;
+        fn aera_reset_floating_window_positions() -> bool;
         fn aera_clipboard_file_paths() -> *mut c_char;
         fn aera_voice_permissions_status() -> *mut c_char;
         fn aera_voice_request_permissions() -> *mut c_char;
-        fn aera_voice_start_listening(locale: *const c_char) -> *mut c_char;
+        fn aera_voice_start_listening(
+            locale: *const c_char,
+            auto_finalize: bool,
+            silence_timeout: f64,
+        ) -> *mut c_char;
         fn aera_voice_pause_listening() -> *mut c_char;
         fn aera_voice_stop_session() -> *mut c_char;
         fn aera_voice_poll_state() -> *mut c_char;
         fn aera_voice_speak_text(payload: *const c_char) -> *mut c_char;
         fn aera_voice_stop_speaking() -> *mut c_char;
+        fn aera_voice_finish_utterance() -> *mut c_char;
+        fn aera_voice_flush_chunk() -> *mut c_char;
+        fn aera_voice_play_audio_base64(payload: *const c_char) -> *mut c_char;
     }
 
     pub fn pdf_inspect_and_render(payload: &str) -> Result<serde_json::Value, String> {
@@ -215,6 +223,9 @@ mod ffi {
     pub fn start_floating_window_drag() -> bool {
         unsafe { aera_start_floating_window_drag() }
     }
+    pub fn reset_floating_window_positions() -> bool {
+        unsafe { aera_reset_floating_window_positions() }
+    }
     pub fn clipboard_file_paths() -> Result<serde_json::Value, String> {
         call_no_arg(aera_clipboard_file_paths)
     }
@@ -224,8 +235,13 @@ mod ffi {
     pub fn voice_request_permissions() -> Result<serde_json::Value, String> {
         call_no_arg(aera_voice_request_permissions)
     }
-    pub fn voice_start_listening(locale: &str) -> Result<serde_json::Value, String> {
-        call_with_str(aera_voice_start_listening, locale)
+    pub fn voice_start_listening(
+        locale: &str,
+        auto_finalize: bool,
+        silence_timeout: f64,
+    ) -> Result<serde_json::Value, String> {
+        let cstr = CString::new(locale).map_err(|_| "Invalid C string argument".to_string())?;
+        take_json(unsafe { aera_voice_start_listening(cstr.as_ptr(), auto_finalize, silence_timeout) })
     }
     pub fn voice_pause_listening() -> Result<serde_json::Value, String> {
         call_no_arg(aera_voice_pause_listening)
@@ -241,6 +257,15 @@ mod ffi {
     }
     pub fn voice_stop_speaking() -> Result<serde_json::Value, String> {
         call_no_arg(aera_voice_stop_speaking)
+    }
+    pub fn voice_finish_utterance() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_finish_utterance)
+    }
+    pub fn voice_flush_chunk() -> Result<serde_json::Value, String> {
+        call_no_arg(aera_voice_flush_chunk)
+    }
+    pub fn voice_play_audio_base64(payload: &str) -> Result<serde_json::Value, String> {
+        call_with_str(aera_voice_play_audio_base64, payload)
     }
 }
 
@@ -716,6 +741,17 @@ pub fn start_floating_window_drag() -> bool {
     }
 }
 
+pub fn reset_floating_window_positions() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::reset_floating_window_positions()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn clipboard_file_paths() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
@@ -749,6 +785,8 @@ pub struct NativeVoiceState {
     pub waveform: Vec<f64>,
     pub partial_transcript: String,
     pub final_transcript: String,
+    pub audio_wav_base64: Option<String>,
+    pub has_speech: bool,
     pub utterance_ready: bool,
     pub is_speaking: bool,
     pub speech_finished: bool,
@@ -807,10 +845,14 @@ pub fn voice_request_permissions() -> Result<NativeVoicePermissions, String> {
     }
 }
 
-pub fn voice_start_listening(locale: &str) -> Result<String, String> {
+pub fn voice_start_listening(
+    locale: &str,
+    auto_finalize: bool,
+    silence_timeout: f64,
+) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        let v = ffi::voice_start_listening(locale)?;
+        let v = ffi::voice_start_listening(locale, auto_finalize, silence_timeout)?;
         if !v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             return Err(v
                 .get("error")
@@ -825,7 +867,7 @@ pub fn voice_start_listening(locale: &str) -> Result<String, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = locale;
+        let _ = (locale, auto_finalize, silence_timeout);
         Err("Native Voice Mode requires macOS.".to_string())
     }
 }
@@ -883,6 +925,15 @@ pub fn voice_poll_state() -> Result<NativeVoiceState, String> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            audio_wav_base64: v
+                .get("audio_wav_base64")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            has_speech: v
+                .get("has_speech")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             utterance_ready: v
                 .get("utterance_ready")
                 .and_then(Value::as_bool)
@@ -906,6 +957,8 @@ pub fn voice_poll_state() -> Result<NativeVoiceState, String> {
             waveform: vec![0.08; 16],
             partial_transcript: String::new(),
             final_transcript: String::new(),
+            audio_wav_base64: None,
+            has_speech: false,
             utterance_ready: false,
             is_speaking: false,
             speech_finished: false,
@@ -914,10 +967,16 @@ pub fn voice_poll_state() -> Result<NativeVoiceState, String> {
     }
 }
 
-pub fn voice_speak_text(text: &str, locale: &str) -> Result<(), String> {
+pub fn voice_speak_text(text: &str, locale: &str, rate: f64, enqueue: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let payload = serde_json::json!({ "text": text, "locale": locale }).to_string();
+        let payload = serde_json::json!({
+            "text": text,
+            "locale": locale,
+            "rate": rate,
+            "enqueue": enqueue
+        })
+        .to_string();
         let v = ffi::voice_speak_text(&payload)?;
         if !v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             return Err(v
@@ -930,7 +989,32 @@ pub fn voice_speak_text(text: &str, locale: &str) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (text, locale);
+        let _ = (text, locale, rate, enqueue);
+        Ok(())
+    }
+}
+
+pub fn voice_play_audio_base64(audio_base64: &str, enqueue: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let payload = serde_json::json!({
+            "audio_base64": audio_base64,
+            "enqueue": enqueue
+        })
+        .to_string();
+        let v = ffi::voice_play_audio_base64(&payload)?;
+        if !v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(v
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Failed playing audio")
+                .to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (audio_base64, enqueue);
         Ok(())
     }
 }
@@ -944,5 +1028,52 @@ pub fn voice_stop_speaking() -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(())
+    }
+}
+
+pub fn voice_finish_utterance() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_finish_utterance()?;
+        Ok(v.get("finalized").and_then(Value::as_bool).unwrap_or(false))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeVoiceChunk {
+    pub has_chunk: bool,
+    pub transcript: Option<String>,
+    pub audio_wav_base64: Option<String>,
+}
+
+pub fn voice_flush_chunk() -> Result<NativeVoiceChunk, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let v = ffi::voice_flush_chunk()?;
+        Ok(NativeVoiceChunk {
+            has_chunk: v.get("has_chunk").and_then(Value::as_bool).unwrap_or(false),
+            transcript: v
+                .get("transcript")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            audio_wav_base64: v
+                .get("audio_wav_base64")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(NativeVoiceChunk {
+            has_chunk: false,
+            transcript: None,
+            audio_wav_base64: None,
+        })
     }
 }

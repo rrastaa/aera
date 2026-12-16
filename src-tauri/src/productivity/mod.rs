@@ -10,4 +10,5 @@ pub mod sync;
 pub mod tasks;
 #[cfg(test)]
 mod tests;
+pub mod timers;
 pub mod tools;

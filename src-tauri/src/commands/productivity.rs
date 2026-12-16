@@ -985,3 +985,95 @@ pub fn convert_note_to_task(
     let _ = sync::auto_upload_task_to_apple_reminders(&state.database, &task);
     Ok(task)
 }
+
+// ============================================================
+// TIMERS & ALARMS COMMANDS
+// ============================================================
+
+#[tauri::command]
+pub fn list_timers_alarms(
+    trigger_alerts: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::productivity::timers::TimerAlarmRecord>, String> {
+    crate::productivity::timers::list_timers(&state.database, trigger_alerts.unwrap_or(true))
+}
+
+#[tauri::command]
+pub fn create_timer_command(
+    label: String,
+    duration_seconds: i64,
+    sound_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<crate::productivity::timers::TimerAlarmRecord, String> {
+    crate::productivity::timers::create_timer(
+        &state.database,
+        &label,
+        duration_seconds,
+        sound_name.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn create_alarm_command(
+    label: String,
+    alarm_time_hm: String,
+    repeat_days: Option<String>,
+    sound_name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<crate::productivity::timers::TimerAlarmRecord, String> {
+    crate::productivity::timers::create_alarm(
+        &state.database,
+        &label,
+        &alarm_time_hm,
+        repeat_days.as_deref(),
+        sound_name.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn pause_timer_command(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::productivity::timers::TimerAlarmRecord, String> {
+    crate::productivity::timers::pause_timer(&state.database, &id)
+}
+
+#[tauri::command]
+pub fn resume_timer_command(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::productivity::timers::TimerAlarmRecord, String> {
+    crate::productivity::timers::resume_timer(&state.database, &id)
+}
+
+#[tauri::command]
+pub fn reset_timer_command(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::productivity::timers::TimerAlarmRecord, String> {
+    crate::productivity::timers::reset_timer(&state.database, &id)
+}
+
+#[tauri::command]
+pub fn snooze_timer_command(
+    id: String,
+    snooze_minutes: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<crate::productivity::timers::TimerAlarmRecord, String> {
+    crate::productivity::timers::snooze_timer(&state.database, &id, snooze_minutes.unwrap_or(5))
+}
+
+#[tauri::command]
+pub fn dismiss_timer_command(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    crate::productivity::timers::dismiss_timer(&state.database, &id)
+}
+
+#[tauri::command]
+pub fn delete_timer_command(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    crate::productivity::timers::delete_timer(&state.database, &id)
+}
+
+#[tauri::command]
+pub fn play_alarm_sound_command(sound_name: Option<String>) {
+    crate::productivity::timers::play_alarm_sound(sound_name.as_deref().unwrap_or("Glass"));
+}
