@@ -2123,3 +2123,19 @@ public func aera_voice_play_audio_base64(_ payloadPtr: UnsafePointer<CChar>?) ->
     let enqueue = (dict["enqueue"] as? Bool) ?? false
     return makeCString(AeraVoiceEngine.shared.playAudioData(audioData, enqueue: enqueue))
 }
+
+@_cdecl("aera_screen_capture_permission_status")
+public func aera_screen_capture_permission_status() -> Bool {
+    if #available(macOS 10.15, *) {
+        return CGPreflightScreenCaptureAccess()
+    }
+    return true
+}
+
+@_cdecl("aera_request_screen_capture_permission")
+public func aera_request_screen_capture_permission() -> Bool {
+    if #available(macOS 10.15, *) {
+        return CGRequestScreenCaptureAccess()
+    }
+    return true
+}

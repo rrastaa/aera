@@ -32,6 +32,9 @@ import {
   Lock,
   LockOpen,
   Mic,
+  Monitor,
+  ScanEye,
+  Crop,
   ShieldOff,
 } from "lucide-react";
 
@@ -112,6 +115,18 @@ import GrillMeCard, {
   parseGrillMeBlocks,
   stripGrillMeDirective,
 } from "./GrillMeCard";
+import {
+  captureScreenVision,
+  openScreenVisionSettings,
+} from "../services/screenVision";
+import {
+  SCREEN_VISION_SETTINGS_EVENT,
+  SCREEN_VISION_SETTINGS_KEY,
+  formatShortcutDisplay,
+  loadScreenVisionSettings,
+  type ScreenCaptureMode,
+  type ScreenVisionSettings,
+} from "../services/screenVisionSettings";
 
 // Pilihan mode respons AI
 const responseModes = [
@@ -333,6 +348,79 @@ export default function Chat({
   const [templateOutputFormat, setTemplateOutputFormat] = useState<"docx" | "pdf" | "both">("docx");
   const [templateGrillMeEnabled, setTemplateGrillMeEnabled] = useState<boolean>(true);
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+
+  // Screen Vision state
+  const [svSettings, setSvSettings] = useState<ScreenVisionSettings>(() =>
+    loadScreenVisionSettings(),
+  );
+  const [screenMenuOpen, setScreenMenuOpen] = useState(false);
+  const [isCapturingScreen, setIsCapturingScreen] = useState(false);
+  const [screenPermissionBanner, setScreenPermissionBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    const syncSv = () => setSvSettings(loadScreenVisionSettings());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SCREEN_VISION_SETTINGS_KEY) syncSv();
+    };
+    window.addEventListener(SCREEN_VISION_SETTINGS_EVENT, syncSv);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(SCREEN_VISION_SETTINGS_EVENT, syncSv);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  const hasScreenCaptureAttachment = pendingAttachments.some(
+    (item) =>
+      item.status === "ready" &&
+      (item.filename.startsWith("screen-snip-") || item.filename.startsWith("screen-full-")),
+  );
+
+  async function handleCaptureScreen(captureMode: ScreenCaptureMode) {
+    if (!conversationId || isCapturingScreen || isLoading) return;
+    setScreenMenuOpen(false);
+    setScreenPermissionBanner(null);
+    setIsCapturingScreen(true);
+    try {
+      const res = await captureScreenVision({
+        mode: captureMode,
+        conversationId,
+        hideFloatingBar: false,
+      });
+      if (res.permission_denied) {
+        setScreenPermissionBanner(
+          res.error || "Izin macOS Screen Recording belum aktif.",
+        );
+        return;
+      }
+      if (res.cancelled || !res.captured || !res.file) {
+        return;
+      }
+      let previewUrl: string | undefined;
+      try {
+        const preview = await getFilePreview(res.file.id);
+        if (preview.data_url) previewUrl = preview.data_url;
+      } catch {
+        // Ignore preview error
+      }
+      setPendingAttachments((prev) => [
+        ...prev,
+        {
+          localId: crypto.randomUUID(),
+          filename: res.file!.display_name,
+          sizeBytes: res.file!.size_bytes,
+          status: "ready",
+          file: res.file!,
+          previewUrl,
+        },
+      ]);
+      window.setTimeout(() => textareaRef.current?.focus(), 60);
+    } catch (err) {
+      emitToast(`Screen Vision gagal: ${String(err)}`, "error");
+    } finally {
+      setIsCapturingScreen(false);
+    }
+  }
 
   const slashQuery = input.startsWith("/") && !input.includes(" ") ? input.toLowerCase() : null;
   const showSlashMenu =
@@ -1154,15 +1242,16 @@ export default function Chat({
   }
 
   // Mengirim pesan baru dan menyimpannya ke SQLite
-  async function handleSend(overrideText?: string) {
+  async function handleSend(overrideText?: string, includePendingAttachments = false) {
     const isDirectAnswer = typeof overrideText === "string" && overrideText.trim().length > 0;
-    const readyAttachments = isDirectAnswer
-      ? []
-      : pendingAttachments
+    const usePendingFiles = !isDirectAnswer || includePendingAttachments;
+    const readyAttachments = usePendingFiles
+      ? pendingAttachments
           .filter((item) => item.status === "ready" && item.file)
-          .map((item) => item.file!);
+          .map((item) => item.file!)
+      : [];
     const hasUploading =
-      !isDirectAnswer && pendingAttachments.some((item) => item.status === "uploading");
+      usePendingFiles && pendingAttachments.some((item) => item.status === "uploading");
     if (hasUploading) {
       emitToast("Please wait for file upload to finish.", "info");
       return;
@@ -1198,13 +1287,15 @@ export default function Chat({
     if (activeTpl && !attachmentIds.includes(activeTpl.file_id)) {
       attachmentIds.push(activeTpl.file_id);
     }
-    if (!isDirectAnswer) {
-      setSelectedTemplate(null);
-      setTemplatePickerOpen(false);
+    if (usePendingFiles) {
       pendingAttachments.forEach((item) => {
         if (item.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(item.previewUrl);
       });
       setPendingAttachments([]);
+    }
+    if (!isDirectAnswer) {
+      setSelectedTemplate(null);
+      setTemplatePickerOpen(false);
       setInput("");
       setHistoryIndex(null);
       draftInputRef.current = "";
@@ -2719,6 +2810,91 @@ export default function Chat({
           </div>
         )}
 
+        {/* Screen Vision Permission Banner */}
+        {screenPermissionBanner && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-2 text-[11.5px] text-amber-200">
+            <span>{screenPermissionBanner}</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void openScreenVisionSettings()}
+                className="cursor-pointer rounded-lg bg-amber-500/25 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/35"
+              >
+                Buka Screen Recording Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => setScreenPermissionBanner(null)}
+                className="cursor-pointer p-1 text-amber-200/70 hover:text-amber-100"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Screen Vision Mode Popover */}
+        {screenMenuOpen && svSettings.enabled && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-strong bg-[#0e172a] p-2 shadow-xl">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCaptureScreen("area")}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent/20 px-3 py-1.5 text-[12px] font-semibold text-white transition hover:bg-accent/30"
+              >
+                <Crop size={13} />
+                <span>Pilih Area (Snip)</span>
+                {svSettings.shortcut && svSettings.defaultMode === "area" && (
+                  <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-normal text-indigo-100">
+                    {formatShortcutDisplay(svSettings.shortcut)}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCaptureScreen("fullscreen")}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-text hover:bg-white/[0.1]"
+              >
+                <Monitor size={13} />
+                <span>Layar Penuh</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setScreenMenuOpen(false)}
+              className="cursor-pointer rounded-md p-1 text-text-muted hover:text-text"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
+        {/* Screen Vision Quick Action Chips */}
+        {hasScreenCaptureAttachment &&
+          svSettings.showQuickActions &&
+          svSettings.quickActions.some((a) => a.enabled) && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-accent">
+                <ScanEye size={12} />
+                <span>Quick Action:</span>
+              </span>
+              {svSettings.quickActions
+                .filter((a) => a.enabled)
+                .map((action) => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => void handleSend(action.prompt, true)}
+                    className="cursor-pointer rounded-full border border-accent/35 bg-accent/12 px-2.5 py-1 text-[11.5px] font-medium text-[#d6e4ff] transition hover:border-accent/65 hover:bg-accent/25 disabled:opacity-40"
+                    title={action.prompt}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+            </div>
+          )}
+
         {/* Pending file attachments bar */}
         {pendingAttachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
@@ -2807,6 +2983,27 @@ export default function Chat({
           >
             <Paperclip size={15} />
           </button>
+
+          {svSettings.enabled && (
+            <button
+              type="button"
+              disabled={!conversationId || isLoading || isCapturingScreen}
+              onClick={() => setScreenMenuOpen((v) => !v)}
+              className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border p-0 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                screenMenuOpen || isCapturingScreen
+                  ? "border-accent/60 bg-accent/25 text-white"
+                  : "border-white/10 bg-white/[0.05] text-[#b9ceff] hover:bg-white/[0.1]"
+              }`}
+              title={`Screen Vision (${formatShortcutDisplay(svSettings.shortcut)})`}
+              aria-label="Screen Vision"
+            >
+              {isCapturingScreen ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : (
+                <ScanEye size={15} />
+              )}
+            </button>
+          )}
 
           <textarea
             ref={textareaRef}

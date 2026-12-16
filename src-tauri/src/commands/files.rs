@@ -366,3 +366,78 @@ pub fn inspect_report_template_command(
         &file_id,
     )
 }
+
+#[tauri::command]
+pub fn check_screen_vision_permission() -> bool {
+    crate::native::macos_bridge::screen_capture_permission_status()
+}
+
+#[tauri::command]
+pub fn request_screen_vision_permission() -> bool {
+    crate::native::macos_bridge::request_screen_capture_permission()
+}
+
+#[tauri::command]
+pub fn open_screen_vision_settings() -> Result<(), String> {
+    crate::native::macos_bridge::open_screen_recording_settings()
+}
+
+#[tauri::command]
+pub async fn capture_screen_vision(
+    app: tauri::AppHandle,
+    mode: String,
+    max_dimension_px: Option<u32>,
+    conversation_id: Option<String>,
+    hide_floating_bar: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<crate::files::screen_vision::ScreenCaptureOutcome, String> {
+    use tauri::Manager;
+    let should_hide_fb = hide_floating_bar.unwrap_or(false);
+    let was_fb_visible = if should_hide_fb {
+        app.get_webview_window("floating-bar")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if was_fb_visible {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = crate::native::macos_bridge::hide_floating_window();
+        }
+        if let Some(w) = app.get_webview_window("floating-bar") {
+            let _ = w.hide();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(130)).await;
+    }
+
+    let app_data_dir = state.app_data_dir.clone();
+    let capture_mode = crate::files::screen_vision::ScreenCaptureMode::parse(&mode);
+
+    let raw_capture = tokio::task::spawn_blocking(move || {
+        crate::files::screen_vision::capture_screen_raw(
+            &app_data_dir,
+            capture_mode,
+            max_dimension_px,
+        )
+    })
+    .await
+    .map_err(|e| format!("Screen capture task failed: {e}"))??;
+
+    let outcome = crate::files::screen_vision::persist_raw_screen_capture(
+        &state.database,
+        &state.app_data_dir,
+        raw_capture,
+        conversation_id.as_deref(),
+    )?;
+
+    if was_fb_visible {
+        if let Some(w) = app.get_webview_window("floating-bar") {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+
+    Ok(outcome)
+}

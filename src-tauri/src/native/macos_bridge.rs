@@ -102,6 +102,8 @@ mod ffi {
         fn aera_voice_finish_utterance() -> *mut c_char;
         fn aera_voice_flush_chunk() -> *mut c_char;
         fn aera_voice_play_audio_base64(payload: *const c_char) -> *mut c_char;
+        fn aera_screen_capture_permission_status() -> bool;
+        fn aera_request_screen_capture_permission() -> bool;
     }
 
     pub fn pdf_inspect_and_render(payload: &str) -> Result<serde_json::Value, String> {
@@ -115,6 +117,14 @@ mod ffi {
 
     pub fn ek_change_generation() -> u64 {
         unsafe { aera_ek_change_generation() }
+    }
+
+    pub fn screen_capture_permission_status() -> bool {
+        unsafe { aera_screen_capture_permission_status() }
+    }
+
+    pub fn request_screen_capture_permission() -> bool {
+        unsafe { aera_request_screen_capture_permission() }
     }
 
     fn take_json(ptr: *mut c_char) -> Result<serde_json::Value, String> {
@@ -1075,5 +1085,42 @@ pub fn voice_flush_chunk() -> Result<NativeVoiceChunk, String> {
             transcript: None,
             audio_wav_base64: None,
         })
+    }
+}
+
+pub fn screen_capture_permission_status() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::screen_capture_permission_status()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn request_screen_capture_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::request_screen_capture_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn open_screen_recording_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .status()
+            .map_err(|e| format!("Failed to open macOS Screen Recording settings: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Screen Recording settings shortcut is only supported on macOS.".to_string())
     }
 }

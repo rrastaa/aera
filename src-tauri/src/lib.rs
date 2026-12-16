@@ -595,13 +595,44 @@ fn sync_sidebar_to_main(app_handle: &tauri::AppHandle) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+static SCREEN_VISION_SHORTCUT: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+#[tauri::command]
+fn update_screen_vision_shortcut(
+    app: tauri::AppHandle,
+    shortcut_str: Option<String>,
+) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+    let mut guard = SCREEN_VISION_SHORTCUT
+        .lock()
+        .map_err(|_| "Shortcut lock poisoned".to_string())?;
+
+    if let Some(prev) = guard.take() {
+        if let Ok(parsed_prev) = prev.parse::<Shortcut>() {
+            let _ = app.global_shortcut().unregister(parsed_prev);
+        }
+    }
+
+    if let Some(raw) = shortcut_str.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed: Shortcut = raw
+            .parse()
+            .map_err(|e| format!("Shortcut tidak valid '{raw}': {e}"))?;
+        app.global_shortcut()
+            .register(parsed)
+            .map_err(|e| format!("Gagal mendaftarkan shortcut '{raw}': {e}"))?;
+        *guard = Some(raw.to_string());
+    }
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
+                    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
@@ -609,8 +640,23 @@ pub fn run() {
                     if shortcut.key == Code::KeyA {
                         if mods.contains(Modifiers::ALT) && mods.contains(Modifiers::SUPER) {
                             trigger_floating_bar(app, "voice");
+                            return;
                         } else if mods.contains(Modifiers::ALT) {
                             trigger_floating_bar(app, "text");
+                            return;
+                        }
+                    }
+                    // Check if pressed shortcut matches the active Screen Vision global shortcut
+                    let is_sv = SCREEN_VISION_SHORTCUT
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .and_then(|s| s.parse::<Shortcut>().ok())
+                        .map(|sv| sv == *shortcut)
+                        .unwrap_or(false);
+                    if is_sv {
+                        if let Some(win) = app.get_webview_window("floating-bar") {
+                            let _ = win.emit("aera:screen-vision-trigger", ());
                         }
                     }
                 })
@@ -862,7 +908,7 @@ pub fn run() {
                 }
             }
 
-            // Daftarkan global shortcut: Option + A (Text Mode) & Option + Command + A (Voice Mode)
+            // Daftarkan global shortcut: Option + A (Text Mode), Option + Command + A (Voice Mode), & Option + Shift + S (Screen Vision)
             {
                 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
                 let text_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyA);
@@ -870,6 +916,14 @@ pub fn run() {
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyA);
                 let _ = app.global_shortcut().register(text_shortcut);
                 let _ = app.global_shortcut().register(voice_shortcut);
+                let default_sv = "Alt+Shift+KeyS";
+                if let Ok(sv_shortcut) = default_sv.parse::<Shortcut>() {
+                    if app.global_shortcut().register(sv_shortcut).is_ok() {
+                        if let Ok(mut guard) = SCREEN_VISION_SHORTCUT.lock() {
+                            *guard = Some(default_sv.to_string());
+                        }
+                    }
+                }
             }
 
             Ok(())
@@ -1070,6 +1124,11 @@ pub fn run() {
             commands::files::save_report_template,
             commands::files::delete_report_template,
             commands::files::inspect_report_template_command,
+            commands::files::check_screen_vision_permission,
+            commands::files::request_screen_vision_permission,
+            commands::files::open_screen_vision_settings,
+            commands::files::capture_screen_vision,
+            update_screen_vision_shortcut,
             commands::productivity::list_timers_alarms,
             commands::productivity::create_timer_command,
             commands::productivity::create_alarm_command,

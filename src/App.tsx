@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CalendarSync, Cpu, Image as ImageIcon, Layers, Mic, Route, SlidersHorizontal } from "lucide-react";
+import { CalendarSync, Cpu, Image as ImageIcon, Layers, Mic, Route, ScanEye, SlidersHorizontal } from "lucide-react";
 
 import type { Page } from "./components/Sidebar";
 
@@ -21,6 +21,10 @@ import ProductivitySyncSettings from "./components/ProductivitySyncSettings";
 import FloatingVoiceSettings from "./components/FloatingVoiceSettings";
 
 import ImageGenerationSettings from "./components/ImageGenerationSettings";
+
+import ScreenVisionSettings from "./components/ScreenVisionSettings";
+import { loadScreenVisionSettings } from "./services/screenVisionSettings";
+import { updateScreenVisionShortcut } from "./services/screenVision";
 
 import SettingsSectionCard from "./components/SettingsSectionCard";
 
@@ -226,6 +230,10 @@ useEffect(() => {
   }).then((fn) => {
     unlistenOpenConv = fn;
   });
+
+    // Sync saved Screen Vision global shortcut on app startup
+    const svCfg = loadScreenVisionSettings();
+    void updateScreenVisionShortcut(svCfg.enabled ? svCfg.shortcut || null : null).catch(() => {});
 
   // Hapus listener ketika komponen dilepas
   return () => {
@@ -801,6 +809,15 @@ useEffect(() => {
                 icon={Mic}
               >
                 <FloatingVoiceSettings />
+              </SettingsSectionCard>
+
+              <SettingsSectionCard
+                storageKey="screen-vision"
+                title="Screen Vision"
+                description="Configure macOS Screen Recording permission, custom Global Shortcut, default capture mode, image quality, and Quick Action Chips."
+                icon={ScanEye}
+              >
+                <ScreenVisionSettings />
               </SettingsSectionCard>
 
               <SettingsSectionCard
