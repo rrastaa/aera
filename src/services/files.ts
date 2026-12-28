@@ -47,7 +47,7 @@ export interface UploadFileResponse {
 
 export interface FilePreviewResponse {
   file: FileRecord;
-  preview_kind: "image" | "text" | "spreadsheet" | "metadata";
+  preview_kind: "image" | "text" | "spreadsheet" | "metadata" | "html";
   text_preview?: string | null;
   data_url?: string | null;
   provenance_note?: string | null;

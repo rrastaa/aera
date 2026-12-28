@@ -9,10 +9,10 @@ import {
   History,
   ChartNoAxesCombined,
   Settings,
-  Sparkles,
   type LucideIcon,
   DiagramFlowHorizontalIcon,
 } from "lucide-react";
+import AeraLogo from "./AeraLogo";
 
 // Tipe halaman yang tersedia di AERA
 export type Page =
@@ -135,7 +135,7 @@ export default function Sidebar({
       style={{
         borderColor: "rgba(var(--aera-accent-rgb), 0.22)",
       }}
-      className="scrollbar-transparent flex h-full w-full flex-col overflow-x-hidden overflow-y-auto rounded-[18px] border bg-gradient-to-b from-[rgba(22,36,64,0.95)] to-[rgba(13,22,40,0.94)] px-[14px] pt-[18px] pb-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-[28px] backdrop-saturate-[140%]"
+      className="aera-sidebar-surface scrollbar-transparent flex h-full w-full flex-col overflow-x-hidden overflow-y-auto rounded-[18px] border bg-gradient-to-b from-[rgba(22,36,64,0.95)] to-[rgba(13,22,40,0.94)] px-[14px] pt-[18px] pb-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-[28px] backdrop-saturate-[140%]"
     >
       {/* Brand identity (area drag window macOS) */}
       <div className="mb-[22px] flex shrink-0 select-none items-center gap-3 px-2.5 py-1">
@@ -145,9 +145,9 @@ export default function Sidebar({
               "linear-gradient(135deg, var(--color-accent-hover), rgba(var(--aera-accent-rgb), 0.72))",
             boxShadow: "0 4px 16px rgba(var(--aera-accent-rgb), 0.3)",
           }}
-          className="flex h-[34px] w-[34px] items-center justify-center rounded-[11px] text-white"
+          className="aera-brand-badge flex h-[34px] w-[34px] items-center justify-center rounded-[11px] text-white"
         >
-          <Sparkles size={20} />
+          <AeraLogo size={20} />
         </div>
 
         <span className="text-[19px] font-bold tracking-[0.08em]">

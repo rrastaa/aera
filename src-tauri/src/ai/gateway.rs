@@ -5,8 +5,8 @@ use crate::security::CredentialStore;
 
 use super::error::AIError;
 use super::providers::{
-    AIProvider, AIRequest, AIResponse, FallbackMetadata, PROVIDER_GEMINI, PROVIDER_OPENAI,
-    PROVIDER_TOKENMURAH, ProviderCapabilities, ProviderRegistry, RegisteredVariant,
+    AIProvider, AIRequest, AIResponse, FallbackMetadata, PROVIDER_CUSTOM, PROVIDER_GEMINI,
+    PROVIDER_OPENAI, PROVIDER_TOKENMURAH, ProviderCapabilities, ProviderRegistry, RegisteredVariant,
     StreamCancelToken, StreamProvider,
     adapters::{
         ProviderConfig, build_shared_http_client,
@@ -72,12 +72,23 @@ pub fn build_centralized_registry_with_variants(
         )),
     )?;
 
+    registry.register_shared_adapter(
+        PROVIDER_CUSTOM,
+        "Custom (OpenAI-Compatible)",
+        ProviderCapabilities::full(),
+        Arc::new(TokenMurahProvider::with_client(
+            client.clone(),
+            ProviderConfig::shared(TOKENMURAH_DEFAULT_BASE_URL),
+        )),
+    )?;
+
     for variant in variants {
         let configured = credentials.has_variant(&variant.id).unwrap_or(false);
         registry.register_variant(RegisteredVariant {
             id: variant.id.clone(),
             provider_id: variant.provider_id.clone(),
             name: variant.name.clone(),
+            base_url: variant.base_url.clone(),
             enabled: variant.enabled,
             configured,
         })?;

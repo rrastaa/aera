@@ -1021,6 +1021,8 @@ pub fn run() {
             commands::variant::delete_provider_variant_credential,
             commands::variant::list_provider_variant_statuses,
             commands::ai::list_providers_metadata,
+            commands::ai::search_context_mentions,
+            commands::ai::preview_context_ref,
             commands::ai::get_routing_config,
             commands::ai::save_routing_config,
             commands::ai::list_provider_models,
@@ -1139,6 +1141,12 @@ pub fn run() {
             commands::productivity::dismiss_timer_command,
             commands::productivity::delete_timer_command,
             commands::productivity::play_alarm_sound_command,
+            commands::quiz::plan_quiz_blueprint,
+            commands::quiz::generate_quiz_set,
+            commands::quiz::list_quiz_sets,
+            commands::quiz::get_quiz_set,
+            commands::quiz::delete_quiz_set,
+            commands::quiz::record_quiz_attempt,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Aera");

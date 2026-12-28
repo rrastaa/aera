@@ -584,4 +584,173 @@
     background: rgba(255, 255, 255, 0.05);
     font-weight: 600;
   }
+
+  .markdown-body .katex-display {
+    margin: 12px 0;
+    padding: 4px 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .markdown-body .katex {
+    font-size: 1.05em;
+  }
+}
+
+/* ========================================
+   MONOCHROME NOIR — MINIMALIST DARK THEME
+   Full-app obsidian surfaces, hairline borders, zero blue/indigo clutter,
+   while keeping transparent Tauri windows (Floating/Minimized/Sidebar) truly transparent!
+   ======================================== */
+:root[data-design-style="monochrome"] {
+  --color-bg: #09090b;
+  --color-sidebar: #0d0d10;
+  --color-surface: #121216;
+  --color-surface-hover: #18181d;
+  --color-elevated: #1c1c22;
+
+  --color-accent: #e4e4e7;
+  --color-accent-hover: #ffffff;
+  --color-accent-soft: rgba(255, 255, 255, 0.08);
+  --aera-accent-rgb: 228, 228, 231;
+
+  --color-text: #f4f4f5;
+  --color-text-secondary: #a1a1aa;
+  --color-text-muted: #71717a;
+
+  --color-border: rgba(255, 255, 255, 0.08);
+  --color-border-strong: rgba(255, 255, 255, 0.14);
+}
+
+/* Keep html & body transparent so Floating, Minimized, and Sidebar windows never get a black box */
+:root[data-design-style="monochrome"],
+:root[data-design-style="monochrome"] body {
+  background: transparent !important;
+  background-image: none !important;
+}
+
+/* Full-app main shell, sidebar, and dashboard hero */
+:root[data-design-style="monochrome"] .aera-app-shell {
+  background-color: #09090b !important;
+  background-image: none !important;
+}
+
+:root[data-design-style="monochrome"] .aera-sidebar-surface {
+  background: rgba(13, 13, 16, 0.96) !important;
+  background-color: rgba(13, 13, 16, 0.96) !important;
+  background-image: none !important;
+  --tw-gradient-from: transparent !important;
+  --tw-gradient-to: transparent !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55) !important;
+}
+
+:root[data-design-style="monochrome"] .aera-dashboard-hero {
+  background: #111115 !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+:root[data-design-style="monochrome"] .aera-brand-badge {
+  background: #f4f4f5 !important;
+  background-image: none !important;
+  color: #09090b !important;
+  box-shadow: none !important;
+}
+
+/* Neutralize ALL navy-blue hardcoded backgrounds across the entire app */
+:root[data-design-style="monochrome"] [class*="bg-[#0a"],
+:root[data-design-style="monochrome"] [class*="bg-[#0b"],
+:root[data-design-style="monochrome"] [class*="bg-[#0c"],
+:root[data-design-style="monochrome"] [class*="bg-[#0d"] {
+  background-color: #0b0b0e !important;
+}
+
+:root[data-design-style="monochrome"] [class*="bg-[#0e"],
+:root[data-design-style="monochrome"] [class*="bg-[#0f"],
+:root[data-design-style="monochrome"] [class*="bg-[#10"],
+:root[data-design-style="monochrome"] [class*="bg-[#11"],
+:root[data-design-style="monochrome"] [class*="bg-[#12"],
+:root[data-design-style="monochrome"] [class*="bg-[#13"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(10,16"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(14,22"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(16,23"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(16,25"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(18,29"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(20,31"] {
+  background-color: #121216 !important;
+  background-image: none !important;
+}
+
+:root[data-design-style="monochrome"] [class*="hover:bg-[rgba(24,37,61"]:hover,
+:root[data-design-style="monochrome"] [class*="bg-[#14"],
+:root[data-design-style="monochrome"] [class*="bg-[#15"],
+:root[data-design-style="monochrome"] [class*="bg-[#16"],
+:root[data-design-style="monochrome"] [class*="bg-[#17"],
+:root[data-design-style="monochrome"] [class*="bg-[#18"],
+:root[data-design-style="monochrome"] [class*="bg-[#1a"],
+:root[data-design-style="monochrome"] [class*="bg-[#1c"],
+:root[data-design-style="monochrome"] [class*="bg-[#20"] {
+  background-color: #18181d !important;
+}
+
+/* Hairline monochrome borders across all components */
+:root[data-design-style="monochrome"] [class*="border-[#2"],
+:root[data-design-style="monochrome"] [class*="border-[#3"],
+:root[data-design-style="monochrome"] [class*="border-[#5"],
+:root[data-design-style="monochrome"] [class*="border-[#6"],
+:root[data-design-style="monochrome"] [class*="border-[#7"],
+:root[data-design-style="monochrome"] [class*="border-indigo"],
+:root[data-design-style="monochrome"] [class*="border-blue"],
+:root[data-design-style="monochrome"] [class*="border-[rgba(155,190,255"],
+:root[data-design-style="monochrome"] [class*="border-[rgba(120,157,255"],
+:root[data-design-style="monochrome"] [class*="border-[rgba(114,152,255"],
+:root[data-design-style="monochrome"] [class*="border-[rgba(110,151,255"],
+:root[data-design-style="monochrome"] [class*="border-[rgba(130,163,255"] {
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+/* Restrained neutral tint for blue/indigo-tinted pills and user bubbles */
+:root[data-design-style="monochrome"] [class*="bg-[rgba(100,143,255"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(110,151,255"],
+:root[data-design-style="monochrome"] [class*="bg-[rgba(114,152,255"],
+:root[data-design-style="monochrome"] [class*="bg-indigo-"],
+:root[data-design-style="monochrome"] [class*="bg-blue-500/"] {
+  background-color: rgba(255, 255, 255, 0.07) !important;
+}
+
+/* Crisp high-contrast primary action buttons in monochrome */
+:root[data-design-style="monochrome"] .bg-accent,
+:root[data-design-style="monochrome"] [class*="bg-[#527ff0]"],
+:root[data-design-style="monochrome"] [class*="bg-[#477ff5]"],
+:root[data-design-style="monochrome"] [class*="bg-[#3978e8]"],
+:root[data-design-style="monochrome"] [class*="bg-indigo-600"],
+:root[data-design-style="monochrome"] [class*="bg-blue-600"],
+:root[data-design-style="monochrome"] [class*="from-[#477ff5]"],
+:root[data-design-style="monochrome"] [class*="from-[#4b7df3]"] {
+  background-color: var(--color-accent) !important;
+  background-image: none !important;
+  color: #09090b !important;
+}
+
+/* Calm neutral text hues across all components */
+:root[data-design-style="monochrome"] [class*="text-[#8998b2]"],
+:root[data-design-style="monochrome"] [class*="text-[#8ea1c2]"],
+:root[data-design-style="monochrome"] [class*="text-[#8ca0c4]"],
+:root[data-design-style="monochrome"] [class*="text-[#71809b]"],
+:root[data-design-style="monochrome"] [class*="text-[#667899]"],
+:root[data-design-style="monochrome"] [class*="text-[#7f92b2]"],
+:root[data-design-style="monochrome"] [class*="text-[#40516b]"] {
+  color: #8c8c96 !important;
+}
+
+:root[data-design-style="monochrome"] [class*="text-[#a9c0ff]"],
+:root[data-design-style="monochrome"] [class*="text-[#b9ceff]"],
+:root[data-design-style="monochrome"] [class*="text-[#9fc0ff]"],
+:root[data-design-style="monochrome"] [class*="text-[#9ec0ff]"],
+:root[data-design-style="monochrome"] [class*="text-[#b4cbff]"],
+:root[data-design-style="monochrome"] [class*="text-[#8cb2ff]"],
+:root[data-design-style="monochrome"] [class*="text-indigo-"],
+:root[data-design-style="monochrome"] [class*="text-blue-"] {
+  color: #e4e4e7 !important;
 }

@@ -26,9 +26,10 @@ const providerLabels: Record<AIProvider, string> = {
   tokenmurah: "TokenMurah",
   openai: "OpenAI Direct",
   gemini: "Google Gemini",
+  custom: "Custom (OpenAI-Compatible)",
 };
 
-const orderedProviders: AIProvider[] = ["tokenmurah", "openai", "gemini"];
+const orderedProviders: AIProvider[] = ["tokenmurah", "openai", "gemini", "custom"];
 
 function formatContextWindow(tokens?: number): string | null {
   if (!tokens) return null;

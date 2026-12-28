@@ -36,7 +36,29 @@ import {
   ScanEye,
   Crop,
   ShieldOff,
+  KeyRound,
 } from "lucide-react";
+
+import type {
+  AIProvider,
+} from "../services/secureStorage";
+import {
+  createProviderVariant,
+  detectProviderFromApiKey,
+  listProviderVariants,
+} from "../services/secureStorage";
+import ContextMentionPopup, {
+  renderContextKindIcon,
+} from "./ContextMentionPopup";
+import {
+  parseContextMentionTrigger,
+  previewContextRef,
+  searchContextMentions,
+  type ContextMentionKind,
+  type ContextMentionSuggestion,
+  type ContextRef,
+  type MentionTriggerMatch,
+} from "../services/contextMentions";
 
 import type {
   AIResponseMode,
@@ -66,6 +88,7 @@ import {
   type ReportTemplateRecord,
 } from "../services/files";
 import FilePreviewModal from "./FilePreviewModal";
+import AeraLogo from "./AeraLogo";
 import GeneratedImageCard from "./GeneratedImageCard";
 
 import {
@@ -106,11 +129,13 @@ import {
   transcribeVoiceAudio,
 } from "../services/floatingBar";
 import { loadFloatingVoiceSettings } from "../services/floatingVoiceSettings";
+import { handleFormatShortcut } from "../services/textFormatting";
 import {
-  applyInlineFormat,
-  handleFormatShortcut,
-  type InlineFormatKind,
-} from "../services/textFormatting";
+  loadPromptDraft,
+  normalizeDraftConversationKey,
+  savePromptDraft,
+  subscribePromptDrafts,
+} from "../services/promptDrafts";
 import GrillMeCard, {
   parseGrillMeBlocks,
   stripGrillMeDirective,
@@ -154,12 +179,14 @@ function isInternalToolJson(candidate: string): boolean {
 function stripToolCallTags(text: string): string {
   if (!text) return text;
   let cleaned = text
-    .replace(/```[a-zA-Z0-9_-]*\s*<aera_tool_call>[\s\S]*?<\/aera_tool_call>\s*```/g, "")
-    .replace(/<aera_tool_call>[\s\S]*?<\/aera_tool_call>/g, "")
-    .replace(/<aera_tool_call[\s\S]*$/g, "")
+    .replace(/```[a-zA-Z0-9_-]*\s*<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>\s*```/g, "")
+    .replace(/<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>/g, "")
+    .replace(/<a?era_tool_call[\s\S]*$/g, "")
     .replace(/```[a-zA-Z0-9_-]*\s*<aera_python_code>[\s\S]*?<\/aera_python_code>\s*```/g, "")
     .replace(/<aera_python_code>[\s\S]*?<\/aera_python_code>/g, "")
     .replace(/<aera_python_code[\s\S]*$/g, "")
+    .replace(/<[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)[\s\S]*?<\/[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)>/g, "")
+    .replace(/<[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)[\s\S]*$/g, "")
     .replace(/\{\s*"tool_name"\s*:[\s\S]*$/g, "")
     .replace(/```(?:xml|json|python)?\s*```/gi, "")
     .replace(/```(?:xml|json|python)?\s*$/gi, "");
@@ -194,6 +221,7 @@ interface ChatMessage {
   mode?: string | null;
   routing?: RoutingDecisionMetadata;
   attachments?: FileRecord[];
+  contextRefs?: ContextRef[];
   generatedFiles?: FileRecord[];
   memoryUpdates?: MemoryUpdateSummary[];
   isStreaming?: boolean;
@@ -322,6 +350,7 @@ export default function Chat({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const draftInputRef = useRef("");
+  const draftSourceIdRef = useRef(`desktop-${Math.random().toString(36).slice(2)}`);
   const activeStreamIdRef = useRef<string | null>(null);
   const cancelledStreamRef = useRef(false);
   const activeConversationRef = useRef(conversationId);
@@ -356,6 +385,180 @@ export default function Chat({
   const [screenMenuOpen, setScreenMenuOpen] = useState(false);
   const [isCapturingScreen, setIsCapturingScreen] = useState(false);
   const [screenPermissionBanner, setScreenPermissionBanner] = useState<string | null>(null);
+
+  // Context mentions (/t-, /n-, /f-, /s-, /c-, /q-, /m-, /daily)
+  const [contextRefs, setContextRefs] = useState<ContextRef[]>([]);
+  const [mentionTrigger, setMentionTrigger] = useState<MentionTriggerMatch | null>(null);
+  const [mentionKindOverride, setMentionKindOverride] = useState<ContextMentionKind | null>(null);
+  const [mentionSuggestions, setMentionSuggestions] = useState<ContextMentionSuggestion[]>([]);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [previewingContext, setPreviewingContext] = useState<{
+    ref: ContextRef;
+    text: string;
+  } | null>(null);
+
+  const effectiveMentionKind =
+    mentionTrigger?.kindFilter ?? mentionKindOverride;
+
+  useEffect(() => {
+    if (!mentionTrigger) {
+      setMentionSuggestions([]);
+      setMentionActiveIdx(0);
+      return;
+    }
+    let cancelled = false;
+    setMentionLoading(true);
+    const timer = window.setTimeout(() => {
+      void searchContextMentions(mentionTrigger.query, effectiveMentionKind)
+        .then((items) => {
+          if (!cancelled) {
+            setMentionSuggestions(items);
+            setMentionActiveIdx(0);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setMentionSuggestions([]);
+        })
+        .finally(() => {
+          if (!cancelled) setMentionLoading(false);
+        });
+    }, 80);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mentionTrigger, effectiveMentionKind]);
+
+  const handleSelectMentionSuggestion = useCallback(
+    (item: ContextMentionSuggestion) => {
+      if (mentionTrigger) {
+        const before = input.slice(0, mentionTrigger.startIdx);
+        const after = input.slice(mentionTrigger.endIdx);
+        const nextText = `${before}${after.startsWith(" ") ? after.slice(1) : after}`;
+        setInput(nextText);
+        requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+          textareaRef.current?.setSelectionRange(before.length, before.length);
+        });
+      }
+      setContextRefs((prev) => {
+        const exists = prev.some(
+          (r) =>
+            r.kind === item.kind &&
+            r.id === item.id &&
+            (r.filter ?? null) === (item.filter ?? null),
+        );
+        if (exists) return prev;
+        return [
+          ...prev,
+          {
+            kind: item.kind,
+            id: item.id,
+            filter: item.filter ?? null,
+            label: item.label,
+            subtitle: item.subtitle,
+          },
+        ];
+      });
+      setMentionTrigger(null);
+      setMentionKindOverride(null);
+    },
+    [input, mentionTrigger],
+  );
+
+  const handlePreviewContextChip = useCallback(async (refItem: ContextRef) => {
+    try {
+      const text = await previewContextRef(refItem);
+      setPreviewingContext({ ref: refItem, text });
+    } catch (err) {
+      emitToast(`Failed to preview context: ${String(err)}`, "error");
+    }
+  }, []);
+
+  // Quick API Key inline setup state (when no provider key is configured yet)
+  const [hasConfiguredProvider, setHasConfiguredProvider] = useState<boolean | null>(null);
+  const [quickApiKey, setQuickApiKey] = useState("");
+  const [quickProvider, setQuickProvider] = useState<AIProvider>("gemini");
+  const [quickBaseUrl, setQuickBaseUrl] = useState("");
+  const [quickProviderManual, setQuickProviderManual] = useState(false);
+  const [quickSaving, setQuickSaving] = useState(false);
+  const [quickError, setQuickError] = useState("");
+
+  const refreshConfiguredProviders = useCallback(async () => {
+    try {
+      const variants = await listProviderVariants();
+      setHasConfiguredProvider(variants.some((v) => v.enabled && v.configured));
+    } catch {
+      setHasConfiguredProvider(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshConfiguredProviders();
+    const onCredsUpdated = () => {
+      void refreshConfiguredProviders();
+    };
+    window.addEventListener("aera:credentials-updated", onCredsUpdated);
+    return () => {
+      window.removeEventListener("aera:credentials-updated", onCredsUpdated);
+    };
+  }, [refreshConfiguredProviders]);
+
+  const handleQuickApiKeyChange = (value: string) => {
+    setQuickApiKey(value);
+    if (quickError) setQuickError("");
+    const detected = detectProviderFromApiKey(value);
+    if (detected && !quickProviderManual) {
+      setQuickProvider(detected);
+    }
+  };
+
+  const handleQuickSaveApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickApiKey.trim();
+    if (!trimmed) {
+      setQuickError("Masukkan API key terlebih dahulu.");
+      return;
+    }
+    const trimmedBaseUrl = quickBaseUrl.trim();
+    if (quickProvider === "custom" && !trimmedBaseUrl) {
+      setQuickError("Masukkan Base URL endpoint (contoh: https://api.aivokey.com/v1).");
+      return;
+    }
+    setQuickSaving(true);
+    setQuickError("");
+    try {
+      await createProviderVariant({
+        providerId: quickProvider,
+        name: "",
+        baseUrl: trimmedBaseUrl || null,
+        apiKey: trimmed,
+        enabled: true,
+      });
+      setQuickApiKey("");
+      setQuickBaseUrl("");
+      setQuickProviderManual(false);
+      setHasConfiguredProvider(true);
+      window.dispatchEvent(new CustomEvent("aera:credentials-updated"));
+      emitToast("API key tersimpan. Aera siap digunakan!", "success");
+    } catch (err) {
+      setQuickError(String(err));
+    } finally {
+      setQuickSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    const activeKey = normalizeDraftConversationKey(conversationId);
+    return subscribePromptDrafts((payload) => {
+      if (payload.sourceId === draftSourceIdRef.current) return;
+      if (payload.conversationId === activeKey) {
+        setInput(payload.text);
+        draftInputRef.current = payload.text;
+      }
+    });
+  }, [conversationId]);
 
   useEffect(() => {
     const syncSv = () => setSvSettings(loadScreenVisionSettings());
@@ -443,11 +646,24 @@ export default function Chat({
       setTemplatePickerOpen(false);
       window.setTimeout(() => textareaRef.current?.focus(), 80);
     };
+    const onFocusChatInput = () => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // ignore selection errors
+      }
+    };
     window.addEventListener(REPORT_TEMPLATES_UPDATED_EVENT, loadTpls);
     window.addEventListener(SELECT_REPORT_TEMPLATE_EVENT, onSelectTemplate);
+    window.addEventListener("aera:focus-chat-input", onFocusChatInput);
     return () => {
       window.removeEventListener(REPORT_TEMPLATES_UPDATED_EVENT, loadTpls);
       window.removeEventListener(SELECT_REPORT_TEMPLATE_EVENT, onSelectTemplate);
+      window.removeEventListener("aera:focus-chat-input", onFocusChatInput);
     };
   }, []);
   const [isDictationTranscribing, setIsDictationTranscribing] = useState(false);
@@ -576,7 +792,9 @@ export default function Chat({
     setEditingContent("");
     setEditError("");
     setHistoryIndex(null);
-    draftInputRef.current = "";
+    const savedDraft = loadPromptDraft(conversationId);
+    setInput(savedDraft);
+    draftInputRef.current = savedDraft;
     isNearBottomRef.current = true;
     setShowScrollToBottom(false);
     setIsConversationLocked(false);
@@ -617,16 +835,30 @@ export default function Chat({
         if (!cancelled) {
           setIsConversationLocked(false);
           setMessages(
-            savedMessages.map((message) => ({
-              id: message.id,
-              role: message.role as "user" | "assistant",
-              content: message.content,
-              created_at: message.created_at,
-              model: message.model,
-              mode: message.mode,
-              attachments: attachmentsByMsg.get(message.id),
-              generatedFiles: generatedByMsg.get(message.id),
-            })),
+            savedMessages.map((message) => {
+              let parsedRefs: ContextRef[] | undefined;
+              if (message.context_refs_json) {
+                try {
+                  const arr = JSON.parse(message.context_refs_json);
+                  if (Array.isArray(arr) && arr.length > 0) {
+                    parsedRefs = arr as ContextRef[];
+                  }
+                } catch {
+                  // ignore malformed JSON
+                }
+              }
+              return {
+                id: message.id,
+                role: message.role as "user" | "assistant",
+                content: message.content,
+                created_at: message.created_at,
+                model: message.model,
+                mode: message.mode,
+                attachments: attachmentsByMsg.get(message.id),
+                contextRefs: parsedRefs,
+                generatedFiles: generatedByMsg.get(message.id),
+              };
+            }),
           );
         }
       } catch (error) {
@@ -665,11 +897,9 @@ export default function Chat({
 
   // Scroll otomatis hanya jika pengguna memang berada dekat bagian bawah
   useEffect(() => {
-    if (isNearBottomRef.current) {
-      bottomRef.current?.scrollIntoView({
-        behavior: "smooth",
-        block: "end",
-      });
+    if (isNearBottomRef.current && conversationScrollRef.current) {
+      conversationScrollRef.current.scrollTop =
+        conversationScrollRef.current.scrollHeight;
     }
   }, [messages, isLoading]);
 
@@ -695,6 +925,13 @@ export default function Chat({
     setInput(selectedText);
     textareaRef.current?.focus();
   }, []);
+
+  function handleConversationWheel(event: React.WheelEvent<HTMLDivElement>) {
+    if (event.deltaY < -2) {
+      isNearBottomRef.current = false;
+      setShowScrollToBottom(true);
+    }
+  }
 
   function handleConversationScroll() {
     const container = conversationScrollRef.current;
@@ -920,6 +1157,7 @@ export default function Chat({
     targetMode: AIResponseMode,
     promptText: string,
     attachmentFileIds?: string[],
+    activeContextRefs?: ContextRef[],
   ) {
     if (!conversationId) return;
     const targetConversationId = conversationId;
@@ -1076,6 +1314,7 @@ export default function Chat({
               ),
             );
           },
+          activeContextRefs,
         );
       } catch (streamError) {
         const errText = String(streamError);
@@ -1096,6 +1335,7 @@ export default function Chat({
           targetConversationId,
           targetMode,
           attachmentFileIds,
+          activeContextRefs,
         );
         // Alirkan hasil non-streaming melalui buffer rAF agar tidak langsung muncul sekaligus
         accumulatedContent = response.content;
@@ -1111,14 +1351,17 @@ export default function Chat({
         cleanAccumulated ||
         "Maaf, model tidak mengembalikan teks jawaban untuk pesan ini. Coba ulangi atau ganti ke mode Conversation/Deep.";
       // Jika AI menjalankan tool (mis. web_search / generate_image), hasil akhir menggantikan teks sementara
+      // tanpa mengosongkan bubble yang sudah sempat tampil (hindari reset revealedLength ke 0).
       if (cleanFinalContent && cleanFinalContent !== cleanAccumulated) {
         accumulatedContent = cleanFinalContent;
         if (!cleanFinalContent.startsWith(cleanAccumulated.slice(0, revealedLength))) {
-          revealedLength = 0;
+          stopRevealLoop();
+          revealedLength = cleanFinalContent.length;
+          pushDisplayedContent(cleanFinalContent);
         } else {
           revealedLength = Math.min(revealedLength, cleanFinalContent.length);
+          ensureRevealLoop();
         }
-        ensureRevealLoop();
       }
 
       await waitUntilRevealDrained();
@@ -1257,12 +1500,15 @@ export default function Chat({
       return;
     }
 
+    const activeContextRefs = isDirectAnswer ? [] : contextRefs;
     const rawInput = isDirectAnswer ? overrideText.trim() : input.trim();
     const baseContent =
       rawInput ||
       (readyAttachments.length > 0
         ? `Please analyze the attached file${readyAttachments.length > 1 ? "s" : ""}.`
-        : "");
+        : activeContextRefs.length > 0
+          ? "Please read and analyze the attached workspace context."
+          : "");
     if (!conversationId || !baseContent || isLoading) return;
 
     const activeTpl = isDirectAnswer ? null : selectedTemplate;
@@ -1296,20 +1542,28 @@ export default function Chat({
     if (!isDirectAnswer) {
       setSelectedTemplate(null);
       setTemplatePickerOpen(false);
+      setContextRefs([]);
+      setMentionTrigger(null);
+      setMentionKindOverride(null);
+      setPreviewingContext(null);
       setInput("");
       setHistoryIndex(null);
       draftInputRef.current = "";
+      savePromptDraft(conversationId, "", draftSourceIdRef.current);
     }
     setIsLoading(true);
     isNearBottomRef.current = true;
 
     try {
+      const contextRefsJson =
+        activeContextRefs.length > 0 ? JSON.stringify(activeContextRefs) : null;
       const savedUserMessage = await createMessage(
         conversationId,
         "user",
         content,
         null,
         mode,
+        contextRefsJson,
       );
 
       if (attachmentIds.length > 0) {
@@ -1337,10 +1591,16 @@ export default function Chat({
           content: savedUserMessage.content,
           created_at: savedUserMessage.created_at,
           attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
+          contextRefs: activeContextRefs.length > 0 ? activeContextRefs : undefined,
         },
       ]);
 
-      await streamAndPersistAssistantResponse(mode, content, attachmentIds);
+      await streamAndPersistAssistantResponse(
+        mode,
+        content,
+        attachmentIds,
+        activeContextRefs,
+      );
 
       if (isFirstMessage) {
         void generateConversationTitle(conversationId)
@@ -1615,8 +1875,35 @@ export default function Chat({
     if (showSlashMenu && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
       event.preventDefault();
       setInput("/grill-me ");
+      setMentionTrigger(null);
       requestAnimationFrame(() => textareaRef.current?.focus());
       return;
+    }
+    if (mentionTrigger && mentionSuggestions.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionActiveIdx((prev) => (prev + 1) % mentionSuggestions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionActiveIdx((prev) =>
+          prev === 0 ? mentionSuggestions.length - 1 : prev - 1,
+        );
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const chosen = mentionSuggestions[mentionActiveIdx];
+        if (chosen) handleSelectMentionSuggestion(chosen);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionTrigger(null);
+        setMentionKindOverride(null);
+        return;
+      }
     }
     if (handleFormatShortcut(event, textareaRef.current, input, setInput)) {
       return;
@@ -1963,6 +2250,7 @@ export default function Chat({
           ref={conversationScrollRef}
           className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
           onScroll={handleConversationScroll}
+          onWheel={handleConversationWheel}
         >
           {!conversationId ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center">
@@ -1995,7 +2283,7 @@ export default function Chat({
           ) : isInitializing ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
             <div className="grid h-[58px] w-[58px] place-items-center rounded-[18px] border border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.12)] text-[#a9c0ff]">
-              <Sparkles size={27} />
+              <AeraLogo size={28} />
             </div>
             <p className="mt-4 text-[13px] text-[#8998b2]">
               Loading your conversation...
@@ -2046,7 +2334,7 @@ export default function Chat({
         ) : messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
             <div className="grid h-[58px] w-[58px] place-items-center rounded-[18px] border border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.12)] text-[#a9c0ff]">
-              <Sparkles size={27} />
+              <AeraLogo size={28} />
             </div>
 
             <h2 className="mt-[22px] mb-2 text-[24px] tracking-[-0.7px]">
@@ -2056,6 +2344,96 @@ export default function Chat({
             <p className="text-[13px] text-[#8998b2]">
               Ask Aera anything — brainstorm ideas, write code, or organize your day.
             </p>
+
+            {hasConfiguredProvider === false && (
+              <form
+                onSubmit={(e) => void handleQuickSaveApiKey(e)}
+                className="mt-5 w-full max-w-[460px] rounded-2xl border border-[rgba(120,157,255,0.28)] bg-[rgba(18,29,50,0.85)] p-4 text-left shadow-[0_14px_34px_rgba(2,6,16,0.45)]"
+              >
+                <div className="mb-2.5 flex items-center gap-2 text-[12.5px] font-semibold text-[#e6eeff]">
+                  <KeyRound size={15} className="text-[#8cb2ff]" />
+                  <span>Quick Setup: Masukkan API Key</span>
+                </div>
+                <p className="mb-3 text-[11px] leading-[1.5] text-[#8ea0bf]">
+                  Cukup tempel API key Anda (Gemini, OpenAI, atau TokenMurah) — Aera akan otomatis memilih model &amp; routing terbaik.
+                </p>
+
+                <div className="flex flex-col gap-2.5">
+                  <input
+                    type="password"
+                    value={quickApiKey}
+                    onChange={(e) => handleQuickApiKeyChange(e.target.value)}
+                    placeholder="Paste API key (AIza..., sk-..., dll.)"
+                    className="h-9 w-full rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[12px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: "gemini", label: "Gemini" },
+                          { id: "openai", label: "OpenAI" },
+                          { id: "tokenmurah", label: "TokenMurah" },
+                          { id: "custom", label: "Custom" },
+                        ] as const
+                      ).map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setQuickProvider(p.id);
+                            setQuickProviderManual(true);
+                          }}
+                          className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            quickProvider === p.id
+                              ? "border-[#6e97ff] bg-[rgba(110,151,255,0.18)] text-[#dbe6ff]"
+                              : "border-[#2a3854] bg-white/[0.03] text-[#8fa1c0] hover:border-[#3c5076]"
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        quickSaving ||
+                        !quickApiKey.trim() ||
+                        (quickProvider === "custom" && !quickBaseUrl.trim())
+                      }
+                      className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border-none bg-[#477ff5] px-3.5 text-[11.5px] font-semibold text-white transition-all hover:enabled:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Check size={13} />
+                      {quickSaving ? "Menyimpan..." : "Simpan & Mulai"}
+                    </button>
+                  </div>
+
+                  {quickProvider === "custom" && (
+                    <input
+                      type="url"
+                      value={quickBaseUrl}
+                      onChange={(e) => {
+                        setQuickBaseUrl(e.target.value);
+                        if (quickError) setQuickError("");
+                      }}
+                      placeholder="Base URL (contoh: https://api.aivokey.com/v1)"
+                      className="h-9 w-full rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[12px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  )}
+
+                  {quickError && (
+                    <div className="text-[11px] text-[#f48b8b]">{quickError}</div>
+                  )}
+                </div>
+              </form>
+            )}
 
             <div className="mt-6 flex flex-wrap justify-center gap-[9px]">
               {[
@@ -2246,6 +2624,24 @@ export default function Chat({
                           />
                         )}
                       </>
+                    )}
+
+                    {/* Attached context reference chips (user messages) */}
+                    {message.contextRefs && message.contextRefs.length > 0 && (
+                      <div className="mt-1 flex flex-wrap justify-end gap-1.5">
+                        {message.contextRefs.map((refItem, idx) => (
+                          <button
+                            key={`${refItem.kind}:${refItem.id}:${idx}`}
+                            type="button"
+                            onClick={() => void handlePreviewContextChip(refItem)}
+                            className="inline-flex max-w-[240px] cursor-pointer items-center gap-1.5 rounded-full border border-[#30466e] bg-[#101c33] px-2.5 py-1 text-[11px] text-[#dce7fa] hover:border-[#6b9cff]/70 hover:bg-[#162645]"
+                            title={refItem.subtitle ?? refItem.label}
+                          >
+                            {renderContextKindIcon(refItem.kind, 12)}
+                            <span className="truncate font-medium">{refItem.label}</span>
+                          </button>
+                        ))}
+                      </div>
                     )}
 
                     {/* Attached file cards (user messages) */}
@@ -2895,6 +3291,78 @@ export default function Chat({
             </div>
           )}
 
+        {/* Context mention autocomplete popup */}
+        <ContextMentionPopup
+          open={mentionTrigger !== null && !showSlashMenu}
+          suggestions={mentionSuggestions}
+          activeIndex={mentionActiveIdx}
+          selectedKindFilter={effectiveMentionKind}
+          loading={mentionLoading}
+          onSelectKindFilter={(kind) => {
+            setMentionKindOverride(kind);
+            if (mentionTrigger?.kindFilter) {
+              setMentionTrigger({ ...mentionTrigger, kindFilter: kind });
+            }
+          }}
+          onSelectSuggestion={handleSelectMentionSuggestion}
+          onHoverIndex={setMentionActiveIdx}
+        />
+
+        {/* Context reference preview popover */}
+        {previewingContext && (
+          <div className="mb-2 rounded-xl border border-[#2d4066] bg-[#0e1729]/95 p-3 text-[11.5px] text-[#d9e4f5] shadow-lg">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-[#edf3ff]">
+                {renderContextKindIcon(previewingContext.ref.kind, 13)}
+                <span>{previewingContext.ref.label}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewingContext(null)}
+                className="cursor-pointer border-none bg-transparent p-0.5 text-[#8fa2c4] hover:text-white"
+                aria-label="Close context preview"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <pre className="m-0 max-h-[140px] overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-[#b8c7e0]">
+              {previewingContext.text}
+            </pre>
+          </div>
+        )}
+
+        {/* Selected context reference chips bar (Antigravity-style) */}
+        {contextRefs.length > 0 && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {contextRefs.map((refItem, idx) => (
+              <div
+                key={`${refItem.kind}:${refItem.id}:${refItem.filter ?? ""}`}
+                className="inline-flex max-w-[260px] items-center gap-1.5 rounded-full border border-[#344b75] bg-[#101c33] px-2.5 py-1 text-[11.5px] text-[#e3ecff] shadow-sm"
+              >
+                <button
+                  type="button"
+                  onClick={() => void handlePreviewContextChip(refItem)}
+                  className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-none bg-transparent p-0 text-left text-inherit hover:text-white"
+                  title="Click to preview context"
+                >
+                  {renderContextKindIcon(refItem.kind, 12)}
+                  <span className="truncate font-medium">{refItem.label}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setContextRefs((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  className="grid h-4 w-4 shrink-0 cursor-pointer place-items-center rounded-full border-none bg-transparent p-0 text-[#889bbf] hover:bg-white/10 hover:text-white"
+                  aria-label={`Remove ${refItem.label}`}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Pending file attachments bar */}
         {pendingAttachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
@@ -3010,14 +3478,22 @@ export default function Chat({
             className="m-0 max-h-[140px] min-h-10 w-full min-w-0 flex-1 resize-none overflow-y-auto border-none bg-transparent py-2.5 text-left font-inherit text-[14px] leading-5 text-white shadow-none outline-none placeholder:text-white/40 placeholder:opacity-100"
             value={input}
             onChange={(event) => {
-              setInput(event.target.value);
+              const nextVal = event.target.value;
+              setInput(nextVal);
+              savePromptDraft(conversationId, nextVal, draftSourceIdRef.current);
+              const cursorPos = event.target.selectionStart ?? nextVal.length;
+              const trigger = parseContextMentionTrigger(nextVal, cursorPos);
+              setMentionTrigger(trigger);
+              if (!trigger) {
+                setMentionKindOverride(null);
+              }
               if (historyIndex !== null) {
                 setHistoryIndex(null);
               }
             }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder="Message Aera..."
+            placeholder="Message Aera... (type /t- tasks, /n- notes, /f- files, /daily)"
             rows={1}
             disabled={isLoading}
             autoComplete="off"
@@ -3040,34 +3516,6 @@ export default function Chat({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border p-0 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
-                  isDictating
-                    ? "animate-pulse border-[rgba(255,105,120,0.65)] bg-[rgba(229,72,77,0.28)] text-[#ffb0ba]"
-                    : isDictationTranscribing
-                      ? "border-accent/50 bg-accent/20 text-accent"
-                      : "border-white/10 bg-white/[0.05] text-[#b9ceff] hover:bg-white/[0.1]"
-                }`}
-                disabled={!conversationId || isLoading || isDictationTranscribing}
-                title={
-                  isDictating
-                    ? "Stop dictation & keep text in input"
-                    : isDictationTranscribing
-                      ? "Transcribing speech..."
-                      : "Dictate message with microphone"
-                }
-                aria-label={isDictating ? "Stop dictation" : "Dictate message"}
-                onClick={() => void toggleDesktopDictation()}
-              >
-                {isDictationTranscribing ? (
-                  <Loader2 size={15} className="animate-spin" />
-                ) : isDictating ? (
-                  <Square size={12} fill="currentColor" />
-                ) : (
-                  <Mic size={15} />
-                )}
-              </button>
-              <button
-                type="button"
                 className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border border-white/10 bg-white/[0.05] p-0 text-[#b9ceff] hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
                 disabled={!input.trim() || isProposingTask}
                 title="Turn message into a reviewable Task Proposal"
@@ -3087,18 +3535,53 @@ export default function Chat({
               >
                 <CheckSquare size={15} />
               </button>
-              <button
-                type="button"
-                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border-none bg-[#527ff0] p-0 text-white disabled:cursor-not-allowed disabled:opacity-40"
-                onClick={() => void handleSend()}
-                disabled={
-                  !input.trim() &&
-                  !pendingAttachments.some((a) => a.status === "ready")
-                }
-                aria-label="Send message"
-              >
-                <Send size={15} strokeWidth={2} />
-              </button>
+              {isDictating || isDictationTranscribing ? (
+                <button
+                  type="button"
+                  className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border p-0 transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+                    isDictating
+                      ? "animate-pulse border-[rgba(255,105,120,0.65)] bg-[rgba(229,72,77,0.28)] text-[#ffb0ba]"
+                      : "border-accent/50 bg-accent/20 text-accent"
+                  }`}
+                  disabled={!conversationId || isLoading || isDictationTranscribing}
+                  title={
+                    isDictating
+                      ? "Stop recording & keep text in input"
+                      : "Transcribing speech..."
+                  }
+                  aria-label={isDictating ? "Stop recording" : "Transcribing speech"}
+                  onClick={() => void toggleDesktopDictation()}
+                >
+                  {isDictationTranscribing ? (
+                    <Loader2 size={15} className="animate-spin" />
+                  ) : (
+                    <Square size={12} fill="currentColor" />
+                  )}
+                </button>
+              ) : !input.trim() &&
+                !pendingAttachments.some((a) => a.status === "ready") &&
+                contextRefs.length === 0 ? (
+                <button
+                  type="button"
+                  className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border border-white/10 bg-white/[0.05] p-0 text-[#b9ceff] transition-all hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
+                  disabled={!conversationId || isLoading}
+                  title="Record voice message"
+                  aria-label="Record voice message"
+                  onClick={() => void toggleDesktopDictation()}
+                >
+                  <Mic size={15} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border-none bg-[#527ff0] p-0 text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+                  onClick={() => void handleSend()}
+                  aria-label="Send message"
+                  title="Send message"
+                >
+                  <Send size={15} strokeWidth={2} />
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -3144,33 +3627,6 @@ export default function Chat({
               <LayoutTemplate size={12} />
               <span>Template</span>
             </button>
-
-            <span className="mx-1 h-4 w-[1px] bg-white/10" />
-
-            {(
-              [
-                { id: "bold" as InlineFormatKind, label: "B", cls: "font-bold", title: "Bold (⌘B)" },
-                { id: "italic" as InlineFormatKind, label: "I", cls: "italic", title: "Italic (⌘I)" },
-                { id: "underline" as InlineFormatKind, label: "U", cls: "underline", title: "Underline (⌘U)" },
-                { id: "strike" as InlineFormatKind, label: "S", cls: "line-through", title: "Strikethrough (⌘⇧S)" },
-                { id: "code" as InlineFormatKind, label: "</>", cls: "font-mono text-[9.5px]", title: "Inline Code (⌘E)" },
-              ] as const
-            ).map((fmt) => (
-              <button
-                key={fmt.id}
-                type="button"
-                disabled={isLoading}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() =>
-                  applyInlineFormat(textareaRef.current, input, setInput, fmt.id)
-                }
-                className={`grid h-6 min-w-6 cursor-pointer place-items-center rounded-md border border-transparent bg-transparent px-1.5 text-[11px] text-[#8ea0bd] transition-colors hover:border-white/10 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 ${fmt.cls}`}
-                title={fmt.title}
-                aria-label={fmt.title}
-              >
-                {fmt.label}
-              </button>
-            ))}
           </div>
 
           <span className="text-right text-[10px] text-[#71809b] max-[650px]:text-left">

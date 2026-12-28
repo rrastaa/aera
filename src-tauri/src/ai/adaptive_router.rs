@@ -606,6 +606,7 @@ mod tests {
             provider_id: provider_id.to_string(),
             name: name.to_string(),
             description: None,
+            base_url: None,
             enabled: true,
             created_at: "2026-12-06T00:00:00Z".to_string(),
             updated_at: "2026-12-06T00:00:00Z".to_string(),

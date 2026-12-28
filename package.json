@@ -8,7 +8,8 @@
     "dev:app": "bash scripts/dev-macos-app.sh",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "deploy:mac": "tauri build --bundles app && rm -rf /Applications/Aera.app && cp -R src-tauri/target/release/bundle/macos/Aera.app /Applications/Aera.app && touch /Applications/Aera.app"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

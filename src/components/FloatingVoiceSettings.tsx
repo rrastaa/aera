@@ -51,9 +51,10 @@ const providerLabels: Record<AIProvider, string> = {
   gemini: "Google Gemini",
   tokenmurah: "TokenMurah",
   openai: "OpenAI Direct",
+  custom: "Custom (OpenAI-Compatible)",
 };
 
-const orderedProviders: AIProvider[] = ["gemini", "tokenmurah", "openai"];
+const orderedProviders: AIProvider[] = ["gemini", "tokenmurah", "openai", "custom"];
 
 const responseModeOptions: { value: AIResponseMode; label: string }[] = [
   { value: "quick", label: "Quick (Fastest)" },

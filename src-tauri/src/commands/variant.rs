@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use serde::Serialize;
 use tauri::{State, command};
 
-use crate::ai::providers::provider_display_name;
+use crate::ai::gateway::AIGateway;
+use crate::ai::providers::{PROVIDER_CUSTOM, PROVIDER_TOKENMURAH, provider_display_name};
 use crate::ai::routing::RoutingConfig;
 use crate::database::Database;
 use crate::database::repositories::{
@@ -19,6 +22,7 @@ pub struct ProviderVariant {
     pub provider_id: String,
     pub name: String,
     pub description: Option<String>,
+    pub base_url: Option<String>,
     pub enabled: bool,
     pub configured: bool,
     pub verified: bool,
@@ -66,6 +70,7 @@ fn to_frontend_variant(
         provider_id: record.provider_id,
         name: record.name,
         description: record.description,
+        base_url: record.base_url,
         enabled: record.enabled,
         configured,
         verified,
@@ -85,6 +90,28 @@ pub(crate) fn list_variants_with_store(
         .collect())
 }
 
+fn resolve_default_variant_name(database: &Database, provider_id: &str) -> String {
+    let existing = provider_variant::list_by_provider(database, provider_id).unwrap_or_default();
+    let base = "Default";
+    if !existing
+        .iter()
+        .any(|v| v.name.trim().eq_ignore_ascii_case(base))
+    {
+        return base.to_string();
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{base} {index}");
+        if !existing
+            .iter()
+            .any(|v| v.name.trim().eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 pub(crate) fn create_variant_with_store(
     database: &Database,
     store: &dyn CredentialStore,
@@ -94,12 +121,55 @@ pub(crate) fn create_variant_with_store(
     api_key: &str,
     enabled: bool,
 ) -> Result<ProviderVariant, String> {
+    create_variant_with_store_and_base_url(
+        database,
+        store,
+        provider_id,
+        name,
+        description,
+        None,
+        api_key,
+        enabled,
+    )
+}
+
+pub(crate) fn create_variant_with_store_and_base_url(
+    database: &Database,
+    store: &dyn CredentialStore,
+    provider_id: &str,
+    name: &str,
+    description: Option<&str>,
+    base_url: Option<&str>,
+    api_key: &str,
+    enabled: bool,
+) -> Result<ProviderVariant, String> {
     let trimmed_key = api_key.trim();
     if trimmed_key.is_empty() {
         return Err("API key cannot be empty.".to_string());
     }
 
-    let created = provider_variant::create(database, provider_id, name, description, enabled)?;
+    let clean_base_url = provider_variant::normalize_base_url(base_url)?;
+    if provider_id.trim() == PROVIDER_CUSTOM && clean_base_url.is_none() {
+        return Err(
+            "Base URL is required for Custom (OpenAI-Compatible) provider (e.g. https://api.example.com/v1)."
+                .to_string(),
+        );
+    }
+
+    let resolved_name = if name.trim().is_empty() {
+        resolve_default_variant_name(database, provider_id)
+    } else {
+        name.trim().to_string()
+    };
+
+    let created = provider_variant::create_with_base_url(
+        database,
+        provider_id,
+        &resolved_name,
+        description,
+        clean_base_url.as_deref(),
+        enabled,
+    )?;
     if let Err(err) = store.save_variant(&created.id, trimmed_key) {
         let _ = provider_variant::delete_in_transaction(database, &created.id, None);
         return Err(err);
@@ -124,7 +194,44 @@ pub(crate) fn update_variant_with_store(
     description: Option<&str>,
     api_key: Option<&str>,
 ) -> Result<ProviderVariant, String> {
-    let updated = provider_variant::update(database, variant_id, name, description)?;
+    let existing = provider_variant::get(database, variant_id)?;
+    update_variant_with_store_and_base_url(
+        database,
+        store,
+        variant_id,
+        name,
+        description,
+        existing.and_then(|v| v.base_url).as_deref(),
+        api_key,
+    )
+}
+
+pub(crate) fn update_variant_with_store_and_base_url(
+    database: &Database,
+    store: &dyn CredentialStore,
+    variant_id: &str,
+    name: &str,
+    description: Option<&str>,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<ProviderVariant, String> {
+    let existing = provider_variant::get(database, variant_id)?
+        .ok_or_else(|| format!("Provider variant '{}' was not found.", variant_id))?;
+    let clean_base_url = provider_variant::normalize_base_url(base_url)?;
+    if existing.provider_id == PROVIDER_CUSTOM && clean_base_url.is_none() {
+        return Err(
+            "Base URL is required for Custom (OpenAI-Compatible) provider (e.g. https://api.example.com/v1)."
+                .to_string(),
+        );
+    }
+
+    let updated = provider_variant::update_with_base_url(
+        database,
+        variant_id,
+        name,
+        description,
+        clean_base_url.as_deref(),
+    )?;
 
     if let Some(raw_key) = api_key {
         let trimmed = raw_key.trim();
@@ -227,24 +334,46 @@ pub fn list_provider_variants(state: State<'_, AppState>) -> Result<Vec<Provider
 }
 
 #[command]
-pub fn create_provider_variant(
+pub async fn create_provider_variant(
     provider_id: String,
     name: String,
     description: Option<String>,
+    base_url: Option<String>,
     api_key: String,
     enabled: Option<bool>,
     state: State<'_, AppState>,
+    gateway: State<'_, Arc<AIGateway>>,
 ) -> Result<ProviderVariant, String> {
+    let is_enabled = enabled.unwrap_or(true);
     let store = EncryptedVaultStore::new(&state.app_data_dir);
-    create_variant_with_store(
+    let created = create_variant_with_store_and_base_url(
         &state.database,
         &store,
         &provider_id,
         &name,
         description.as_deref(),
+        base_url.as_deref(),
         &api_key,
-        enabled.unwrap_or(true),
-    )
+        is_enabled,
+    )?;
+
+    if is_enabled
+        && (created.provider_id == PROVIDER_TOKENMURAH || created.provider_id == PROVIDER_CUSTOM)
+    {
+        if let Ok(Some(record)) = provider_variant::get(&state.database, &created.id) {
+            let _ = crate::commands::ai::list_models_for_variant_with_store(
+                &state.database,
+                gateway.as_ref(),
+                &store,
+                &created.provider_id,
+                &record,
+                true,
+            )
+            .await;
+        }
+    }
+
+    Ok(created)
 }
 
 #[command]
@@ -252,16 +381,18 @@ pub fn update_provider_variant(
     variant_id: String,
     name: String,
     description: Option<String>,
+    base_url: Option<String>,
     api_key: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ProviderVariant, String> {
     let store = EncryptedVaultStore::new(&state.app_data_dir);
-    update_variant_with_store(
+    update_variant_with_store_and_base_url(
         &state.database,
         &store,
         &variant_id,
         &name,
         description.as_deref(),
+        base_url.as_deref(),
         api_key.as_deref(),
     )
 }

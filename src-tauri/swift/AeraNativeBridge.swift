@@ -731,6 +731,16 @@ private final class AeraFloatingPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         AeraFloatingPanelController.shared.handleEscapePressed()
     }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "m" {
+            // Forward Cmd+M to WKWebView so Floating Bar toggles Mini Widget instead of macOS minimizing the main window
+            _ = self.contentView?.performKeyEquivalent(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @unchecked Sendable {

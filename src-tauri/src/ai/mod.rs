@@ -1,5 +1,6 @@
 pub mod adaptive_router;
 pub mod catalog;
+pub mod context_mentions;
 pub mod error;
 pub mod gateway;
 pub mod identity;

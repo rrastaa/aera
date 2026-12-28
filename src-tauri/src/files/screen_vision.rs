@@ -77,16 +77,11 @@ pub fn capture_screen_raw(
 
     #[cfg(target_os = "macos")]
     {
-        if !macos_bridge::screen_capture_permission_status() {
-            let granted = macos_bridge::request_screen_capture_permission();
-            if !granted {
-                return Ok(RawScreenCapture::PermissionDenied(
-                    "Izin macOS Screen Recording belum aktif. Aktifkan AERA di System Settings → Privacy & Security → Screen Recording, lalu coba lagi."
-                        .to_string(),
-                ));
-            }
-        }
-
+        // Note: Do NOT gate `/usr/sbin/screencapture` behind `CGPreflightScreenCaptureAccess()` /
+        // `CGRequestScreenCaptureAccess()`. On macOS, `CGPreflightScreenCaptureAccess()` caches
+        // `false` for the lifetime of a process (and resets on every `tauri dev` recompile),
+        // causing endless permission prompts even when Screen Recording is already granted.
+        // Calling `/usr/sbin/screencapture` directly works seamlessly as soon as permission is active.
         let tmp_dir = app_data_dir
             .join("tmp")
             .join(format!("screen-vision-{}", Uuid::new_v4()));
@@ -107,15 +102,23 @@ pub fn capture_screen_raw(
         }
         cmd.arg(&raw_png);
 
-        let status = cmd
-            .status()
+        let output = cmd
+            .output()
             .map_err(|e| format!("Failed to launch macOS screencapture: {e}"))?;
 
         if !raw_png.exists() {
             let _ = fs::remove_dir_all(&tmp_dir);
-            if !status.success() && !macos_bridge::screen_capture_permission_status() {
+            let stderr_lower = String::from_utf8_lossy(&output.stderr).to_lowercase();
+            let looks_denied = !output.status.success()
+                && (stderr_lower.contains("could not create image")
+                    || stderr_lower.contains("permission")
+                    || stderr_lower.contains("denied")
+                    || (mode == ScreenCaptureMode::FullScreen
+                        && !macos_bridge::screen_capture_permission_status()));
+            if looks_denied {
                 return Ok(RawScreenCapture::PermissionDenied(
-                    "Izin macOS Screen Recording diperlukan untuk menangkap layar.".to_string(),
+                    "Izin macOS Screen Recording diperlukan. Aktifkan AERA (atau Terminal saat mode dev) di System Settings → Privacy & Security → Screen Recording, lalu restart aplikasi."
+                        .to_string(),
                 ));
             }
             return Ok(RawScreenCapture::Cancelled);

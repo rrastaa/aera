@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, ExternalLink, FileText, Loader2, X } from "lucide-react";
+import { Code2, Download, ExternalLink, Eye, FileText, Loader2, X } from "lucide-react";
 import {
   exportStoredFile,
   formatFileSize,
@@ -18,6 +18,7 @@ export default function FilePreviewModal({ fileId, onClose }: FilePreviewModalPr
   const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [htmlViewMode, setHtmlViewMode] = useState<"preview" | "source">("preview");
 
   useEffect(() => {
     if (!fileId) {
@@ -144,6 +145,53 @@ export default function FilePreviewModal({ fileId, onClose }: FilePreviewModalPr
                 alt={preview.file.display_name}
                 className="max-h-[62vh] max-w-full rounded-xl border border-border object-contain"
               />
+            </div>
+          ) : preview?.preview_kind === "html" && preview.text_preview ? (
+            <div className="flex h-full flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg border border-border bg-[#0a111f] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setHtmlViewMode("preview")}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      htmlViewMode === "preview"
+                        ? "bg-[rgba(110,151,255,0.2)] text-[#dbe6ff]"
+                        : "text-text-muted hover:text-text"
+                    }`}
+                  >
+                    <Eye size={12} />
+                    Live Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHtmlViewMode("source")}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      htmlViewMode === "source"
+                        ? "bg-[rgba(110,151,255,0.2)] text-[#dbe6ff]"
+                        : "text-text-muted hover:text-text"
+                    }`}
+                  >
+                    <Code2 size={12} />
+                    Source Code
+                  </button>
+                </div>
+                <span className="text-[11px] text-text-muted">
+                  Sandboxed preview (scripts allowed, no host access)
+                </span>
+              </div>
+
+              {htmlViewMode === "preview" ? (
+                <iframe
+                  title={preview.file.display_name}
+                  sandbox="allow-scripts"
+                  srcDoc={preview.text_preview}
+                  className="h-[60vh] w-full rounded-xl border border-border bg-white"
+                />
+              ) : (
+                <pre className="m-0 max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-[#0a111f] p-4 font-mono text-[12px] leading-[1.6] text-[#d9e4f5] select-text">
+                  {preview.text_preview}
+                </pre>
+              )}
             </div>
           ) : preview?.text_preview ? (
             <pre className="m-0 whitespace-pre-wrap break-words rounded-xl border border-border bg-[#0a111f] p-4 font-mono text-[12px] leading-[1.6] text-[#d9e4f5] select-text">

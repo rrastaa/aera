@@ -11,7 +11,8 @@ use crate::database::repositories::files::{
 use crate::files::{
     adapters,
     generator::{
-        self, DocumentGenerationSpec, PresentationGenerationSpec, SpreadsheetGenerationSpec,
+        self, DocumentGenerationSpec, HtmlGenerationSpec, PresentationGenerationSpec,
+        SpreadsheetGenerationSpec,
     },
     security::wrap_untrusted_file_content,
     storage,
@@ -173,7 +174,7 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "create_document",
-            description: "Generate a downloadable DOCX, PDF, Markdown (.md), or TXT document from AI-planned structured sections, paragraphs, bullets, and tables.",
+            description: "Generate a downloadable DOCX, PDF, Markdown (.md), TXT, or HTML (.html) document from AI-planned structured sections, paragraphs, bullets, and tables.",
             risk_level: ToolRiskLevel::LowRiskMutation,
             parameters_schema: json!({
                 "type": "object",
@@ -182,7 +183,7 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
                     "title": { "type": "string" },
                     "subtitle": { "type": "string" },
                     "filename": { "type": "string" },
-                    "format": { "type": "string", "enum": ["docx", "pdf", "md", "txt"] },
+                    "format": { "type": "string", "enum": ["docx", "pdf", "md", "txt", "html"] },
                     "content": { "type": "string" },
                     "sections": {
                         "type": "array",
@@ -345,6 +346,20 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
                     "filename": { "type": "string" },
                     "asset_file_ids": { "type": "array", "items": { "type": "string" } },
                     "python_code": { "type": "string", "description": "Complete `reportlab` script writing to `OUTPUT_PATH`." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "create_html",
+            description: "Generate a downloadable, self-contained HTML (.html) web page, interactive report, or dashboard from custom HTML/CSS/JS code.",
+            risk_level: ToolRiskLevel::LowRiskMutation,
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["title", "html_content"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "html_content": { "type": "string", "description": "Complete HTML5 document string (<!DOCTYPE html>...)." }
                 }
             }),
         },
@@ -1038,6 +1053,45 @@ pub fn execute_file_tool(
                 Err(e) => (err_result(name, ToolRiskLevel::LowRiskMutation, &e), None),
             }
         }
+        "create_html" => {
+            let spec: HtmlGenerationSpec = match serde_json::from_value(call.arguments.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (
+                        err_result(
+                            name,
+                            ToolRiskLevel::LowRiskMutation,
+                            &format!("Invalid HTML specification: {e}"),
+                        ),
+                        None,
+                    );
+                }
+            };
+            match generator::generate_html_file(
+                db,
+                app_data_dir,
+                &spec,
+                ctx.conversation_id.as_deref(),
+                ctx.message_id.as_deref(),
+                ctx.model_used.as_deref(),
+                ctx.provider_used.as_deref(),
+            ) {
+                Ok(outcome) => (
+                    ok_result(
+                        name,
+                        ToolRiskLevel::LowRiskMutation,
+                        format!(
+                            "Generated '{}' ({})",
+                            outcome.file.display_name, outcome.validation_summary
+                        ),
+                        serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                        vec!["files".to_string()],
+                    ),
+                    Some(outcome.file),
+                ),
+                Err(e) => (err_result(name, ToolRiskLevel::LowRiskMutation, &e), None),
+            }
+        }
         "create_spreadsheet" => {
             let spec: SpreadsheetGenerationSpec =
                 match serde_json::from_value(call.arguments.clone()) {
@@ -1364,7 +1418,8 @@ pub fn build_file_workspace_system_prompt(
          - compare_documents: {{\"file_id_a\": \"...\", \"file_id_b\": \"...\"}}\n\
          - inspect_spreadsheet: {{\"file_id\": \"...\", \"sample_rows\": 15}}\n\
          - analyze_spreadsheet: {{\"file_id\": \"...\", \"sheet_name\": \"Sheet1\", \"row_offset\": 0, \"row_limit\": 60}}\n\
-         - create_document: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"report.docx\", \"format\": \"docx|pdf|md|txt\", \"sections\": [{{\"heading\": \"...\", \"level\": 2, \"paragraphs\": [\"...\"], \"bullets\": [\"...\"], \"table\": {{\"headers\": [...], \"rows\": [[...]]}}}}]}}\n\
+         - create_document: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"report.docx\", \"format\": \"docx|pdf|md|txt|html\", \"sections\": [{{\"heading\": \"...\", \"level\": 2, \"paragraphs\": [\"...\"], \"bullets\": [\"...\"], \"table\": {{\"headers\": [...], \"rows\": [[...]]}}}}]}}\n\
+         - create_html: {{\"title\": \"...\", \"filename\": \"page.html\", \"html_content\": \"<!DOCTYPE html>...\"}} (OR omit `html_content` in the JSON and put raw HTML right after `<aera_tool_call>` inside `<aera_html_code>...</aera_html_code>` to avoid JSON escaping!)\n\
          - export_pdf: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"summary.pdf\", \"sections\": [...]}}\n\
          - create_spreadsheet: {{\"title\": \"...\", \"filename\": \"data.xlsx\", \"format\": \"xlsx|csv\", \"sheets\": [{{\"name\": \"Summary\", \"headers\": [...], \"rows\": [[...]]}}]}}\n\
          - create_presentation: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"deck.pptx\", \"theme\": \"white|dark|minimal|corporate|warm\", \"background_color\": \"#FFFFFF\", \"title_color\": \"#0F172A\", \"text_color\": \"#334155\", \"accent_color\": \"#2563EB\", \"font_family\": \"Calibri\", \"template_file_id\": \"optional-uploaded-pptx-id\", \"background_image_file_id\": \"optional-bg-image-id\", \"slides\": [{{\"title\": \"...\", \"subtitle\": \"...\", \"layout\": \"cover|title_and_bullets|two_column|section_header|image_right|image_left|full_image\", \"source_template_slide\": 1, \"slot_texts\": [\"optional explicit text per template slot\"], \"bullets\": [\"...\"], \"second_column_bullets\": [\"...\"], \"image_file_id\": \"optional-image-id\", \"image_caption\": \"...\", \"table\": {{\"headers\": [...], \"rows\": [[...]]}}, \"notes\": \"...\"}}]}}\n\
@@ -1481,46 +1536,63 @@ pub fn extract_tool_calls_with_diagnostics(
 ) -> (String, Vec<ToolCallRequest>, Vec<String>) {
     const OPEN: &str = "<aera_tool_call>";
     const CLOSE: &str = "</aera_tool_call>";
+    const ERA_OPEN: &str = "<era_tool_call>";
+    const ERA_CLOSE: &str = "</era_tool_call>";
     const PY_OPEN: &str = "<aera_python_code>";
     const PY_CLOSE: &str = "</aera_python_code>";
+    const HTML_OPEN: &str = "<aera_html_code>";
+    const HTML_CLOSE: &str = "</aera_html_code>";
 
     let mut visible = String::new();
     let mut calls: Vec<ToolCallRequest> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
     let mut python_blocks: Vec<String> = Vec::new();
+    let mut html_blocks: Vec<String> = Vec::new();
     let mut cursor = 0usize;
 
     while cursor < raw.len() {
         let slice = &raw[cursor..];
-        let next_tool = slice.find(OPEN);
-        let next_py = slice.find(PY_OPEN);
+        let next_tool = slice.find(OPEN).map(|i| (i, 0usize));
+        let next_era = slice.find(ERA_OPEN).map(|i| (i, 3usize));
+        let next_py = slice.find(PY_OPEN).map(|i| (i, 1usize));
+        let next_html = slice.find(HTML_OPEN).map(|i| (i, 2usize));
+        let earliest = [next_tool, next_era, next_py, next_html]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(idx, _)| *idx);
 
-        match (next_tool, next_py) {
-            (Some(ti), py_opt) if py_opt.map_or(true, |pi| ti < pi) => {
+        match earliest {
+            Some((ti, kind @ (0 | 3))) => {
+                let (open_tag, close_tag) = if kind == 0 {
+                    (OPEN, CLOSE)
+                } else {
+                    (ERA_OPEN, ERA_CLOSE)
+                };
                 let abs_open = cursor + ti;
                 visible.push_str(&raw[cursor..abs_open]);
-                let json_start = abs_open + OPEN.len();
-                if let Some(close_rel) = raw[json_start..].find(CLOSE) {
+                let json_start = abs_open + open_tag.len();
+                if let Some(close_rel) = raw[json_start..].find(close_tag) {
                     let json_str = raw[json_start..json_start + close_rel].trim();
-                    match parse_tool_call_json_tolerant(json_str) {
-                        Ok(parsed) => calls.extend(parsed),
-                        Err(err) => {
-                            diagnostics.push(format!(
-                                "Malformed JSON inside <aera_tool_call>: {err}"
-                            ));
+                    if !json_str.is_empty() {
+                        match parse_tool_call_json_tolerant(json_str) {
+                            Ok(parsed) => calls.extend(parsed),
+                            Err(err) => {
+                                diagnostics.push(format!(
+                                    "Malformed JSON inside {open_tag}: {err}"
+                                ));
+                            }
                         }
                     }
-                    cursor = json_start + close_rel + CLOSE.len();
+                    cursor = json_start + close_rel + close_tag.len();
                 } else {
-                    diagnostics.push(
-                        "Truncated <aera_tool_call> tag (missing closing </aera_tool_call>)."
-                            .to_string(),
-                    );
+                    diagnostics.push(format!(
+                        "Truncated {open_tag} tag (missing closing {close_tag})."
+                    ));
                     cursor = raw.len();
                     break;
                 }
             }
-            (_, Some(pi)) => {
+            Some((pi, 1)) => {
                 let abs_open = cursor + pi;
                 visible.push_str(&raw[cursor..abs_open]);
                 let code_start = abs_open + PY_OPEN.len();
@@ -1537,15 +1609,40 @@ pub fn extract_tool_calls_with_diagnostics(
                     break;
                 }
             }
-            (None, None) => {
+            Some((hi, 2)) => {
+                let abs_open = cursor + hi;
+                visible.push_str(&raw[cursor..abs_open]);
+                let html_start = abs_open + HTML_OPEN.len();
+                if let Some(close_rel) = raw[html_start..].find(HTML_CLOSE) {
+                    let html_str = raw[html_start..html_start + close_rel].trim().to_string();
+                    html_blocks.push(html_str);
+                    cursor = html_start + close_rel + HTML_CLOSE.len();
+                } else {
+                    diagnostics.push(
+                        "Truncated <aera_html_code> block (missing closing </aera_html_code>)."
+                            .to_string(),
+                    );
+                    cursor = raw.len();
+                    break;
+                }
+            }
+            _ => {
                 visible.push_str(&raw[cursor..]);
                 break;
             }
-            _ => break,
         }
     }
 
-    // Fallback: some fast/lite models (e.g. Flash in Quick mode) forget `<aera_tool_call>` tags
+    // Fallback 1: DeepSeek DSML tool-call blocks (`<｜DSML｜function_calls>` / `<｜｜DSML｜｜ calls>`)
+    if calls.is_empty() {
+        let (dsml_visible, dsml_calls) = extract_dsml_tool_calls(&visible);
+        if !dsml_calls.is_empty() || dsml_visible.len() != visible.len() {
+            visible = dsml_visible;
+            calls = dsml_calls;
+        }
+    }
+
+    // Fallback 2: some fast/lite models (e.g. Flash in Quick mode) forget `<aera_tool_call>` tags
     // and emit a fenced ```json block, standalone JSON, or inline `{"tool_name":...}` after prose.
     if calls.is_empty() {
         let (fallback_visible, fallback_calls) = extract_unwrapped_json_tool_calls(&visible);
@@ -1573,6 +1670,28 @@ pub fn extract_tool_calls_with_diagnostics(
                     if let Some(code) = py_iter.next() {
                         if let Some(obj) = call.arguments.as_object_mut() {
                             obj.insert("python_code".to_string(), Value::String(code));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Attach extracted `<aera_html_code>` blocks to `create_html` calls that omitted inline `html_content`
+    if !html_blocks.is_empty() {
+        let mut html_iter = html_blocks.into_iter();
+        for call in &mut calls {
+            if call.tool_name == "create_html" {
+                let needs_html = call
+                    .arguments
+                    .get("html_content")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if needs_html {
+                    if let Some(code) = html_iter.next() {
+                        if let Some(obj) = call.arguments.as_object_mut() {
+                            obj.insert("html_content".to_string(), Value::String(code));
                         }
                     }
                 }
@@ -1796,6 +1915,201 @@ fn extract_unwrapped_json_tool_calls(text: &str) -> (String, Vec<ToolCallRequest
     (text.to_string(), Vec::new())
 }
 
+fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr_name}={quote}");
+        if let Some(start) = tag_header.find(&needle) {
+            let val_start = start + needle.len();
+            if let Some(end_rel) = tag_header[val_start..].find(quote) {
+                return Some(tag_header[val_start..val_start + end_rel].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_dsml_invoke_block(block: &str) -> Vec<ToolCallRequest> {
+    let mut parsed_calls = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel_inv) = block[pos..].find("invoke") {
+        let inv_kw = pos + rel_inv;
+        let Some(tag_open) = block[..inv_kw].rfind('<') else {
+            pos = inv_kw + 6;
+            continue;
+        };
+        let prefix = &block[tag_open + 1..inv_kw];
+        if !prefix.contains("DSML") {
+            pos = inv_kw + 6;
+            continue;
+        }
+        let Some(header_end_rel) = block[inv_kw..].find('>') else {
+            break;
+        };
+        let header_end = inv_kw + header_end_rel;
+        let header = &block[tag_open..=header_end];
+        let Some(tool_name) = extract_xml_attr(header, "name").filter(|s| !s.is_empty()) else {
+            pos = header_end + 1;
+            continue;
+        };
+
+        // Find matching closing `</...invoke>`
+        let body_start = header_end + 1;
+        let mut body_end = block.len();
+        let mut next_pos = block.len();
+        let mut scan = body_start;
+        while let Some(close_rel) = block[scan..].find("</") {
+            let close_start = scan + close_rel;
+            if let Some(close_gt_rel) = block[close_start..].find('>') {
+                let close_tag = &block[close_start..=close_start + close_gt_rel];
+                if close_tag.contains("DSML") && close_tag.contains("invoke") {
+                    body_end = close_start;
+                    next_pos = close_start + close_gt_rel + 1;
+                    break;
+                }
+                scan = close_start + close_gt_rel + 1;
+            } else {
+                break;
+            }
+        }
+
+        let invoke_body = &block[body_start..body_end];
+        let mut params_map = serde_json::Map::new();
+        let mut p_scan = 0usize;
+
+        while let Some(p_rel) = invoke_body[p_scan..].find("parameter") {
+            let p_kw = p_scan + p_rel;
+            let Some(p_open) = invoke_body[..p_kw].rfind('<') else {
+                p_scan = p_kw + 9;
+                continue;
+            };
+            if !invoke_body[p_open..p_kw].contains("DSML") {
+                p_scan = p_kw + 9;
+                continue;
+            }
+            let Some(p_hdr_end_rel) = invoke_body[p_kw..].find('>') else {
+                break;
+            };
+            let p_hdr_end = p_kw + p_hdr_end_rel;
+            let p_hdr = &invoke_body[p_open..=p_hdr_end];
+            let p_name = extract_xml_attr(p_hdr, "name");
+            let is_string_false = extract_xml_attr(p_hdr, "string").as_deref() == Some("false");
+
+            let p_val_start = p_hdr_end + 1;
+            let mut p_val_end = invoke_body.len();
+            let mut p_next = invoke_body.len();
+            let mut c_scan = p_val_start;
+            while let Some(c_rel) = invoke_body[c_scan..].find("</") {
+                let c_start = c_scan + c_rel;
+                if let Some(c_gt_rel) = invoke_body[c_start..].find('>') {
+                    let c_tag = &invoke_body[c_start..=c_start + c_gt_rel];
+                    if c_tag.contains("DSML") && c_tag.contains("parameter") {
+                        p_val_end = c_start;
+                        p_next = c_start + c_gt_rel + 1;
+                        break;
+                    }
+                    c_scan = c_start + c_gt_rel + 1;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(key) = p_name.filter(|s| !s.is_empty()) {
+                let raw_val = invoke_body[p_val_start..p_val_end].trim();
+                let val = if is_string_false || raw_val.starts_with('{') || raw_val.starts_with('[')
+                {
+                    serde_json::from_str::<Value>(raw_val)
+                        .unwrap_or_else(|_| Value::String(raw_val.to_string()))
+                } else {
+                    Value::String(raw_val.to_string())
+                };
+                params_map.insert(key, val);
+            }
+            p_scan = p_next;
+        }
+
+        let arguments = if let Some(Value::Object(inner)) = params_map.remove("arguments") {
+            Value::Object(inner)
+        } else {
+            Value::Object(params_map)
+        };
+
+        parsed_calls.push(ToolCallRequest {
+            tool_name,
+            arguments,
+        });
+        pos = next_pos;
+    }
+
+    parsed_calls
+}
+
+/// Extracts DeepSeek DSML tool-call blocks (`<｜DSML｜function_calls>`, `<｜｜DSML｜｜ calls>`, etc.)
+/// and strips them from the visible assistant text.
+fn extract_dsml_tool_calls(text: &str) -> (String, Vec<ToolCallRequest>) {
+    const MARKERS: [&str; 6] = [
+        "<｜DSML｜function_calls>",
+        "<｜｜DSML｜｜ calls>",
+        "<｜DSML｜calls>",
+        "<|DSML|function_calls>",
+        "<|DSML|calls>",
+        "<｜DSML｜invoke",
+    ];
+
+    if !text.contains("DSML") {
+        return (text.to_string(), Vec::new());
+    }
+
+    let mut visible = String::new();
+    let mut calls = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < text.len() {
+        let slice = &text[cursor..];
+        let earliest = MARKERS
+            .iter()
+            .filter_map(|m| slice.find(m).map(|idx| (idx, *m)))
+            .chain(slice.find("<｜｜DSML｜｜ invoke").map(|i| (i, "<｜｜DSML｜｜ invoke")))
+            .chain(slice.find("<|DSML|invoke").map(|i| (i, "<|DSML|invoke")))
+            .min_by_key(|(idx, _)| *idx);
+
+        let Some((rel_idx, marker)) = earliest else {
+            visible.push_str(slice);
+            break;
+        };
+
+        let abs_start = cursor + rel_idx;
+        visible.push_str(&text[cursor..abs_start]);
+
+        let close_candidates: &[&str] = if marker.contains("function_calls") {
+            &["</｜DSML｜function_calls>", "</|DSML|function_calls>"]
+        } else if marker.contains("calls") {
+            &["</｜｜DSML｜｜ calls>", "</｜DSML｜calls>", "</|DSML|calls>"]
+        } else {
+            &["</｜DSML｜invoke>", "</｜｜DSML｜｜ invoke>", "</|DSML|invoke>"]
+        };
+
+        let after_start = abs_start + marker.len();
+        let close_match = close_candidates
+            .iter()
+            .filter_map(|c| text[after_start..].find(c).map(|idx| (idx, *c)))
+            .min_by_key(|(idx, _)| *idx);
+
+        if let Some((close_rel, close_tag)) = close_match {
+            let block_end = after_start + close_rel + close_tag.len();
+            let block = &text[abs_start..block_end];
+            calls.extend(parse_dsml_invoke_block(block));
+            cursor = block_end;
+        } else {
+            // Unclosed DSML block (e.g. truncated stream): strip from visible text
+            cursor = text.len();
+            break;
+        }
+    }
+
+    (visible, calls)
+}
+
 fn strip_empty_code_fences(text: &str) -> String {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -1837,9 +2151,17 @@ impl Default for ToolCallStreamFilter {
 }
 
 impl ToolCallStreamFilter {
-    const TAG_PAIRS: [(&'static str, &'static str); 2] = [
+    const TAG_PAIRS: [(&'static str, &'static str); 10] = [
         ("<aera_tool_call>", "</aera_tool_call>"),
+        ("<era_tool_call>", "</era_tool_call>"),
         ("<aera_python_code>", "</aera_python_code>"),
+        ("<aera_html_code>", "</aera_html_code>"),
+        ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
+        ("<｜｜DSML｜｜ calls>", "</｜｜DSML｜｜ calls>"),
+        ("<｜DSML｜calls>", "</｜DSML｜calls>"),
+        ("<|DSML|function_calls>", "</|DSML|function_calls>"),
+        ("<|DSML|calls>", "</|DSML|calls>"),
+        ("<｜DSML｜invoke", "</｜DSML｜invoke>"),
     ];
 
     pub fn new() -> Self {
@@ -2011,5 +2333,43 @@ mod stream_filter_tests {
         assert_eq!(calls_i.len(), 1);
         assert_eq!(calls_i[0].tool_name, "inspect_report_template");
         assert_eq!(clean_i, "Siap Rasta, aku cek struktur template dulu.");
+    }
+
+    #[test]
+    fn extracts_and_hides_deepseek_dsml_tool_calls() {
+        let dsml_raw = r#"Sebentar ya, aku carikan dulu. <｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="web_search"> <｜｜DSML｜｜ parameter name="arguments" string="false">{"query": "DeepSeek model kelebihan keunggulan 2026 open source MoE murah", "max_results": 5}</｜｜DSML｜｜ parameter> </｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>"#;
+        let (clean, calls, diags) = extract_tool_calls_with_diagnostics(dsml_raw);
+        assert!(diags.is_empty());
+        assert_eq!(clean, "Sebentar ya, aku carikan dulu.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool_name, "web_search");
+        assert_eq!(
+            calls[0].arguments.get("query").and_then(Value::as_str),
+            Some("DeepSeek model kelebihan keunggulan 2026 open source MoE murah")
+        );
+        assert_eq!(
+            calls[0].arguments.get("max_results").and_then(Value::as_i64),
+            Some(5)
+        );
+
+        // Also test standard `<｜DSML｜function_calls>` with direct parameters
+        let dsml_std = r#"<｜DSML｜function_calls><｜DSML｜invoke name="web_search"><｜DSML｜parameter name="query" string="true">rust tauri</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>"#;
+        let (clean_std, calls_std, _) = extract_tool_calls_with_diagnostics(dsml_std);
+        assert_eq!(clean_std, "");
+        assert_eq!(calls_std.len(), 1);
+        assert_eq!(calls_std[0].tool_name, "web_search");
+        assert_eq!(
+            calls_std[0].arguments.get("query").and_then(Value::as_str),
+            Some("rust tauri")
+        );
+
+        // Stream filter suppresses DSML blocks cleanly across chunks
+        let mut filter = ToolCallStreamFilter::new();
+        let mut streamed = String::new();
+        for chunk in dsml_raw.as_bytes().chunks(7) {
+            streamed.push_str(&filter.push(&String::from_utf8_lossy(chunk)));
+        }
+        streamed.push_str(&filter.finish());
+        assert_eq!(streamed.trim(), "Sebentar ya, aku carikan dulu.");
     }
 }

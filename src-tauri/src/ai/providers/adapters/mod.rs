@@ -37,6 +37,7 @@ impl ProviderConfig {
 /// Membuat HTTP client bersama dengan timeout koneksi yang aman untuk seluruh provider.
 pub fn build_shared_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .user_agent("Aera/0.1.0")
         .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
         .pool_max_idle_per_host(6)
         .build()

@@ -139,10 +139,21 @@ export default function SidebarWindow() {
       await emit("aera:request-active-page");
     }
 
+    const onStorage = (e: StorageEvent) => {
+      if (e.key && e.key.includes("appearance")) {
+        applyAppearanceToDocument(loadAppearancePreferences(), {
+          applyNativeZoom: false,
+          broadcast: false,
+        });
+      }
+    };
+    window.addEventListener("storage", onStorage);
+
     void setupListeners();
 
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("storage", onStorage);
       if (unlistenPage) unlistenPage();
       if (unlistenCursor) unlistenCursor();
       if (unlistenFullscreen) unlistenFullscreen();

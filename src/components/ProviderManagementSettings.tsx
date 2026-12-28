@@ -18,6 +18,7 @@ import {
   createProviderVariant,
   deleteProviderVariant,
   deleteProviderVariantCredential,
+  detectProviderFromApiKey,
   getCredentialStorageSecurityInfo,
   inspectProviderVariantImpact,
   listProviderVariants,
@@ -49,6 +50,12 @@ const parentProviders: {
     name: "Google Gemini",
     description: "Official Google Gemini v1beta API",
   },
+  {
+    id: "custom",
+    name: "Custom (OpenAI-Compatible)",
+    description:
+      "Any OpenAI-compatible endpoint (aivokey, OpenRouter, Groq, Ollama, etc.)",
+  },
 ];
 
 export default function ProviderManagementSettings() {
@@ -61,8 +68,11 @@ export default function ProviderManagementSettings() {
   // Add variant form state
   const [addOpen, setAddOpen] = useState(false);
   const [newProviderId, setNewProviderId] = useState<AIProvider>("tokenmurah");
+  const [providerManuallySelected, setProviderManuallySelected] = useState(false);
+  const [autoDetectedProvider, setAutoDetectedProvider] = useState<AIProvider | null>(null);
   const [newName, setNewName] = useState("");
   const [newDescription, setNewDescription] = useState("");
+  const [newBaseUrl, setNewBaseUrl] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
   const [creating, setCreating] = useState(false);
 
@@ -70,6 +80,7 @@ export default function ProviderManagementSettings() {
   const [editingVariantId, setEditingVariantId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editDescription, setEditDescription] = useState("");
+  const [editBaseUrl, setEditBaseUrl] = useState("");
   const [editApiKey, setEditApiKey] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -107,24 +118,40 @@ export default function ProviderManagementSettings() {
     window.dispatchEvent(new CustomEvent("aera:credentials-updated"));
   }
 
-  function openAddModal(providerId: AIProvider) {
+  function openAddModal(providerId: AIProvider, manual = true) {
     setNewProviderId(providerId);
+    setProviderManuallySelected(manual);
+    setAutoDetectedProvider(null);
     setNewName("");
     setNewDescription("");
+    setNewBaseUrl("");
     setNewApiKey("");
     setAddOpen(true);
+  }
+
+  function handleNewApiKeyChange(value: string) {
+    setNewApiKey(value);
+    const detected = detectProviderFromApiKey(value);
+    setAutoDetectedProvider(detected);
+    if (detected && !providerManuallySelected) {
+      setNewProviderId(detected);
+    }
   }
 
   async function handleCreateVariant() {
     const trimmedName = newName.trim();
     const trimmedKey = newApiKey.trim();
 
-    if (!trimmedName) {
-      emitToast("Please enter a variant name.", "error");
-      return;
-    }
     if (!trimmedKey) {
       emitToast("Please enter an API key.", "error");
+      return;
+    }
+    const trimmedBaseUrl = newBaseUrl.trim();
+    if (newProviderId === "custom" && !trimmedBaseUrl) {
+      emitToast(
+        "Please enter a Base URL (e.g. https://api.aivokey.com/v1).",
+        "error",
+      );
       return;
     }
 
@@ -134,6 +161,7 @@ export default function ProviderManagementSettings() {
         providerId: newProviderId,
         name: trimmedName,
         description: newDescription.trim() || null,
+        baseUrl: trimmedBaseUrl || null,
         apiKey: trimmedKey,
         enabled: true,
       });
@@ -142,6 +170,7 @@ export default function ProviderManagementSettings() {
       setNewApiKey("");
       setNewName("");
       setNewDescription("");
+      setNewBaseUrl("");
       setAddOpen(false);
 
       await loadAll();
@@ -158,6 +187,7 @@ export default function ProviderManagementSettings() {
     setEditingVariantId(variant.id);
     setEditName(variant.name);
     setEditDescription(variant.description ?? "");
+    setEditBaseUrl(variant.base_url ?? "");
     // Jangan pernah mengisi input API key dengan kunci lama
     setEditApiKey("");
   }
@@ -168,6 +198,11 @@ export default function ProviderManagementSettings() {
       emitToast("Variant name cannot be empty.", "error");
       return;
     }
+    const trimmedBaseUrl = editBaseUrl.trim();
+    if (variant.provider_id === "custom" && !trimmedBaseUrl) {
+      emitToast("Base URL cannot be empty for Custom provider.", "error");
+      return;
+    }
 
     setSavingEdit(true);
     try {
@@ -175,6 +210,7 @@ export default function ProviderManagementSettings() {
         variantId: variant.id,
         name: trimmedName,
         description: editDescription.trim() || null,
+        baseUrl: trimmedBaseUrl || null,
         apiKey: editApiKey.trim() || null,
       });
 
@@ -279,10 +315,10 @@ export default function ProviderManagementSettings() {
         <button
           type="button"
           className="flex cursor-pointer items-center gap-2 rounded-[10px] border border-[rgba(130,163,255,0.35)] bg-gradient-to-br from-[#477ff5] to-[#5d8df2] px-3.5 py-2 text-[12px] font-[650] text-white transition-[transform,filter] duration-150 hover:-translate-y-[1px] hover:brightness-110"
-          onClick={() => openAddModal("tokenmurah")}
+          onClick={() => openAddModal("tokenmurah", false)}
         >
           <Plus size={15} />
-          Add Variant
+          Add API Key / Variant
         </button>
       </div>
 
@@ -315,10 +351,36 @@ export default function ProviderManagementSettings() {
           <div className="grid grid-cols-2 gap-3.5 max-[860px]:grid-cols-1">
             <div>
               <label
-                htmlFor="add-variant-provider"
+                htmlFor="add-variant-key"
                 className="mb-1.5 block text-[11px] font-semibold text-[#a1aec4]"
               >
-                Parent Provider
+                API Key
+              </label>
+              <input
+                id="add-variant-key"
+                type="password"
+                className="h-10 w-full rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[12px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
+                value={newApiKey}
+                onChange={(e) => handleNewApiKeyChange(e.target.value)}
+                placeholder="Paste your API key (provider auto-detected)"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="add-variant-provider"
+                className="mb-1.5 flex items-center gap-2 text-[11px] font-semibold text-[#a1aec4]"
+              >
+                <span>Parent Provider</span>
+                {autoDetectedProvider === newProviderId && (
+                  <span className="rounded bg-[rgba(101,214,164,0.12)] px-1.5 py-0.5 text-[9.5px] font-medium text-[#7be0b4]">
+                    Auto-detected
+                  </span>
+                )}
               </label>
               <SolidSelect
                 id="add-variant-provider"
@@ -327,7 +389,10 @@ export default function ProviderManagementSettings() {
                   value: p.id,
                   label: p.name,
                 }))}
-                onChange={(val) => setNewProviderId(val as AIProvider)}
+                onChange={(val) => {
+                  setNewProviderId(val as AIProvider);
+                  setProviderManuallySelected(true);
+                }}
               />
             </div>
 
@@ -336,7 +401,8 @@ export default function ProviderManagementSettings() {
                 htmlFor="add-variant-name"
                 className="mb-1.5 block text-[11px] font-semibold text-[#a1aec4]"
               >
-                Variant Name
+                Variant Name{" "}
+                <span className="font-normal text-[#7f8da7]">Optional</span>
               </label>
               <input
                 id="add-variant-name"
@@ -344,13 +410,7 @@ export default function ProviderManagementSettings() {
                 className="h-10 w-full rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[12px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder={
-                  newProviderId === "tokenmurah"
-                    ? "e.g. TokenMurah Cheap"
-                    : newProviderId === "openai"
-                      ? "e.g. OpenAI Personal"
-                      : "e.g. Gemini Main"
-                }
+                placeholder="Optional — auto-named if left blank"
                 autoComplete="off"
               />
             </div>
@@ -374,23 +434,30 @@ export default function ProviderManagementSettings() {
               />
             </div>
 
-            <div>
+            <div className="col-span-2 max-[860px]:col-span-1">
               <label
-                htmlFor="add-variant-key"
+                htmlFor="add-variant-base-url"
                 className="mb-1.5 block text-[11px] font-semibold text-[#a1aec4]"
               >
-                API Key
+                Base URL{" "}
+                <span className="font-normal text-[#7f8da7]">
+                  {newProviderId === "custom"
+                    ? "Required (OpenAI-compatible /v1)"
+                    : "Optional override"}
+                </span>
               </label>
               <input
-                id="add-variant-key"
-                type="password"
+                id="add-variant-base-url"
+                type="url"
                 className="h-10 w-full rounded-[9px] border border-[#2b3a57] bg-[#0c1424] px-3 text-[12px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
-                value={newApiKey}
-                onChange={(e) => setNewApiKey(e.target.value)}
-                placeholder="Enter secret API key"
+                value={newBaseUrl}
+                onChange={(e) => setNewBaseUrl(e.target.value)}
+                placeholder={
+                  newProviderId === "custom"
+                    ? "e.g. https://api.aivokey.com/v1"
+                    : "Leave blank to use default endpoint"
+                }
                 autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="off"
                 spellCheck={false}
               />
             </div>
@@ -550,6 +617,12 @@ export default function ProviderManagementSettings() {
                                 )}
                               </div>
 
+                              {variant.base_url && (
+                                <p className="mt-1 mb-0 truncate text-[10.5px] text-[#7ea6e8]">
+                                  Endpoint: {variant.base_url}
+                                </p>
+                              )}
+
                               {variant.description && (
                                 <p className="mt-1 mb-0 truncate text-[11px] text-[#8393ae]">
                                   {variant.description}
@@ -677,6 +750,36 @@ export default function ProviderManagementSettings() {
                                     spellCheck={false}
                                   />
                                 </div>
+                              </div>
+
+                              <div className="mt-3">
+                                <label
+                                  htmlFor={`edit-base-url-${variant.id}`}
+                                  className="mb-1 block text-[10.5px] font-semibold text-[#9aaac6]"
+                                >
+                                  Base URL{" "}
+                                  <span className="font-normal text-[#7887a3]">
+                                    {variant.provider_id === "custom"
+                                      ? "(required)"
+                                      : "(optional override)"}
+                                  </span>
+                                </label>
+                                <input
+                                  id={`edit-base-url-${variant.id}`}
+                                  type="url"
+                                  className="h-9 w-full rounded-lg border border-[#2b3a57] bg-[#0a111f] px-2.5 text-[11.5px] text-[#e8edf8] outline-none focus:border-[#7298ff]"
+                                  value={editBaseUrl}
+                                  onChange={(e) =>
+                                    setEditBaseUrl(e.target.value)
+                                  }
+                                  placeholder={
+                                    variant.provider_id === "custom"
+                                      ? "https://api.aivokey.com/v1"
+                                      : "Leave blank for default endpoint"
+                                  }
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                />
                               </div>
 
                               <div className="mt-3 flex flex-wrap items-center justify-between gap-2">

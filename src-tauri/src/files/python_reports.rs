@@ -262,6 +262,128 @@ pub fn ensure_python_reports_runtime(app_data_dir: &Path) -> Result<PathBuf, Str
     Ok(venv_python)
 }
 
+fn python_has_matplotlib(python_bin: &Path) -> bool {
+    Command::new(python_bin)
+        .args(["-c", "import matplotlib"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Ensures `matplotlib` is installed in the isolated Python runtime (on-demand, once).
+pub fn ensure_matplotlib_runtime(app_data_dir: &Path) -> Result<PathBuf, String> {
+    let python_bin = ensure_python_reports_runtime(app_data_dir)?;
+    if python_has_matplotlib(&python_bin) {
+        return Ok(python_bin);
+    }
+
+    let lock = REPORT_VENV_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock
+        .lock()
+        .map_err(|_| "Python reports runtime lock poisoned".to_string())?;
+
+    if python_has_matplotlib(&python_bin) {
+        return Ok(python_bin);
+    }
+
+    let venv_dir = app_data_dir.join("python-reports-venv");
+    let venv_pip = if cfg!(windows) {
+        venv_dir.join("Scripts").join("pip.exe")
+    } else {
+        venv_dir.join("bin").join("pip")
+    };
+    if !venv_pip.exists() {
+        return Err("Python virtualenv pip was not found for matplotlib installation.".to_string());
+    }
+
+    let mut pip_cmd = Command::new(&venv_pip);
+    pip_cmd.args([
+        "install",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--quiet",
+        "matplotlib",
+    ]);
+    let (code, stdout, stderr) = run_command_with_timeout(
+        pip_cmd,
+        Duration::from_secs(REPORT_VENV_INSTALL_TIMEOUT_SECS),
+    )?;
+    if code != 0 {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(format!("Failed installing matplotlib (exit {code}): {detail}"));
+    }
+    Ok(python_bin)
+}
+
+/// Executes a sandboxed `matplotlib` chart script (`OUTPUT_PATH` pre-defined, `MPLBACKEND=Agg`)
+/// and returns a `data:image/png;base64,...` data URL.
+pub fn render_matplotlib_chart_to_data_url(
+    app_data_dir: &Path,
+    python_code: &str,
+) -> Result<String, String> {
+    validate_python_report_script(python_code, "chart")?;
+    let python_bin = ensure_matplotlib_runtime(app_data_dir)?;
+
+    let sandbox_dir = app_data_dir
+        .join("tmp")
+        .join(format!("quiz-chart-{}", Uuid::new_v4()));
+    fs::create_dir_all(&sandbox_dir)
+        .map_err(|e| format!("Failed creating chart sandbox: {e}"))?;
+
+    let output_path = sandbox_dir.join("chart.png");
+    let prelude = format!(
+        "import matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt\nOUTPUT_PATH = {}\nplt.rcParams['figure.facecolor'] = '#0f172a'\nplt.rcParams['axes.facecolor'] = '#1e293b'\nplt.rcParams['axes.edgecolor'] = '#64748b'\nplt.rcParams['axes.labelcolor'] = '#e2e8f0'\nplt.rcParams['xtick.color'] = '#cbd5e1'\nplt.rcParams['ytick.color'] = '#cbd5e1'\nplt.rcParams['text.color'] = '#f8fafc'\nplt.rcParams['grid.color'] = '#334155'\n\n",
+        serde_json::to_string(&output_path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "\"chart.png\"".to_string()),
+    );
+    let mut full_script = format!("{prelude}{python_code}");
+    if !full_script.contains("savefig") {
+        full_script.push_str("\nplt.tight_layout()\nplt.savefig(OUTPUT_PATH, dpi=150, bbox_inches='tight')\n");
+    }
+
+    let script_path = sandbox_dir.join("render_chart.py");
+    fs::write(&script_path, &full_script)
+        .map_err(|e| format!("Failed writing chart script: {e}"))?;
+
+    let mut cmd = Command::new(&python_bin);
+    cmd.current_dir(&sandbox_dir)
+        .env("MPLBACKEND", "Agg")
+        .args(["-I", "render_chart.py"]);
+    let exec_res = run_command_with_timeout(cmd, Duration::from_secs(20));
+    let (code, _stdout, stderr) = match exec_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&sandbox_dir);
+            return Err(err);
+        }
+    };
+
+    if code != 0 || !output_path.exists() {
+        let _ = fs::remove_dir_all(&sandbox_dir);
+        return Err(format!(
+            "Chart rendering failed (exit {code}): {}",
+            stderr.trim()
+        ));
+    }
+
+    let bytes = fs::read(&output_path)
+        .map_err(|e| format!("Failed reading rendered chart PNG: {e}"))?;
+    let _ = fs::remove_dir_all(&sandbox_dir);
+
+    if bytes.len() < 100 || !bytes.starts_with(b"\x89PNG") {
+        return Err("Rendered chart output is not a valid PNG image.".to_string());
+    }
+
+    let b64 = crate::files::adapters::encode_base64(&bytes);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
 /// Static safety check blocking shell execution, network access, and dangerous builtins.
 pub fn validate_python_report_script(code: &str, expect_kind: &str) -> Result<(), String> {
     let trimmed = code.trim();
@@ -308,7 +430,7 @@ pub fn validate_python_report_script(code: &str, expect_kind: &str) -> Result<()
         }
     }
 
-    if !trimmed.contains("OUTPUT_PATH") {
+    if expect_kind != "chart" && !trimmed.contains("OUTPUT_PATH") {
         return Err(
             "Python script must write the generated file to the pre-defined `OUTPUT_PATH` variable."
                 .to_string(),

@@ -10,9 +10,18 @@ pub fn create_message(
     content: String,
     model: Option<String>,
     mode: Option<String>,
+    context_refs_json: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Message, String> {
-    message::create(&state.database, conversation_id, role, content, model, mode)
+    message::create_with_context_refs(
+        &state.database,
+        conversation_id,
+        role,
+        content,
+        model,
+        mode,
+        context_refs_json,
+    )
 }
 
 #[tauri::command]

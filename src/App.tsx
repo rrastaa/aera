@@ -2,9 +2,10 @@
 import { useEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CalendarSync, Cpu, Image as ImageIcon, Layers, Mic, Route, ScanEye, SlidersHorizontal } from "lucide-react";
+import { CalendarSync, Cpu, Gamepad2, Image as ImageIcon, Layers, Mic, Route, ScanEye, SlidersHorizontal } from "lucide-react";
 
 import type { Page } from "./components/Sidebar";
+import AeraLogo from "./components/AeraLogo";
 
 import Chat from "./components/Chat";
 
@@ -23,6 +24,8 @@ import FloatingVoiceSettings from "./components/FloatingVoiceSettings";
 import ImageGenerationSettings from "./components/ImageGenerationSettings";
 
 import ScreenVisionSettings from "./components/ScreenVisionSettings";
+import QuizArenaSettings from "./components/QuizArenaSettings";
+import FlowsPage from "./components/FlowsPage";
 import { loadScreenVisionSettings } from "./services/screenVisionSettings";
 import { updateScreenVisionShortcut } from "./services/screenVision";
 
@@ -222,11 +225,17 @@ useEffect(() => {
   let unlistenOpenConv: (() => void) | null = null;
   void listen<string>("aera:open-conversation", (event) => {
     const convId = event.payload;
+    setActivePage("chat");
     if (convId) {
-      setActivePage("chat");
       setActiveConversationId(convId);
       void loadConversations(false);
     }
+    const triggerFocus = () => {
+      window.dispatchEvent(new CustomEvent("aera:focus-chat-input"));
+    };
+    window.requestAnimationFrame(triggerFocus);
+    window.setTimeout(triggerFocus, 120);
+    window.setTimeout(triggerFocus, 280);
   }).then((fn) => {
     unlistenOpenConv = fn;
   });
@@ -520,43 +529,12 @@ useEffect(() => {
   // Reusable page heading
   const currentPage = pageInfo[activePage];
 
-  // Drag window dari area kosong mana saja saat mode windowed tanpa mengganggu input/tombol/seleksi teks
-  function handleMainMouseDown(e: React.MouseEvent<HTMLElement>) {
+  // Drag window hanya dari header atas (titlebar AERA / ...) saat mode windowed
+  function handleHeaderDragMouseDown(e: React.MouseEvent<HTMLElement>) {
     if (isFullscreen || e.button !== 0 || e.detail > 1) return;
     const target = e.target as HTMLElement | null;
     if (!target) return;
-
-    const interactiveOrText = target.closest(
-      'button, a, input, textarea, select, option, label, summary, pre, code, [role="button"], [role="listbox"], [role="option"], [role="menuitem"], [contenteditable="true"], [data-no-window-drag], .select-text',
-    );
-    if (interactiveOrText) return;
-
-    // Jangan bajak klik pada elemen interaktif non-button (mis. card/row yang bisa diklik) atau teks yang sedang diseleksi
-    const computed = window.getComputedStyle(target);
-    if (
-      computed.cursor === "pointer" ||
-      computed.cursor === "text" ||
-      computed.cursor === "grab" ||
-      computed.cursor === "grabbing" ||
-      computed.cursor.includes("resize")
-    ) {
-      return;
-    }
-
-    const tag = target.tagName;
-    if (
-      (tag === "P" ||
-        tag === "SPAN" ||
-        tag === "LI" ||
-        tag === "TD" ||
-        tag === "TH" ||
-        tag === "H1" ||
-        tag === "H2" ||
-        tag === "H3" ||
-        tag === "H4") &&
-      !target.hasAttribute("data-tauri-drag-region") &&
-      computed.userSelect !== "none"
-    ) {
+    if (target.closest('button, a, input, textarea, select, [role="button"], [data-no-window-drag]')) {
       return;
     }
 
@@ -591,7 +569,6 @@ useEffect(() => {
   return (
     <main
       data-fullscreen={isFullscreen ? "true" : "false"}
-      onMouseDown={handleMainMouseDown}
       style={
         {
           "--sidebar-offset": isFullscreen ? "260px" : "230px",
@@ -600,11 +577,12 @@ useEffect(() => {
             "radial-gradient(circle at 78% 12%, rgba(var(--aera-accent-rgb), 0.16), transparent 52%), radial-gradient(circle at 22% 88%, rgba(var(--aera-accent-rgb), 0.12), transparent 48%), linear-gradient(160deg, #0a101d 0%, #0f182b 55%, #0c1424 100%)",
         } as React.CSSProperties
       }
-      className="flex h-screen w-full overflow-hidden"
+      className="aera-app-shell flex h-screen w-full overflow-hidden"
     >
       {/* Main content area (floating sidebar berada di window terpisah yang menonjol 18px di kiri) */}
       <section className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">
         <header
+          onMouseDown={handleHeaderDragMouseDown}
           className="flex h-[56px] min-h-[56px] select-none items-center justify-between bg-transparent px-9"
           data-tauri-drag-region
         >
@@ -657,7 +635,7 @@ useEffect(() => {
           {activePage === "dashboard" && (
             <div className="animate-page-enter max-w-[1050px] [[data-fullscreen=true]_&]:max-w-none">
               <section
-                className="relative mb-[42px] flex min-h-[210px] items-center gap-6 overflow-hidden rounded-[18px] border p-[34px]"
+                className="aera-dashboard-hero relative mb-[42px] flex min-h-[210px] items-center gap-6 overflow-hidden rounded-[18px] border p-[34px]"
                 style={{
                   borderColor: "rgba(var(--aera-accent-rgb), 0.22)",
                   backgroundImage:
@@ -668,7 +646,7 @@ useEffect(() => {
                   className="grid h-[58px] w-[58px] shrink-0 place-items-center rounded-[17px] border bg-accent-soft text-[30px] text-accent"
                   style={{ borderColor: "rgba(var(--aera-accent-rgb), 0.3)" }}
                 >
-                  <span>✦</span>
+                  <AeraLogo size={30} />
                 </div>
 
                 <div>
@@ -821,6 +799,15 @@ useEffect(() => {
               </SettingsSectionCard>
 
               <SettingsSectionCard
+                storageKey="quiz-arena"
+                title="Quiz Arena (Flows)"
+                description="Configure default Strict vs Enriched material scoping, question count, difficulty, timer, speed scoring, sound effects, and instant explanations."
+                icon={Gamepad2}
+              >
+                <QuizArenaSettings />
+              </SettingsSectionCard>
+
+              <SettingsSectionCard
                 storageKey="personalization"
                 title="Personalization & Preferences"
                 description="Customize AERA's response style, on-demand web access, text size, window zoom, interface density, and identity accent color."
@@ -896,8 +883,15 @@ useEffect(() => {
             </div>
           )}
 
+          {/* Flows Hub (Quiz Arena & Automations) */}
+          {activePage === "flows" && (
+            <div className="animate-page-enter">
+              <FlowsPage />
+            </div>
+          )}
+
           {/* Placeholder for pages that are not implemented yet */}
-          {!["dashboard", "settings", "chat", "memory", "tasks", "scheduling", "files", "insights"].includes(activePage) && (
+          {!["dashboard", "settings", "chat", "memory", "tasks", "scheduling", "files", "insights", "flows"].includes(activePage) && (
             <section
               key={`placeholder-${activePage}`}
               className="animate-page-enter mx-auto my-[50px] flex max-w-[580px] flex-col items-center rounded-[18px] border border-border bg-surface px-[35px] py-[65px] text-center"

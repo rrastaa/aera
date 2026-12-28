@@ -1,6 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type AIProvider = "tokenmurah" | "openai" | "gemini";
+export type AIProvider = "tokenmurah" | "openai" | "gemini" | "custom";
+
+export function detectProviderFromApiKey(apiKey: string): AIProvider | null {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("AIza")) {
+    return "gemini";
+  }
+  if (trimmed.startsWith("sk-tm-") || trimmed.startsWith("tm-")) {
+    return "tokenmurah";
+  }
+  if (trimmed.startsWith("sk-")) {
+    return "openai";
+  }
+  return null;
+}
 
 export interface ProviderCredentialStatus {
   provider: AIProvider;
@@ -13,6 +28,7 @@ export interface ProviderVariant {
   provider_id: AIProvider;
   name: string;
   description: string | null;
+  base_url: string | null;
   enabled: boolean;
   configured: boolean;
   verified: boolean;
@@ -49,6 +65,7 @@ export async function createProviderVariant(params: {
   providerId: AIProvider;
   name: string;
   description?: string | null;
+  baseUrl?: string | null;
   apiKey: string;
   enabled?: boolean;
 }): Promise<ProviderVariant> {
@@ -56,6 +73,7 @@ export async function createProviderVariant(params: {
     providerId: params.providerId,
     name: params.name,
     description: params.description ?? null,
+    baseUrl: params.baseUrl ?? null,
     apiKey: params.apiKey,
     enabled: params.enabled ?? true,
   });
@@ -65,12 +83,14 @@ export async function updateProviderVariant(params: {
   variantId: string;
   name: string;
   description?: string | null;
+  baseUrl?: string | null;
   apiKey?: string | null;
 }): Promise<ProviderVariant> {
   return await invoke<ProviderVariant>("update_provider_variant", {
     variantId: params.variantId,
     name: params.name,
     description: params.description ?? null,
+    baseUrl: params.baseUrl ?? null,
     apiKey: params.apiKey ?? null,
   });
 }

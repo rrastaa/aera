@@ -26,6 +26,7 @@ import {
   requestScreenVisionPermission,
   updateScreenVisionShortcut,
 } from "../services/screenVision";
+import ModelVariantPicker from "./ModelVariantPicker";
 
 export default function ScreenVisionSettings() {
   const [settings, setSettings] = useState<ScreenVisionSettingsState>(() =>
@@ -360,6 +361,16 @@ export default function ScreenVisionSettings() {
             <span>Tambah</span>
           </button>
         </div>
+      </div>
+      {/* Optional Vision Model Picker */}
+      <div className="mt-4 border-t border-border pt-4">
+        <ModelVariantPicker
+          label="Model AI Pilihan untuk Screen Vision"
+          helperText="Tentukan provider & model multimodal pilihanmu untuk analisis tangkapan layar, atau biarkan mengikuti routing Chat default."
+          value={settings.modelOverride}
+          disabled={!settings.enabled}
+          onChange={(nextModel) => persist({ ...settings, modelOverride: nextModel })}
+        />
       </div>
     </section>
   );

@@ -5,6 +5,7 @@ pub mod files;
 pub mod memory;
 pub mod message;
 pub mod productivity;
+pub mod quiz;
 pub mod security;
 pub mod settings;
 pub mod system;

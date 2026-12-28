@@ -36,9 +36,10 @@ const providerLabels: Record<AIProvider, string> = {
   tokenmurah: "TokenMurah",
   openai: "OpenAI Direct",
   gemini: "Google Gemini",
+  custom: "Custom (OpenAI-Compatible)",
 };
 
-const orderedProviders: AIProvider[] = ["tokenmurah", "openai", "gemini"];
+const orderedProviders: AIProvider[] = ["tokenmurah", "openai", "gemini", "custom"];
 
 // Identitas dan deskripsi setiap mode AI
 const modes: {

@@ -21,6 +21,7 @@ import { emitToast } from "./ToastNotice";
 import {
   ACCENT_PRESETS,
   DEFAULT_APPEARANCE,
+  DESIGN_STYLE_PRESETS,
   FONT_SIZE_PX,
   MAX_ZOOM,
   MIN_ZOOM,
@@ -32,6 +33,7 @@ import {
   type AccentPresetId,
   type AppearancePreferences,
   type DensityPreset,
+  type DesignStyleId,
   type FontSizePreset,
 } from "../services/appearance";
 import {
@@ -313,6 +315,104 @@ export default function PreferencesSettings() {
         </div>
 
         <article className="relative flex flex-col gap-5 rounded-2xl border border-[rgba(155,190,255,0.11)] bg-[rgba(20,31,52,0.62)] p-[19px] backdrop-blur-md transition-[border-color,background-color] duration-150 hover:border-[rgba(var(--aera-accent-rgb),0.32)] hover:bg-[rgba(24,37,61,0.92)]">
+          {/* Design Style */}
+          <div>
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 text-[12px] font-semibold text-text">
+                <Palette size={14} className="text-accent" />
+                Design style
+              </span>
+              <span className="text-[11px] text-text-muted">
+                {DESIGN_STYLE_PRESETS.find((s) => s.id === appearance.designStyle)?.name ?? "AERA Glass"}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 max-[680px]:grid-cols-1">
+              {DESIGN_STYLE_PRESETS.map((stylePreset) => {
+                const selected = appearance.designStyle === stylePreset.id;
+                const isMono = stylePreset.id === "monochrome";
+                return (
+                  <button
+                    key={stylePreset.id}
+                    type="button"
+                    onClick={() => {
+                      const nextPatch: Partial<AppearancePreferences> = {
+                        designStyle: stylePreset.id as DesignStyleId,
+                      };
+                      if (isMono) {
+                        nextPatch.accentId = "mono";
+                      } else if (appearance.accentId === "mono") {
+                        nextPatch.accentId = "blue";
+                      }
+                      updateAppearance(nextPatch);
+                    }}
+                    style={
+                      selected
+                        ? {
+                            borderColor: "rgba(var(--aera-accent-rgb), 0.65)",
+                            backgroundColor: "rgba(var(--aera-accent-rgb), 0.12)",
+                          }
+                        : undefined
+                    }
+                    className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-all ${
+                      selected
+                        ? "text-text"
+                        : "border-white/[0.08] bg-white/[0.025] text-text-secondary hover:border-white/[0.18] hover:bg-white/[0.05]"
+                    }`}
+                  >
+                    {/* Mini visual swatch */}
+                    <div
+                      className="flex h-10 w-14 shrink-0 flex-col justify-between overflow-hidden rounded-lg border p-1.5"
+                      style={
+                        isMono
+                          ? {
+                              background: "#09090b",
+                              borderColor: "rgba(255,255,255,0.14)",
+                            }
+                          : {
+                              background:
+                                "linear-gradient(145deg, #0d1421 0%, #162235 65%, #1e3154 100%)",
+                              borderColor: "rgba(107,156,255,0.35)",
+                            }
+                      }
+                    >
+                      <div className="flex items-center gap-1">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ background: isMono ? "#e4e4e7" : "#6b9cff" }}
+                        />
+                        <span
+                          className="h-1 w-6 rounded-full"
+                          style={{
+                            background: isMono
+                              ? "rgba(255,255,255,0.22)"
+                              : "rgba(180,205,255,0.28)",
+                          }}
+                        />
+                      </div>
+                      <div
+                        className="h-2.5 w-full rounded"
+                        style={{
+                          background: isMono ? "#18181d" : "rgba(255,255,255,0.08)",
+                          border: isMono
+                            ? "1px solid rgba(255,255,255,0.08)"
+                            : "1px solid rgba(155,190,255,0.16)",
+                        }}
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12.5px] font-semibold text-text">
+                        {stylePreset.name}
+                      </div>
+                      <div className="mt-0.5 text-[10.5px] leading-[1.35] text-text-muted">
+                        {stylePreset.tagline}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Text Size */}
           <div>
             <div className="mb-2.5 flex items-center justify-between gap-2">

@@ -12,6 +12,8 @@ pub struct ProviderVariantRecord {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
     pub enabled: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -35,6 +37,20 @@ fn normalize_description(description: Option<&str>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+pub fn normalize_base_url(base_url: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = base_url else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("Base URL must start with http:// or https://.".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn validate_provider(provider_id: &str) -> Result<String, String> {
     let trimmed = provider_id.trim();
     if !is_supported_provider(trimmed) {
@@ -53,17 +69,21 @@ fn row_to_variant(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderVariantRe
         enabled: enabled_int != 0,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        base_url: row.get(7)?,
     })
 }
+
+const VARIANT_SELECT_COLS: &str =
+    "id, provider_id, name, description, enabled, created_at, updated_at, base_url";
 
 pub fn list(database: &Database) -> Result<Vec<ProviderVariantRecord>, String> {
     let conn = database.connection()?;
     let mut stmt = conn
-        .prepare(
-            "SELECT id, provider_id, name, description, enabled, created_at, updated_at
+        .prepare(&format!(
+            "SELECT {VARIANT_SELECT_COLS}
              FROM provider_variants
-             ORDER BY provider_id ASC, created_at ASC, name ASC",
-        )
+             ORDER BY provider_id ASC, created_at ASC, name ASC"
+        ))
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
@@ -84,12 +104,12 @@ pub fn list_by_provider(
     let provider = validate_provider(provider_id)?;
     let conn = database.connection()?;
     let mut stmt = conn
-        .prepare(
-            "SELECT id, provider_id, name, description, enabled, created_at, updated_at
+        .prepare(&format!(
+            "SELECT {VARIANT_SELECT_COLS}
              FROM provider_variants
              WHERE provider_id = ?1
-             ORDER BY created_at ASC, name ASC",
-        )
+             ORDER BY created_at ASC, name ASC"
+        ))
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
@@ -110,9 +130,11 @@ pub fn get(database: &Database, id: &str) -> Result<Option<ProviderVariantRecord
     }
     let conn = database.connection()?;
     conn.query_row(
-        "SELECT id, provider_id, name, description, enabled, created_at, updated_at
-         FROM provider_variants
-         WHERE id = ?1",
+        &format!(
+            "SELECT {VARIANT_SELECT_COLS}
+             FROM provider_variants
+             WHERE id = ?1"
+        ),
         [trimmed],
         row_to_variant,
     )
@@ -127,9 +149,21 @@ pub fn create(
     description: Option<&str>,
     enabled: bool,
 ) -> Result<ProviderVariantRecord, String> {
+    create_with_base_url(database, provider_id, name, description, None, enabled)
+}
+
+pub fn create_with_base_url(
+    database: &Database,
+    provider_id: &str,
+    name: &str,
+    description: Option<&str>,
+    base_url: Option<&str>,
+    enabled: bool,
+) -> Result<ProviderVariantRecord, String> {
     let provider = validate_provider(provider_id)?;
     let clean_name = normalize_name(name)?;
     let clean_desc = normalize_description(description);
+    let clean_base_url = normalize_base_url(base_url)?;
     let id = Uuid::new_v4().to_string();
     let enabled_int: i64 = if enabled { 1 } else { 0 };
 
@@ -153,16 +187,25 @@ pub fn create(
     }
 
     conn.execute(
-        "INSERT INTO provider_variants (id, provider_id, name, description, enabled)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![&id, &provider, &clean_name, &clean_desc, enabled_int],
+        "INSERT INTO provider_variants (id, provider_id, name, description, base_url, enabled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            &id,
+            &provider,
+            &clean_name,
+            &clean_desc,
+            &clean_base_url,
+            enabled_int
+        ],
     )
     .map_err(|e| format!("Failed to create provider variant: {e}"))?;
 
     conn.query_row(
-        "SELECT id, provider_id, name, description, enabled, created_at, updated_at
-         FROM provider_variants
-         WHERE id = ?1",
+        &format!(
+            "SELECT {VARIANT_SELECT_COLS}
+             FROM provider_variants
+             WHERE id = ?1"
+        ),
         [&id],
         row_to_variant,
     )
@@ -175,19 +218,32 @@ pub fn update(
     name: &str,
     description: Option<&str>,
 ) -> Result<ProviderVariantRecord, String> {
+    update_with_base_url(database, id, name, description, None)
+}
+
+pub fn update_with_base_url(
+    database: &Database,
+    id: &str,
+    name: &str,
+    description: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<ProviderVariantRecord, String> {
     let trimmed_id = id.trim();
     if trimmed_id.is_empty() {
         return Err("Variant ID cannot be empty.".to_string());
     }
     let clean_name = normalize_name(name)?;
     let clean_desc = normalize_description(description);
+    let clean_base_url = normalize_base_url(base_url)?;
 
     let conn = database.connection()?;
     let existing = conn
         .query_row(
-            "SELECT id, provider_id, name, description, enabled, created_at, updated_at
-             FROM provider_variants
-             WHERE id = ?1",
+            &format!(
+                "SELECT {VARIANT_SELECT_COLS}
+                 FROM provider_variants
+                 WHERE id = ?1"
+            ),
             [trimmed_id],
             row_to_variant,
         )
@@ -215,16 +271,18 @@ pub fn update(
 
     conn.execute(
         "UPDATE provider_variants
-         SET name = ?1, description = ?2, updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?3",
-        params![&clean_name, &clean_desc, trimmed_id],
+         SET name = ?1, description = ?2, base_url = ?3, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?4",
+        params![&clean_name, &clean_desc, &clean_base_url, trimmed_id],
     )
     .map_err(|e| format!("Failed to update provider variant: {e}"))?;
 
     conn.query_row(
-        "SELECT id, provider_id, name, description, enabled, created_at, updated_at
-         FROM provider_variants
-         WHERE id = ?1",
+        &format!(
+            "SELECT {VARIANT_SELECT_COLS}
+             FROM provider_variants
+             WHERE id = ?1"
+        ),
         [trimmed_id],
         row_to_variant,
     )
@@ -257,9 +315,11 @@ pub fn set_enabled(
     }
 
     conn.query_row(
-        "SELECT id, provider_id, name, description, enabled, created_at, updated_at
-         FROM provider_variants
-         WHERE id = ?1",
+        &format!(
+            "SELECT {VARIANT_SELECT_COLS}
+             FROM provider_variants
+             WHERE id = ?1"
+        ),
         [trimmed_id],
         row_to_variant,
     )
@@ -373,6 +433,22 @@ mod tests {
 
         delete_in_transaction(&db, &v3.id, None).unwrap();
         assert!(get(&db, &v3.id).unwrap().is_none());
+
+        // Custom provider with base_url
+        let custom = create_with_base_url(
+            &db,
+            "custom",
+            "Aivokey",
+            None,
+            Some("https://api.aivokey.com/v1/"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(custom.provider_id, "custom");
+        assert_eq!(
+            custom.base_url.as_deref(),
+            Some("https://api.aivokey.com/v1")
+        );
 
         drop(db);
         let _ = std::fs::remove_file(path);

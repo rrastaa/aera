@@ -7,6 +7,8 @@ import rehypeKatex from "rehype-katex";
 import { Check, CheckCircle2, Copy, ExternalLink, Maximize2, RotateCcw, Send, X, XCircle } from "lucide-react";
 import "highlight.js/styles/github-dark.css";
 import "katex/dist/katex.min.css";
+import { normalizeMathMarkdown } from "../services/mathFormatting";
+import MathText from "./MathText";
 
 interface MarkdownMessageProps {
   content: string;
@@ -304,9 +306,10 @@ function sanitizeNonCodeProse(segment: string): string {
 
 function preprocessMessageContent(raw: string): string {
   const parts = raw.split(/(```[\s\S]*?(?:```|$))/g);
-  return parts
+  const sanitized = parts
     .map((part, idx) => (idx % 2 === 1 ? part : sanitizeNonCodeProse(part)))
     .join("");
+  return normalizeMathMarkdown(sanitized);
 }
 
 function parseOptionGroups(rawJson: string): OptionGroup[] | null {
@@ -381,7 +384,7 @@ function InteractiveQuizBlock({ rawJson }: { rawJson: string }) {
           }`}
         >
           <div className="text-[12.5px] font-medium text-[#e8edf8]">
-            {qIdx + 1}. {item.q}
+            {qIdx + 1}. <MathText text={item.q} />
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -416,7 +419,7 @@ function InteractiveQuizBlock({ rawJson }: { rawJson: string }) {
                         : "border-[#4b5f84]"
                     }`}
                   />
-                  <span>{option}</span>
+                  <MathText text={option} />
                 </button>
               );
             })}
@@ -431,11 +434,15 @@ function InteractiveQuizBlock({ rawJson }: { rawJson: string }) {
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-danger">
-                    <XCircle size={13} /> Belum tepat. Jawaban: {item.o[item.a]}
+                    <XCircle size={13} /> Belum tepat. Jawaban: <MathText text={item.o[item.a] ?? ""} />
                   </span>
                 )}
               </div>
-              {item.e && <p className="m-0 text-[#9aaac6]">{item.e}</p>}
+              {item.e && (
+                <p className="m-0 text-[#9aaac6]">
+                  <MathText text={item.e} />
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -742,7 +749,10 @@ const MarkdownMessage = memo(function MarkdownMessage({
     <div className="markdown-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeHighlight, [rehypeKatex, { output: "html" }]]}
+        rehypePlugins={[
+          rehypeHighlight,
+          [rehypeKatex, { output: "html", strict: "ignore", throwOnError: false }],
+        ]}
         urlTransform={(url) => sanitizeHref(url)}
         components={{
           p({ children }) {

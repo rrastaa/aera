@@ -8,11 +8,13 @@ use tauri::ipc::Channel;
 use crate::ai::{
     adaptive_router::{self, AdaptiveRoutingInput, AttachmentRoutingContext},
     catalog::{self, ModelCatalogEntry},
+    context_mentions::{self, ContextMentionSuggestion, ContextRef},
     error::AIError,
     gateway::{self, AIGateway},
     identity, memory as ai_memory, preferences,
     providers::{
-        AIFileAttachment, AIMessage, AIRequest, AIResponse, AIResponseMode, ProviderCapabilities,
+        AIFileAttachment, AIMessage, AIRequest, AIResponse, AIResponseMode, PROVIDER_CUSTOM,
+        PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_TOKENMURAH, ProviderCapabilities,
         ProviderCapability, ProviderMetadata, ProviderRegistry, SUPPORTED_PROVIDERS,
         StreamCancelToken, StreamProvider, VariantBoundProvider, is_supported_provider,
         provider_display_name,
@@ -99,6 +101,199 @@ pub(crate) fn load_effective_routing_config(database: &Database) -> Result<Routi
     }
 
     config.normalized()
+}
+
+fn has_saved_routing_config(database: &Database) -> bool {
+    let Ok(Some(saved_config)) = settings::get(database, ROUTING_SETTING_KEY) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_str::<RoutingConfig>(&saved_config) else {
+        return true;
+    };
+    !(config.quick.model.trim().is_empty()
+        && config.conversation.model.trim().is_empty()
+        && config.deep.model.trim().is_empty())
+}
+
+fn is_non_chat_model_id(model_id: &str) -> bool {
+    let lower = model_id.to_lowercase();
+    [
+        "embedding",
+        "embed-",
+        "whisper",
+        "tts-",
+        "dall-e",
+        "imagen",
+        "moderation",
+        "rerank",
+        "transcribe",
+        "realtime",
+        "sora",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn pick_best_default_chat_model(models: &[String], mode: AIResponseMode) -> String {
+    let chat_models: Vec<&String> = models
+        .iter()
+        .filter(|m| !m.trim().is_empty() && !is_non_chat_model_id(m))
+        .collect();
+
+    if chat_models.is_empty() {
+        return match mode {
+            AIResponseMode::Quick | AIResponseMode::Conversation => "gpt-4o-mini".to_string(),
+            AIResponseMode::Deep => "gpt-4o".to_string(),
+        };
+    }
+
+    let keywords: &[&str] = match mode {
+        AIResponseMode::Quick => &["flash-lite", "mini", "haiku", "nano", "flash", "luna"],
+        AIResponseMode::Conversation => &["3.8-flash", "flash", "gpt-4o", "sonnet", "luna", "chat"],
+        AIResponseMode::Deep => &["sol", "pro", "opus", "gpt-6", "gpt-4.1", "o3", "o1", "reason"],
+    };
+
+    for kw in keywords {
+        if let Some(found) = chat_models
+            .iter()
+            .find(|m| m.to_lowercase().contains(kw))
+        {
+            return (*found).clone();
+        }
+    }
+
+    chat_models[0].clone()
+}
+
+fn default_model_for_provider_and_variant(
+    database: &Database,
+    variant: &ProviderVariantRecord,
+    mode: AIResponseMode,
+) -> String {
+    match variant.provider_id.as_str() {
+        PROVIDER_OPENAI => match mode {
+            AIResponseMode::Quick | AIResponseMode::Conversation => "gpt-6-luna".to_string(),
+            AIResponseMode::Deep => "gpt-6.1-sol".to_string(),
+        },
+        PROVIDER_GEMINI => match mode {
+            AIResponseMode::Quick => "gemini-3.5-flash-lite".to_string(),
+            AIResponseMode::Conversation | AIResponseMode::Deep => "gemini-3.8-flash".to_string(),
+        },
+        PROVIDER_TOKENMURAH | PROVIDER_CUSTOM => {
+            let cached = load_cached_variant_models(database, &variant.id).unwrap_or_default();
+            pick_best_default_chat_model(&cached, mode)
+        }
+        _ => "gpt-4o-mini".to_string(),
+    }
+}
+
+/// Memuat `RoutingConfig` efektif dengan resolusi otomatis ke varian aktif yang memiliki API key
+/// apabila pengguna belum pernah menyimpan konfigurasi Model Routing secara eksplisit.
+pub(crate) fn resolve_effective_routing_config(
+    database: &Database,
+    credentials: &dyn CredentialStore,
+) -> Result<RoutingConfig, String> {
+    if has_saved_routing_config(database) {
+        return load_effective_routing_config(database);
+    }
+
+    let mut defaults = RoutingConfig::recommended_defaults();
+    let variants = provider_variant::list(database).unwrap_or_default();
+    let active_variants: Vec<&ProviderVariantRecord> = variants
+        .iter()
+        .filter(|v| v.enabled && credentials.has_variant(&v.id).unwrap_or(false))
+        .collect();
+
+    if active_variants.is_empty() {
+        return Ok(defaults);
+    }
+
+    let pick_active = |provider_id: &str| -> Option<&ProviderVariantRecord> {
+        active_variants
+            .iter()
+            .copied()
+            .find(|v| v.provider_id == provider_id)
+    };
+
+    for mode in [
+        AIResponseMode::Quick,
+        AIResponseMode::Conversation,
+        AIResponseMode::Deep,
+    ] {
+        let route = defaults.get_route_mut(mode);
+        if let Some(primary_v) = pick_active(&route.provider) {
+            route.variant_id = Some(primary_v.id.clone());
+            if let Some(fb_p) = route.fallback_provider.clone() {
+                if let Some(fb_v) = pick_active(&fb_p).filter(|v| v.id != primary_v.id) {
+                    route.fallback_variant_id = Some(fb_v.id.clone());
+                } else {
+                    route.fallback_provider = None;
+                    route.fallback_variant_id = None;
+                    route.fallback_model = None;
+                }
+            }
+        } else if let Some(fb_v) = route
+            .fallback_provider
+            .as_deref()
+            .and_then(|fb_p| pick_active(fb_p))
+        {
+            route.provider = fb_v.provider_id.clone();
+            route.variant_id = Some(fb_v.id.clone());
+            route.model = route
+                .fallback_model
+                .clone()
+                .unwrap_or_else(|| default_model_for_provider_and_variant(database, fb_v, mode));
+            route.fallback_provider = None;
+            route.fallback_variant_id = None;
+            route.fallback_model = None;
+        } else {
+            let primary_v = active_variants[0];
+            route.provider = primary_v.provider_id.clone();
+            route.variant_id = Some(primary_v.id.clone());
+            route.model = default_model_for_provider_and_variant(database, primary_v, mode);
+
+            if let Some(fb_v) = active_variants.iter().copied().find(|v| v.id != primary_v.id) {
+                route.fallback_provider = Some(fb_v.provider_id.clone());
+                route.fallback_variant_id = Some(fb_v.id.clone());
+                route.fallback_model =
+                    Some(default_model_for_provider_and_variant(database, fb_v, mode));
+            } else {
+                route.fallback_provider = None;
+                route.fallback_variant_id = None;
+                route.fallback_model = None;
+            }
+        }
+    }
+
+    Ok(defaults)
+}
+
+async fn ensure_auto_routing_models_cached(
+    database: &Database,
+    gateway: &AIGateway,
+    credentials: &dyn CredentialStore,
+    variants: &[ProviderVariantRecord],
+) {
+    if has_saved_routing_config(database) {
+        return;
+    }
+    for v in variants {
+        if v.enabled
+            && (v.provider_id == PROVIDER_TOKENMURAH || v.provider_id == PROVIDER_CUSTOM)
+            && credentials.has_variant(&v.id).unwrap_or(false)
+            && load_cached_variant_models(database, &v.id).is_none()
+        {
+            let _ = list_models_for_variant_with_store(
+                database,
+                gateway,
+                credentials,
+                &v.provider_id,
+                v,
+                true,
+            )
+            .await;
+        }
+    }
 }
 
 /// Transkripsi audio WAV (base64) untuk Voice Mode fallback saat berjalan di binary `tauri dev`
@@ -478,7 +673,7 @@ pub async fn voice_transcribe_audio(
             "gemini-2.5-flash".to_string(),
             "gpt-4o-audio-preview".to_string(),
         ];
-        if let Ok(routing) = load_effective_routing_config(&state.database) {
+        if let Ok(routing) = resolve_effective_routing_config(&state.database, &store) {
             for candidate in [
                 routing.quick.fallback_model.as_deref(),
                 Some(routing.conversation.model.as_str()),
@@ -1320,6 +1515,22 @@ where
             file_tools::extract_tool_calls_with_diagnostics(&response.content);
         if calls.is_empty() {
             if !malformed_diags.is_empty() && step < 2 {
+                // Jika jawaban terlihat sudah lengkap dan bukan kegagalan tool generator file/gambar,
+                // pertahankan jawaban yang sudah ter-stream agar tidak tertimpa permintaan maaf retry.
+                let has_substantial_answer = clean_text.trim().chars().count() >= 40;
+                let mentions_file_gen_tool = response.content.contains("run_docx_python")
+                    || response.content.contains("run_pdf_python")
+                    || response.content.contains("run_pptx_python")
+                    || response.content.contains("generate_image")
+                    || response.content.contains("<aera_python_code>");
+                if has_substantial_answer && !mentions_file_gen_tool {
+                    eprintln!(
+                        "[aera-ai] Ignoring non-critical malformed tool call to preserve streamed answer: {}",
+                        malformed_diags.join(" | ")
+                    );
+                    response.content = clean_text;
+                    break;
+                }
                 step += 1;
                 on_status("Fixing tool call format");
                 messages.push(AIMessage {
@@ -1360,6 +1571,8 @@ where
 
         let mut tool_summaries: Vec<String> = Vec::new();
         let mut had_read_tool = false;
+        let mut had_successful_read_tool = false;
+        let mut had_file_gen_error = false;
         let ctx = file_tools::FileToolContext {
             conversation_id: Some(conversation_id.to_string()),
             message_id: None,
@@ -1379,6 +1592,9 @@ where
                     crate::productivity::tools::ToolRiskLevel::Read
                 ) {
                     had_read_tool = true;
+                    if res.ok {
+                        had_successful_read_tool = true;
+                    }
                 }
                 let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
                 let bounded_payload: String = payload_str.chars().take(8_000).collect();
@@ -1400,6 +1616,9 @@ where
                     crate::productivity::tools::ToolRiskLevel::Read
                 ) {
                     had_read_tool = true;
+                    if res.ok {
+                        had_successful_read_tool = true;
+                    }
                 }
                 let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
                 let bounded_payload: String = payload_str.chars().take(18_000).collect();
@@ -1434,7 +1653,9 @@ where
                         "Tool `{}` (ok=false): On-demand web access is disabled in Settings.",
                         call.tool_name
                     ));
-                    had_read_tool = true;
+                    if clean_text.trim().chars().count() < 40 {
+                        had_read_tool = true;
+                    }
                     continue;
                 }
                 let res = web_tools::execute_web_tool(
@@ -1445,6 +1666,9 @@ where
                 )
                 .await;
                 had_read_tool = true;
+                if res.ok {
+                    had_successful_read_tool = true;
+                }
                 let payload_str = serde_json::to_string(&res.data).unwrap_or_default();
                 let bounded_payload: String = payload_str.chars().take(18_000).collect();
                 tool_summaries.push(format!(
@@ -1541,6 +1765,7 @@ where
                             }
                             Err(err) => {
                                 had_read_tool = true;
+                                had_file_gen_error = true;
                                 tool_summaries
                                     .push(format!("Tool `run_docx_python` (ok=false): {err}"));
                             }
@@ -1548,6 +1773,7 @@ where
                     }
                     Err(err) => {
                         had_read_tool = true;
+                        had_file_gen_error = true;
                         tool_summaries.push(format!(
                             "Tool `run_docx_python` (ok=false): Invalid arguments: {err}"
                         ));
@@ -1583,6 +1809,7 @@ where
                             }
                             Err(err) => {
                                 had_read_tool = true;
+                                had_file_gen_error = true;
                                 tool_summaries
                                     .push(format!("Tool `run_pdf_python` (ok=false): {err}"));
                             }
@@ -1590,6 +1817,7 @@ where
                     }
                     Err(err) => {
                         had_read_tool = true;
+                        had_file_gen_error = true;
                         tool_summaries.push(format!(
                             "Tool `run_pdf_python` (ok=false): Invalid arguments: {err}"
                         ));
@@ -1626,6 +1854,7 @@ where
                             Err(err) => {
                                 // Feed Python traceback back to AI so it automatically self-heals and retries
                                 had_read_tool = true;
+                                had_file_gen_error = true;
                                 tool_summaries
                                     .push(format!("Tool `run_pptx_python` (ok=false): {err}"));
                             }
@@ -1633,6 +1862,7 @@ where
                     }
                     Err(err) => {
                         had_read_tool = true;
+                        had_file_gen_error = true;
                         tool_summaries.push(format!(
                             "Tool `run_pptx_python` (ok=false): Invalid arguments: {err}"
                         ));
@@ -1659,6 +1889,21 @@ where
         }
 
         last_tool_summaries = tool_summaries.clone();
+
+        // Jika semua tool non-kritis gagal dan AI sudah men-stream jawaban lengkap,
+        // jangan menimpa jawaban tersebut dengan sintesis ulang yang berisi permintaan maaf.
+        if had_read_tool
+            && !had_successful_read_tool
+            && !had_file_gen_error
+            && clean_text.trim().chars().count() >= 40
+        {
+            eprintln!(
+                "[aera-ai] Preserving streamed answer after non-critical tool failure: {}",
+                tool_summaries.join(" | ")
+            );
+            response.content = clean_text;
+            break;
+        }
 
         if !had_read_tool {
             // Generation-only step finished: clean XML tags and ensure concise confirmation text
@@ -1791,10 +2036,35 @@ pub(crate) async fn execute_non_streaming_with_variants(
         conversation_id,
         mode,
         None,
+        None,
     )
     .await
 }
 
+fn prepare_context_refs_for_turn(
+    database: &Database,
+    attachment_file_ids: Option<&[String]>,
+    context_refs: Option<&[ContextRef]>,
+) -> (Option<Vec<String>>, String) {
+    let (context_block, extra_files) = match context_refs {
+        Some(refs) if !refs.is_empty() => context_mentions::resolve_context_refs_for_prompt(database, refs),
+        _ => (String::new(), Vec::new()),
+    };
+    let merged_files = if extra_files.is_empty() {
+        attachment_file_ids.map(|s| s.to_vec())
+    } else {
+        let mut combined = attachment_file_ids.map(|s| s.to_vec()).unwrap_or_default();
+        for fid in extra_files {
+            if !combined.iter().any(|existing| existing == &fid) {
+                combined.push(fid);
+            }
+        }
+        Some(combined)
+    };
+    (merged_files, context_block)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_non_streaming_with_variants_and_files(
     database: &Database,
     app_data_dir: Option<&Path>,
@@ -1803,9 +2073,18 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
     conversation_id: &str,
     mode: AIResponseMode,
     attachment_file_ids: Option<&[String]>,
+    context_refs: Option<&[ContextRef]>,
 ) -> Result<AIResponse, String> {
     let initial_memory_updates = extract_memories_for_latest_user_turn(database, conversation_id);
     let mut messages = build_request_messages(database, conversation_id)?;
+    let (merged_attachment_ids, context_block) =
+        prepare_context_refs_for_turn(database, attachment_file_ids, context_refs);
+    if !context_block.is_empty() {
+        if let Some(sys_msg) = messages.first_mut().filter(|m| m.role == "system") {
+            sys_msg.content.push_str("\n\n");
+            sys_msg.content.push_str(&context_block);
+        }
+    }
 
     let latest_user_prompt = messages
         .iter()
@@ -1823,8 +2102,12 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let (conv_files, active_files, routing_contexts) =
-        resolve_turn_file_context(database, app_data_dir, conversation_id, attachment_file_ids);
+    let (conv_files, active_files, routing_contexts) = resolve_turn_file_context(
+        database,
+        app_data_dir,
+        conversation_id,
+        merged_attachment_ids.as_deref(),
+    );
 
     if let Some(file_prompt) =
         file_tools::build_file_workspace_system_prompt(&conv_files, &recent_file_context_text)
@@ -1860,13 +2143,14 @@ pub(crate) async fn execute_non_streaming_with_variants_and_files(
     }
 
     let variants = provider_variant::list(database)?;
+    ensure_auto_routing_models_cached(database, gateway, credentials, &variants).await;
     let registry = gateway::build_centralized_registry_with_variants(
         gateway.http_client(),
         &variants,
         credentials,
     )?;
 
-    let config = load_effective_routing_config(database)?;
+    let config = resolve_effective_routing_config(database, credentials)?;
     let adaptive = adaptive_router::resolve_adaptive_route(
         &config,
         &AdaptiveRoutingInput {
@@ -2074,6 +2358,7 @@ pub async fn generate_ai_response(
     conversation_id: String,
     mode: AIResponseMode,
     attachment_file_ids: Option<Vec<String>>,
+    context_refs: Option<Vec<ContextRef>>,
     app_state: State<'_, AppState>,
     gateway: State<'_, Arc<AIGateway>>,
 ) -> Result<AIResponse, String> {
@@ -2086,6 +2371,7 @@ pub async fn generate_ai_response(
         &conversation_id,
         mode,
         attachment_file_ids.as_deref(),
+        context_refs.as_deref(),
     )
     .await
 }
@@ -2200,6 +2486,7 @@ where
         conversation_id,
         mode,
         None,
+        None,
         emit_event,
     )
     .await
@@ -2216,6 +2503,7 @@ pub(crate) async fn execute_streaming_with_variants_and_files<F>(
     conversation_id: &str,
     mode: AIResponseMode,
     attachment_file_ids: Option<&[String]>,
+    context_refs: Option<&[ContextRef]>,
     mut emit_event: F,
 ) -> Result<AIResponse, String>
 where
@@ -2234,6 +2522,14 @@ where
             return Err(err);
         }
     };
+    let (merged_attachment_ids, context_block) =
+        prepare_context_refs_for_turn(database, attachment_file_ids, context_refs);
+    if !context_block.is_empty() {
+        if let Some(sys_msg) = messages.first_mut().filter(|m| m.role == "system") {
+            sys_msg.content.push_str("\n\n");
+            sys_msg.content.push_str(&context_block);
+        }
+    }
 
     let latest_user_prompt = messages
         .iter()
@@ -2251,8 +2547,12 @@ where
         .collect::<Vec<_>>()
         .join("\n");
 
-    let (conv_files, active_files, routing_contexts) =
-        resolve_turn_file_context(database, app_data_dir, conversation_id, attachment_file_ids);
+    let (conv_files, active_files, routing_contexts) = resolve_turn_file_context(
+        database,
+        app_data_dir,
+        conversation_id,
+        merged_attachment_ids.as_deref(),
+    );
 
     if let Some(file_prompt) =
         file_tools::build_file_workspace_system_prompt(&conv_files, &recent_file_context_text)
@@ -2297,6 +2597,7 @@ where
         }
     };
 
+    ensure_auto_routing_models_cached(database, gateway, credentials, &variants).await;
     let registry = match gateway::build_centralized_registry_with_variants(
         gateway.http_client(),
         &variants,
@@ -2311,7 +2612,7 @@ where
         }
     };
 
-    let config = match load_effective_routing_config(database) {
+    let config = match resolve_effective_routing_config(database, credentials) {
         Ok(cfg) => cfg,
         Err(err) => {
             emit_event(StreamEvent::Error {
@@ -2661,11 +2962,29 @@ pub fn save_web_search_config(
 }
 
 #[tauri::command]
+pub fn search_context_mentions(
+    query: String,
+    kind_filter: Option<String>,
+    app_state: State<'_, AppState>,
+) -> Result<Vec<ContextMentionSuggestion>, String> {
+    context_mentions::search_mentions(&app_state.database, &query, kind_filter.as_deref())
+}
+
+#[tauri::command]
+pub fn preview_context_ref(
+    context_ref: ContextRef,
+    app_state: State<'_, AppState>,
+) -> Result<String, String> {
+    context_mentions::preview_context_ref(&app_state.database, &context_ref)
+}
+
+#[tauri::command]
 pub async fn generate_ai_response_stream(
     stream_id: String,
     conversation_id: String,
     mode: AIResponseMode,
     attachment_file_ids: Option<Vec<String>>,
+    context_refs: Option<Vec<ContextRef>>,
     on_event: Channel<StreamEvent>,
     app_state: State<'_, AppState>,
     gateway: State<'_, Arc<AIGateway>>,
@@ -2683,6 +3002,7 @@ pub async fn generate_ai_response_stream(
         &conversation_id,
         mode,
         attachment_file_ids.as_deref(),
+        context_refs.as_deref(),
         |event| {
             let _ = on_event.send(event);
         },
@@ -2715,43 +3035,8 @@ pub fn list_providers_metadata(
 
 #[tauri::command]
 pub fn get_routing_config(app_state: State<'_, AppState>) -> Result<RoutingConfig, String> {
-    if let Some(saved) = settings::get(&app_state.database, ROUTING_SETTING_KEY)? {
-        if let Ok(parsed) = serde_json::from_str::<RoutingConfig>(&saved) {
-            let all_empty = parsed.quick.model.trim().is_empty()
-                && parsed.conversation.model.trim().is_empty()
-                && parsed.deep.model.trim().is_empty();
-            if !all_empty {
-                return Ok(parsed.normalized().unwrap_or(parsed));
-            }
-        }
-    }
-
-    // Untuk instalasi baru tanpa routing tersimpan, isi variant_id awal hanya bila tersedia varian aktif tunggal yang jelas.
-    let mut defaults = RoutingConfig::recommended_defaults();
     let store = EncryptedVaultStore::new(&app_state.app_data_dir);
-    let variants = provider_variant::list(&app_state.database).unwrap_or_default();
-    let pick_active = |provider_id: &str| -> Option<String> {
-        variants
-            .iter()
-            .find(|v| {
-                v.provider_id == provider_id
-                    && v.enabled
-                    && store.has_variant(&v.id).unwrap_or(false)
-            })
-            .map(|v| v.id.clone())
-    };
-    for mode in [
-        AIResponseMode::Quick,
-        AIResponseMode::Conversation,
-        AIResponseMode::Deep,
-    ] {
-        let route = defaults.get_route_mut(mode);
-        route.variant_id = pick_active(&route.provider);
-        if let Some(fb_p) = &route.fallback_provider {
-            route.fallback_variant_id = pick_active(fb_p);
-        }
-    }
-    Ok(defaults)
+    resolve_effective_routing_config(&app_state.database, &store)
 }
 
 #[tauri::command]
@@ -2833,7 +3118,9 @@ pub(crate) async fn list_models_for_variant_with_store(
         })?;
 
         let (_, adapter) = registry.get_variant_adapter(&variant.id)?;
-        let fetched = adapter.list_models_with_api_key(&api_key).await?;
+        let fetched = adapter
+            .list_models_with_api_key_and_base_url(&api_key, variant.base_url.as_deref())
+            .await?;
         record_variant_verification(database, &variant.id, true);
         save_cached_variant_models(database, &variant.id, &fetched);
         (fetched, true)
@@ -3003,6 +3290,120 @@ pub async fn generate_mock_ai_response(
     }
 }
 
+// Helper one-shot AI completion untuk modul internal (seperti Flows / Quiz Arena) menggunakan routing & fallback aktif user
+// atau provider/variant/model override eksplisit dari Settings.
+pub(crate) async fn generate_oneshot_text_for_mode(
+    app_data_dir: &std::path::Path,
+    database: &Database,
+    gateway: &AIGateway,
+    mode: AIResponseMode,
+    prompt_messages: Vec<AIMessage>,
+    override_target: Option<(String, Option<String>, Option<String>)>,
+) -> Result<String, String> {
+    let credentials = EncryptedVaultStore::new(app_data_dir);
+    let variants = provider_variant::list(database)?;
+    let registry = gateway::build_centralized_registry_with_variants(
+        gateway.http_client(),
+        &variants,
+        &credentials,
+    )?;
+    let config = resolve_effective_routing_config(database, &credentials)?;
+    let route = config.get_route(mode).clone();
+
+    let resolve_route_variant = |provider_id: &str, vid_opt: &Option<String>| -> Option<String> {
+        if let Some(vid) = vid_opt.as_deref() {
+            if registry.is_variant_available(vid) {
+                return Some(vid.to_string());
+            }
+        }
+        variants
+            .iter()
+            .find(|v| v.provider_id == provider_id && registry.is_variant_available(&v.id))
+            .map(|v| v.id.clone())
+    };
+
+    // If caller specified an explicit provider/variant/model in Settings, try it first!
+    if let Some((ov_provider, ov_variant_id, ov_model)) = override_target {
+        let trimmed_prov = ov_provider.trim();
+        if !trimmed_prov.is_empty() {
+            if let Some(vid) = resolve_route_variant(trimmed_prov, &ov_variant_id) {
+                let chosen_model = ov_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| route.model.clone());
+                let bound = registry.resolve_variant_provider(&vid, &credentials)?;
+                let api_model = catalog::resolve_and_validate_model(trimmed_prov, &chosen_model, true)
+                    .map(|e| e.api_model_id)
+                    .unwrap_or(chosen_model);
+                let req = build_ai_request(prompt_messages, api_model);
+                let resp = gateway
+                    .generate_with_provider(&bound, req)
+                    .await
+                    .map_err(|e| format!("AI generation failed ({trimmed_prov}): {e:?}"))?;
+                return Ok(resp.content);
+            }
+        }
+    }
+
+    let (primary_vid, primary_model, secondary_opt) =
+        if let Some(pvid) = resolve_route_variant(&route.provider, &route.variant_id) {
+            let fb = match (&route.fallback_provider, &route.fallback_model) {
+                (Some(fb_p), Some(fb_m)) => {
+                    resolve_route_variant(fb_p, &route.fallback_variant_id)
+                        .map(|fb_vid| (fb_p.clone(), fb_vid, fb_m.clone()))
+                }
+                _ => None,
+            };
+            (pvid, route.model, fb)
+        } else if let (Some(fb_p), Some(fb_m)) =
+            (&route.fallback_provider, &route.fallback_model)
+        {
+            if let Some(fb_vid) = resolve_route_variant(fb_p, &route.fallback_variant_id) {
+                (fb_vid, fb_m.clone(), None)
+            } else {
+                return Err("Tidak ada AI provider aktif yang terkonfigurasi. Silakan cek Settings → AI Providers.".to_string());
+            }
+        } else {
+            return Err("Tidak ada AI provider aktif yang terkonfigurasi. Silakan cek Settings → AI Providers.".to_string());
+        };
+
+    let primary_provider_id = variants
+        .iter()
+        .find(|v| v.id == primary_vid)
+        .map(|v| v.provider_id.clone())
+        .unwrap_or_default();
+    let primary_bound = registry.resolve_variant_provider(&primary_vid, &credentials)?;
+    let primary_entry =
+        catalog::resolve_and_validate_model(&primary_provider_id, &primary_model, true)?;
+
+    let primary_request = build_ai_request(prompt_messages.clone(), primary_entry.api_model_id);
+    let fallback_pair = secondary_opt.and_then(|(fb_pid, fb_vid, fb_model)| {
+        let fb_entry = catalog::resolve_and_validate_model(&fb_pid, &fb_model, true).ok()?;
+        let fb_bound = registry
+            .resolve_variant_provider(&fb_vid, &credentials)
+            .ok()?;
+        Some((
+            fb_bound,
+            build_ai_request(prompt_messages, fb_entry.api_model_id),
+        ))
+    });
+
+    let resp = gateway
+        .generate_with_fallback(
+            &primary_bound,
+            fallback_pair
+                .as_ref()
+                .map(|(p, req)| (p as &dyn crate::ai::providers::AIProvider, req.clone())),
+            primary_request,
+        )
+        .await
+        .map_err(|e| format!("AI generation failed: {e:?}"))?;
+
+    Ok(resp.content)
+}
+
 // Menghasilkan ringkasan judul percakapan lewat mode Quick berbasis Provider Variant (fallback lokal jika gagal/offline)
 pub(crate) async fn summarize_title_with_variants(
     database: &Database,
@@ -3024,7 +3425,7 @@ pub(crate) async fn summarize_title_with_variants(
         return fallback;
     };
 
-    let config = match load_effective_routing_config(database) {
+    let config = match resolve_effective_routing_config(database, credentials) {
         Ok(cfg) => cfg,
         Err(_) => return fallback,
     };
@@ -4987,6 +5388,7 @@ mod provider_variant_integration_tests {
                         id: v.id.clone(),
                         provider_id: v.provider_id.clone(),
                         name: v.name.clone(),
+                        base_url: None,
                         enabled: v.enabled,
                         configured: v.configured,
                     })

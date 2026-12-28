@@ -1,3 +1,8 @@
+import {
+  DEFAULT_MODEL_OVERRIDE,
+  type ModelOverrideSelection,
+} from "../components/ModelVariantPicker";
+
 export type ScreenCaptureMode = "area" | "fullscreen";
 export type ScreenQualityDimension = 1280 | 1600 | 2400;
 
@@ -15,6 +20,7 @@ export interface ScreenVisionSettings {
   maxDimensionPx: ScreenQualityDimension;
   showQuickActions: boolean;
   quickActions: ScreenVisionQuickAction[];
+  modelOverride: ModelOverrideSelection;
 }
 
 export const SCREEN_VISION_SETTINGS_KEY = "aera:screen-vision-settings";
@@ -55,6 +61,7 @@ export const DEFAULT_SCREEN_VISION_SETTINGS: ScreenVisionSettings = {
   maxDimensionPx: 1600,
   showQuickActions: true,
   quickActions: DEFAULT_QUICK_ACTIONS,
+  modelOverride: DEFAULT_MODEL_OVERRIDE,
 };
 
 export const SHORTCUT_PRESETS: { value: string; label: string }[] = [
@@ -106,6 +113,15 @@ export function loadScreenVisionSettings(): ScreenVisionSettings {
       maxDimensionPx: maxDim,
       showQuickActions: parsed.showQuickActions !== false,
       quickActions,
+      modelOverride: {
+        provider:
+          typeof parsed.modelOverride?.provider === "string" ? parsed.modelOverride.provider : "",
+        variantId:
+          typeof parsed.modelOverride?.variantId === "string"
+            ? parsed.modelOverride.variantId
+            : null,
+        model: typeof parsed.modelOverride?.model === "string" ? parsed.modelOverride.model : "",
+      },
     };
   } catch {
     return DEFAULT_SCREEN_VISION_SETTINGS;

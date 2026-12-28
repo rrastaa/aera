@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::ai::providers::{
-    PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_TOKENMURAH, ProviderCapabilities,
+    PROVIDER_CUSTOM, PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_TOKENMURAH, ProviderCapabilities,
     SUPPORTED_PROVIDERS, is_supported_provider,
 };
 
@@ -663,8 +663,8 @@ pub fn resolve_and_validate_model(
 
     // Model tidak ada di daftar statis (misalnya model TokenMurah atau custom ID baru):
     // Jangan pernah mengganti ke model lain secara diam-diam; tandai secara jujur sebagai unverified.
-    let notes = if provider == PROVIDER_TOKENMURAH {
-        "TokenMurah aggregator model (verify availability via Refresh models)"
+    let notes = if provider == PROVIDER_TOKENMURAH || provider == PROVIDER_CUSTOM {
+        "Dynamic OpenAI-compatible model (verify availability via Refresh models)"
     } else {
         "Unverified custom model ID — ensure this exact API model ID is enabled on your account"
     };

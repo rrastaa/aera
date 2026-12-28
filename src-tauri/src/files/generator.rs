@@ -2697,7 +2697,155 @@ pub fn build_txt_bytes(spec: &DocumentGenerationSpec) -> (Vec<u8>, String) {
     )
 }
 
-/// Generates, validates, persists, and links a document (PDF, DOCX, MD, or TXT).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HtmlGenerationSpec {
+    pub title: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    pub html_content: String,
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn build_html_bytes(spec: &DocumentGenerationSpec) -> (Vec<u8>, String) {
+    let title_esc = escape_html(spec.title.trim());
+    let mut body = format!("<h1>{title_esc}</h1>\n");
+
+    if let Some(sub) = spec.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        body.push_str(&format!("<p class=\"subtitle\">{}</p>\n", escape_html(sub.trim())));
+    }
+
+    if spec.sections.is_empty() {
+        if let Some(raw) = spec.content.as_deref() {
+            for para in raw.split("\n\n").filter(|p| !p.trim().is_empty()) {
+                body.push_str(&format!("<p>{}</p>\n", escape_html(para.trim())));
+            }
+        }
+    } else {
+        for sec in &spec.sections {
+            if let Some(h) = sec.heading.as_deref().filter(|s| !s.trim().is_empty()) {
+                let level = sec.level.unwrap_or(2).clamp(2, 6);
+                body.push_str(&format!("<h{level}>{}</h{level}>\n", escape_html(h.trim())));
+            }
+            for p in &sec.paragraphs {
+                if !p.trim().is_empty() {
+                    body.push_str(&format!("<p>{}</p>\n", escape_html(p.trim())));
+                }
+            }
+            if !sec.bullets.is_empty() {
+                body.push_str("<ul>\n");
+                for b in &sec.bullets {
+                    body.push_str(&format!("  <li>{}</li>\n", escape_html(b.trim())));
+                }
+                body.push_str("</ul>\n");
+            }
+            if let Some(table) = &sec.table {
+                body.push_str("<table>\n<thead><tr>");
+                for h in &table.headers {
+                    body.push_str(&format!("<th>{}</th>", escape_html(h.trim())));
+                }
+                body.push_str("</tr></thead>\n<tbody>\n");
+                for row in &table.rows {
+                    body.push_str("<tr>");
+                    for cell in row {
+                        body.push_str(&format!("<td>{}</td>", escape_html(cell.trim())));
+                    }
+                    body.push_str("</tr>\n");
+                }
+                body.push_str("</tbody>\n</table>\n");
+            }
+        }
+    }
+
+    let html = format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>{title_esc}</title>\n<style>\n  :root {{ color-scheme: light dark; }}\n  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.65; max-width: 820px; margin: 2.5rem auto; padding: 0 1.5rem; color: #1e293b; background: #ffffff; }}\n  h1 {{ font-size: 1.9rem; margin-bottom: 0.25rem; color: #0f172a; }}\n  .subtitle {{ color: #475569; font-size: 1.05rem; margin-top: 0; margin-bottom: 1.75rem; }}\n  h2, h3, h4 {{ color: #0f172a; margin-top: 1.75rem; }}\n  p {{ margin: 0.85rem 0; }}\n  ul {{ padding-left: 1.4rem; margin: 0.85rem 0; }}\n  li {{ margin: 0.35rem 0; }}\n  table {{ width: 100%; border-collapse: collapse; margin: 1.25rem 0; font-size: 0.95rem; }}\n  th, td {{ border: 1px solid #cbd5e1; padding: 0.55rem 0.75rem; text-align: left; }}\n  th {{ background: #f1f5f9; font-weight: 600; }}\n  @media (prefers-color-scheme: dark) {{ body {{ color: #e2e8f0; background: #0f172a; }} h1, h2, h3, h4 {{ color: #f8fafc; }} .subtitle {{ color: #94a3b8; }} th, td {{ border-color: #334155; }} th {{ background: #1e293b; }} }}\n</style>\n</head>\n<body>\n{body}</body>\n</html>\n"
+    );
+    let lines = html.lines().count();
+    (
+        html.into_bytes(),
+        format!("Validated HTML5 ({lines} lines)"),
+    )
+}
+
+/// Persists a custom HTML/CSS/JS document generated directly by the AI.
+pub fn generate_html_file(
+    db: &Database,
+    app_data_dir: &Path,
+    spec: &HtmlGenerationSpec,
+    conversation_id: Option<&str>,
+    message_id: Option<&str>,
+    model_used: Option<&str>,
+    provider_used: Option<&str>,
+) -> Result<GeneratedFileOutcome, String> {
+    let html = spec.html_content.trim();
+    if html.is_empty() {
+        return Err("html_content cannot be empty.".to_string());
+    }
+
+    let title = if spec.title.trim().is_empty() {
+        "index"
+    } else {
+        spec.title.trim()
+    };
+    let spec_json = serde_json::to_string(spec).ok();
+    let job = repo::create_generation_job(
+        db,
+        conversation_id,
+        message_id,
+        "html",
+        title,
+        model_used,
+        provider_used,
+        spec_json.as_deref(),
+    )?;
+
+    let desired_name = spec
+        .filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(title);
+    let lines = html.lines().count();
+    let validation_summary = format!("Validated HTML ({lines} lines, {} bytes)", html.len());
+
+    match storage::store_generated_file(
+        db,
+        app_data_dir,
+        desired_name,
+        "html",
+        html.as_bytes(),
+        conversation_id,
+        message_id,
+        Some(validation_summary.clone()),
+    ) {
+        Ok(file) => {
+            let _ = repo::finish_generation_job(
+                db,
+                &job.id,
+                "completed",
+                Some(&file.id),
+                Some(&validation_summary),
+                None,
+            );
+            Ok(GeneratedFileOutcome {
+                job_id: job.id,
+                file,
+                validation_summary,
+            })
+        }
+        Err(err) => {
+            let _ = repo::finish_generation_job(db, &job.id, "failed", None, None, Some(&err));
+            Err(err)
+        }
+    }
+}
+
+/// Generates, validates, persists, and links a document (PDF, DOCX, MD, TXT, or HTML).
 pub fn generate_document_file(
     db: &Database,
     app_data_dir: &Path,
@@ -2713,9 +2861,10 @@ pub fn generate_document_file(
         "docx" | "word" => "docx",
         "md" | "markdown" => "md",
         "txt" | "text" => "txt",
+        "html" | "htm" => "html",
         other => {
             return Err(format!(
-                "Unsupported document output format '{other}'. Use pdf, docx, md, or txt."
+                "Unsupported document output format '{other}'. Use pdf, docx, md, txt, or html."
             ));
         }
     };
@@ -2737,6 +2886,7 @@ pub fn generate_document_file(
         "docx" => build_docx_bytes(spec),
         "md" => Ok(build_markdown_bytes(spec)),
         "txt" => Ok(build_txt_bytes(spec)),
+        "html" => Ok(build_html_bytes(spec)),
         _ => unreachable!(),
     };
 

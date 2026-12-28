@@ -16,8 +16,14 @@ use serde::{Deserialize, Serialize};
 pub const PROVIDER_TOKENMURAH: &str = "tokenmurah";
 pub const PROVIDER_OPENAI: &str = "openai";
 pub const PROVIDER_GEMINI: &str = "gemini";
+pub const PROVIDER_CUSTOM: &str = "custom";
 
-pub const SUPPORTED_PROVIDERS: [&str; 3] = [PROVIDER_TOKENMURAH, PROVIDER_OPENAI, PROVIDER_GEMINI];
+pub const SUPPORTED_PROVIDERS: [&str; 4] = [
+    PROVIDER_TOKENMURAH,
+    PROVIDER_OPENAI,
+    PROVIDER_GEMINI,
+    PROVIDER_CUSTOM,
+];
 
 pub fn is_supported_provider(id: &str) -> bool {
     SUPPORTED_PROVIDERS.contains(&id)
@@ -28,6 +34,7 @@ pub fn provider_display_name(id: &str) -> &'static str {
         PROVIDER_TOKENMURAH => "TokenMurah",
         PROVIDER_OPENAI => "OpenAI Direct",
         PROVIDER_GEMINI => "Google Gemini",
+        PROVIDER_CUSTOM => "Custom (OpenAI-Compatible)",
         _ => "Unknown Provider",
     }
 }
@@ -334,6 +341,34 @@ pub trait VariantCapableProvider: AIProvider + StreamProvider {
         &'a self,
         api_key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
+
+    fn generate_with_api_key_and_base_url<'a>(
+        &'a self,
+        request: AIRequest,
+        api_key: &'a str,
+        _base_url: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        self.generate_with_api_key(request, api_key)
+    }
+
+    fn stream_generate_with_api_key_and_base_url<'a>(
+        &'a self,
+        request: AIRequest,
+        api_key: &'a str,
+        _base_url: Option<&'a str>,
+        cancel_token: &'a StreamCancelToken,
+        on_chunk: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        self.stream_generate_with_api_key(request, api_key, cancel_token, on_chunk)
+    }
+
+    fn list_models_with_api_key_and_base_url<'a>(
+        &'a self,
+        api_key: &'a str,
+        _base_url: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        self.list_models_with_api_key(api_key)
+    }
 }
 
 /// Pengikat ringan berumur-request antara adapter induk bersama dan satu kredensial varian terisolasi.
@@ -344,6 +379,7 @@ pub struct VariantBoundProvider {
     variant_id: String,
     variant_name: String,
     api_key: String,
+    base_url: Option<String>,
 }
 
 impl std::fmt::Debug for VariantBoundProvider {
@@ -365,12 +401,24 @@ impl VariantBoundProvider {
         variant_name: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Self {
+        Self::with_base_url(adapter, provider_id, variant_id, variant_name, api_key, None)
+    }
+
+    pub fn with_base_url(
+        adapter: Arc<dyn VariantCapableProvider>,
+        provider_id: impl Into<String>,
+        variant_id: impl Into<String>,
+        variant_name: impl Into<String>,
+        api_key: impl Into<String>,
+        base_url: Option<String>,
+    ) -> Self {
         Self {
             adapter,
             provider_id: provider_id.into(),
             variant_id: variant_id.into(),
             variant_name: variant_name.into(),
             api_key: api_key.into(),
+            base_url,
         }
     }
 }
@@ -395,7 +443,7 @@ impl AIProvider for VariantBoundProvider {
         Box::pin(async move {
             let mut resp = self
                 .adapter
-                .generate_with_api_key(request, &self.api_key)
+                .generate_with_api_key_and_base_url(request, &self.api_key, self.base_url.as_deref())
                 .await?;
             resp = resp.with_variant(self.variant_id.clone(), self.variant_name.clone());
             Ok(resp)
@@ -425,7 +473,13 @@ impl StreamProvider for VariantBoundProvider {
         Box::pin(async move {
             let mut resp = self
                 .adapter
-                .stream_generate_with_api_key(request, &self.api_key, cancel_token, on_chunk)
+                .stream_generate_with_api_key_and_base_url(
+                    request,
+                    &self.api_key,
+                    self.base_url.as_deref(),
+                    cancel_token,
+                    on_chunk,
+                )
                 .await?;
             resp = resp.with_variant(self.variant_id.clone(), self.variant_name.clone());
             Ok(resp)
@@ -595,6 +649,8 @@ pub struct RegisteredVariant {
     pub id: String,
     pub provider_id: String,
     pub name: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
     pub enabled: bool,
     pub configured: bool,
 }
@@ -741,6 +797,7 @@ impl ProviderRegistry {
                 id: vid,
                 provider_id: pid,
                 name: variant.name,
+                base_url: variant.base_url,
                 enabled: variant.enabled,
                 configured: variant.configured,
             },
@@ -815,12 +872,13 @@ impl ProviderRegistry {
             )
         })?;
 
-        Ok(VariantBoundProvider::new(
+        Ok(VariantBoundProvider::with_base_url(
             adapter,
             variant.provider_id,
             variant.id,
             variant.name,
             api_key,
+            variant.base_url,
         ))
     }
 

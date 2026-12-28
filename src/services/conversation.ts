@@ -25,6 +25,7 @@ export interface Message {
   mode: string | null;
   token_count: number | null;
   created_at: string;
+  context_refs_json?: string | null;
 }
 
 export function createConversation(title: string) {
@@ -41,6 +42,7 @@ export function createMessage(
   content: string,
   model: string | null = null,
   mode: string | null = null,
+  contextRefsJson: string | null = null,
 ) {
   return invoke<Message>("create_message", {
     conversationId,
@@ -48,6 +50,7 @@ export function createMessage(
     content,
     model,
     mode,
+    contextRefsJson,
   });
 }
 

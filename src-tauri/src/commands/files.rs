@@ -183,6 +183,23 @@ pub fn get_file_preview(
         });
     }
 
+    if record.extension.eq_ignore_ascii_case("html") || record.extension.eq_ignore_ascii_case("htm")
+    {
+        const MAX_HTML_PREVIEW_BYTES: usize = 512 * 1024;
+        let truncated = bytes.len() > MAX_HTML_PREVIEW_BYTES;
+        let slice = &bytes[..bytes.len().min(MAX_HTML_PREVIEW_BYTES)];
+        let html_text = String::from_utf8_lossy(slice).into_owned();
+        return Ok(FilePreviewResponse {
+            preview_kind: "html".to_string(),
+            text_preview: Some(html_text),
+            data_url: None,
+            provenance_note: Some("HTML document".to_string()),
+            truncated,
+            conversation_ids,
+            file: record,
+        });
+    }
+
     match adapters::extract_document_representation(
         &record.extension,
         &record.mime_type,

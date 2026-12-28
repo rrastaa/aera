@@ -51,20 +51,38 @@ impl TokenMurahProvider {
     }
 
     pub async fn list_models_for_key(&self, api_key: &str) -> Result<Vec<String>, String> {
-        let endpoint = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        self.list_models_for_key_with_base_url(api_key, None).await
+    }
+
+    pub async fn list_models_for_key_with_base_url(
+        &self,
+        api_key: &str,
+        base_url: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let effective_base = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.base_url);
+        let endpoint = format!("{}/models", effective_base.trim_end_matches('/'));
 
         let response = self
             .client
             .get(&endpoint)
+            .header(reqwest::header::ACCEPT, "application/json")
             .bearer_auth(api_key)
             .send()
             .await
-            .map_err(|error| format!("TokenMurah connection error: {error}"))?;
+            .map_err(|error| format!("Connection error ({endpoint}): {error}"))?;
 
         let status = response.status();
 
         if !status.is_success() {
-            return Err(format!("TokenMurah API error: {status}"));
+            let body = response.text().await.unwrap_or_default();
+            let snippet: String = body.trim().chars().take(180).collect();
+            if snippet.is_empty() {
+                return Err(format!("API error {status} from {endpoint}"));
+            }
+            return Err(format!("API error {status} from {endpoint}: {snippet}"));
         }
 
         let result: ModelListResponse = response
@@ -263,6 +281,21 @@ impl TokenMurahProvider {
         request: AIRequest,
         api_key: &str,
         cancel_token: &StreamCancelToken,
+        on_chunk: F,
+    ) -> Result<AIResponse, AIError>
+    where
+        F: FnMut(&str) -> bool + Send,
+    {
+        self.generate_stream_for_key_with_base_url(request, api_key, None, cancel_token, on_chunk)
+            .await
+    }
+
+    pub async fn generate_stream_for_key_with_base_url<F>(
+        &self,
+        request: AIRequest,
+        api_key: &str,
+        base_url: Option<&str>,
+        cancel_token: &StreamCancelToken,
         mut on_chunk: F,
     ) -> Result<AIResponse, AIError>
     where
@@ -272,9 +305,13 @@ impl TokenMurahProvider {
             return Err(AIError::Cancelled);
         }
 
+        let effective_base = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.base_url);
         let endpoint = format!(
             "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
+            effective_base.trim_end_matches('/')
         );
         let stream_timeout = self.config.timeout.max(std::time::Duration::from_secs(300));
         let mut full_content = String::new();
@@ -462,9 +499,23 @@ impl TokenMurahProvider {
         request: AIRequest,
         api_key: &str,
     ) -> Result<AIResponse, AIError> {
+        self.generate_for_key_with_base_url(request, api_key, None)
+            .await
+    }
+
+    pub async fn generate_for_key_with_base_url(
+        &self,
+        request: AIRequest,
+        api_key: &str,
+        base_url: Option<&str>,
+    ) -> Result<AIResponse, AIError> {
+        let effective_base = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.base_url);
         let endpoint = format!(
             "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
+            effective_base.trim_end_matches('/')
         );
 
         let payload = ChatRequest {
@@ -568,6 +619,40 @@ impl VariantCapableProvider for TokenMurahProvider {
         api_key: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
         Box::pin(self.list_models_for_key(api_key))
+    }
+
+    fn generate_with_api_key_and_base_url<'a>(
+        &'a self,
+        request: AIRequest,
+        api_key: &'a str,
+        base_url: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        Box::pin(self.generate_for_key_with_base_url(request, api_key, base_url))
+    }
+
+    fn stream_generate_with_api_key_and_base_url<'a>(
+        &'a self,
+        request: AIRequest,
+        api_key: &'a str,
+        base_url: Option<&'a str>,
+        cancel_token: &'a StreamCancelToken,
+        on_chunk: &'a mut (dyn FnMut(&str) -> bool + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<AIResponse, AIError>> + Send + 'a>> {
+        Box::pin(self.generate_stream_for_key_with_base_url(
+            request,
+            api_key,
+            base_url,
+            cancel_token,
+            on_chunk,
+        ))
+    }
+
+    fn list_models_with_api_key_and_base_url<'a>(
+        &'a self,
+        api_key: &'a str,
+        base_url: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        Box::pin(self.list_models_for_key_with_base_url(api_key, base_url))
     }
 }
 

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ai::providers::{
-    AIResponseMode, PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_TOKENMURAH, SUPPORTED_PROVIDERS,
+    AIResponseMode, PROVIDER_CUSTOM, PROVIDER_GEMINI, PROVIDER_OPENAI, PROVIDER_TOKENMURAH,
+    SUPPORTED_PROVIDERS,
 };
 use crate::ai::routing::RoutingConfig;
 use crate::database::Database;
@@ -15,6 +16,7 @@ pub fn default_variant_name_for_provider(provider_id: &str) -> &'static str {
         PROVIDER_TOKENMURAH => "TokenMurah Default",
         PROVIDER_OPENAI => "OpenAI Default",
         PROVIDER_GEMINI => "Gemini Default",
+        PROVIDER_CUSTOM => "Custom Default",
         _ => "Default Variant",
     }
 }

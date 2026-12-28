@@ -4,6 +4,7 @@ import { readStoredPreference, writeStoredPreference } from "./uiPreferences";
 
 export type FontSizePreset = "small" | "default" | "large" | "xlarge";
 export type DensityPreset = "compact" | "comfortable" | "spacious";
+export type DesignStyleId = "glass" | "monochrome";
 export type AccentPresetId =
   | "blue"
   | "emerald"
@@ -11,15 +12,36 @@ export type AccentPresetId =
   | "amber"
   | "rose"
   | "cyan"
+  | "mono"
   | "custom";
 
 export interface AppearancePreferences {
+  designStyle: DesignStyleId;
   fontSize: FontSizePreset;
   zoom: number; // 0.75 .. 1.50
   accentId: AccentPresetId;
   customAccentHex: string;
   density: DensityPreset;
 }
+
+export interface DesignStylePreset {
+  id: DesignStyleId;
+  name: string;
+  tagline: string;
+}
+
+export const DESIGN_STYLE_PRESETS: DesignStylePreset[] = [
+  {
+    id: "glass",
+    name: "AERA Glass",
+    tagline: "Midnight navy glassmorphic with ambient depth",
+  },
+  {
+    id: "monochrome",
+    name: "Monochrome Noir",
+    tagline: "Minimalist obsidian & silver monochrome, calm & distraction-free",
+  },
+];
 
 export interface AccentPreset {
   id: Exclude<AccentPresetId, "custom">;
@@ -35,6 +57,7 @@ export const ACCENT_PRESETS: AccentPreset[] = [
   { id: "amber", name: "Amber Sunset", hex: "#f5a957", hoverHex: "#ffbe78" },
   { id: "rose", name: "Rose Quartz", hex: "#ff7d97", hoverHex: "#ff9bb0" },
   { id: "cyan", name: "Cyan Aurora", hex: "#4fd1e8", hoverHex: "#76e0f2" },
+  { id: "mono", name: "Monochrome Silver", hex: "#e4e4e7", hoverHex: "#ffffff" },
 ];
 
 export const FONT_SIZE_PX: Record<FontSizePreset, number> = {
@@ -56,6 +79,7 @@ export const MAX_ZOOM = 1.5;
 export const ZOOM_STEP = 0.1;
 
 export const DEFAULT_APPEARANCE: AppearancePreferences = {
+  designStyle: "glass",
   fontSize: "default",
   zoom: 1.0,
   accentId: "blue",
@@ -114,6 +138,10 @@ export function loadAppearancePreferences(): AppearancePreferences {
     DEFAULT_APPEARANCE,
   );
   return {
+    designStyle:
+      stored.designStyle === "monochrome" || stored.designStyle === "glass"
+        ? stored.designStyle
+        : DEFAULT_APPEARANCE.designStyle,
     fontSize:
       stored.fontSize && stored.fontSize in FONT_SIZE_PX
         ? stored.fontSize
@@ -145,7 +173,10 @@ export function applyAppearanceToDocument(
 ): void {
   const { applyNativeZoom = false, broadcast = false } = options;
   const root = document.documentElement;
-  const { hex, hoverHex, rgb } = resolveAccentColors(prefs);
+  const { hex, hoverHex, rgb } =
+    prefs.designStyle === "monochrome"
+      ? { hex: "#e4e4e7", hoverHex: "#ffffff", rgb: "228, 228, 231" }
+      : resolveAccentColors(prefs);
 
   root.style.fontSize = `${FONT_SIZE_PX[prefs.fontSize]}px`;
   root.style.setProperty("--aera-font-scale", String(FONT_SCALE[prefs.fontSize]));
@@ -155,6 +186,7 @@ export function applyAppearanceToDocument(
   root.style.setProperty("--aera-accent-rgb", rgb);
   root.style.setProperty("--aera-zoom", String(clampZoom(prefs.zoom)));
   root.dataset.density = prefs.density;
+  root.dataset.designStyle = prefs.designStyle;
 
   if (applyNativeZoom) {
     void invoke("set_window_zoom", { zoom: clampZoom(prefs.zoom) }).catch(() => {});

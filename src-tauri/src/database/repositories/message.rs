@@ -15,6 +15,8 @@ pub struct Message {
     pub mode: Option<String>,
     pub token_count: Option<i64>,
     pub created_at: String,
+    #[serde(default)]
+    pub context_refs_json: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,6 +33,18 @@ pub fn create(
     model: Option<String>,
     mode: Option<String>,
 ) -> Result<Message, String> {
+    create_with_context_refs(database, conversation_id, role, content, model, mode, None)
+}
+
+pub fn create_with_context_refs(
+    database: &Database,
+    conversation_id: String,
+    role: String,
+    content: String,
+    model: Option<String>,
+    mode: Option<String>,
+    context_refs_json: Option<String>,
+) -> Result<Message, String> {
     let is_locked = conversation_crypto::is_conversation_locked_in_db(database, &conversation_id)?;
     let encrypted_content =
         conversation_crypto::encrypt_message_content(is_locked, &conversation_id, &content)?;
@@ -46,9 +60,17 @@ pub fn create(
     transaction
         .execute(
             "INSERT INTO messages (
-            id, conversation_id, role, content, model, mode
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, conversation_id, role, encrypted_content, model, mode],
+            id, conversation_id, role, content, model, mode, context_refs_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                conversation_id,
+                role,
+                encrypted_content,
+                model,
+                mode,
+                context_refs_json
+            ],
         )
         .map_err(|error| error.to_string())?;
 
@@ -64,7 +86,7 @@ pub fn create(
     let mut message = transaction
         .query_row(
             "SELECT id, conversation_id, role, content,
-                model, mode, token_count, created_at
+                model, mode, token_count, created_at, context_refs_json
          FROM messages WHERE id = ?1",
             [&id],
             |row| {
@@ -77,6 +99,7 @@ pub fn create(
                     mode: row.get(5)?,
                     token_count: row.get(6)?,
                     created_at: row.get(7)?,
+                    context_refs_json: row.get(8)?,
                 })
             },
         )
@@ -100,7 +123,7 @@ pub fn list(database: &Database, conversation_id: String) -> Result<Vec<Message>
     let mut statement = connection
         .prepare(
             "SELECT id, conversation_id, role, content,
-                model, mode, token_count, created_at
+                model, mode, token_count, created_at, context_refs_json
          FROM messages
          WHERE conversation_id = ?1
          ORDER BY created_at ASC, rowid ASC",
@@ -118,6 +141,7 @@ pub fn list(database: &Database, conversation_id: String) -> Result<Vec<Message>
                 mode: row.get(5)?,
                 token_count: row.get(6)?,
                 created_at: row.get(7)?,
+                context_refs_json: row.get(8)?,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -193,7 +217,7 @@ pub fn update_and_truncate_after(
     let mut updated = transaction
         .query_row(
             "SELECT id, conversation_id, role, content,
-                    model, mode, token_count, created_at
+                    model, mode, token_count, created_at, context_refs_json
              FROM messages WHERE id = ?1",
             [&message_id],
             |row| {
@@ -206,6 +230,7 @@ pub fn update_and_truncate_after(
                     mode: row.get(5)?,
                     token_count: row.get(6)?,
                     created_at: row.get(7)?,
+                    context_refs_json: row.get(8)?,
                 })
             },
         )

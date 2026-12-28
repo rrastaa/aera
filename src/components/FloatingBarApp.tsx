@@ -2,17 +2,24 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowUpRight,
+  Brain,
   Check,
   ChevronDown,
+  Copy,
   Crop,
+  Download,
+  ExternalLink,
+  Eye,
   FileText,
   GripVertical,
   Loader2,
   Lock,
   LockOpen,
   Maximize2,
+  MessageCircle,
   MessageSquare,
   Mic,
   MicOff,
@@ -31,9 +38,13 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from "lucide-react";
 
 import MarkdownMessage from "./MarkdownMessage";
+import AeraLogo from "./AeraLogo";
+import FilePreviewModal from "./FilePreviewModal";
+import GeneratedImageCard from "./GeneratedImageCard";
 import ThinkingStatus from "./ThinkingStatus";
 import TimerAlarmOverlay from "./TimerAlarmOverlay";
 import VoiceOrbWaveform, {
@@ -67,9 +78,12 @@ import {
 } from "../services/productivity";
 import { emitProductivityUpdated } from "../services/productivityEvents";
 import {
+  exportStoredFile,
   formatFileSize,
   getFilePreview,
   linkFilesToMessage,
+  listConversationFiles,
+  openStoredFile,
   uploadBrowserFile,
   uploadFileFromPath,
   type FileRecord,
@@ -112,11 +126,27 @@ interface FloatingMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  created_at?: string | null;
+  model?: string | null;
+  mode?: string | null;
   isStreaming?: boolean;
   isError?: boolean;
   liveStatus?: string | null;
   thinkingPrompt?: string;
   attachments?: { id: string; name: string; category: string }[];
+  generatedFiles?: FileRecord[];
+}
+
+const FLOATING_RESPONSE_MODE_KEY = "aera:floatingBar:responseMode";
+
+function formatFloatingMessageTime(raw?: string | null): string {
+  if (!raw) return "";
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? `${raw.replace(" ", "T")}Z`
+    : raw;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 interface PendingFloatingAttachment {
@@ -166,12 +196,15 @@ import {
   applyAppearanceToDocument,
   loadAppearancePreferences,
   type AppearancePreferences,
+  type DesignStyleId,
 } from "../services/appearance";
+import { handleFormatShortcut } from "../services/textFormatting";
 import {
-  applyInlineFormat,
-  handleFormatShortcut,
-  type InlineFormatKind,
-} from "../services/textFormatting";
+  loadPromptDraft,
+  normalizeDraftConversationKey,
+  savePromptDraft,
+  subscribePromptDrafts,
+} from "../services/promptDrafts";
 
 function isInternalToolJson(candidate: string): boolean {
   const t = candidate.trim();
@@ -191,9 +224,11 @@ function isInternalToolJson(candidate: string): boolean {
 function stripToolCallTags(text: string): string {
   if (!text) return text;
   let cleaned = text
-    .replace(/```[a-zA-Z0-9_-]*\s*<aera_tool_call>[\s\S]*?<\/aera_tool_call>\s*```/g, "")
-    .replace(/<aera_tool_call>[\s\S]*?<\/aera_tool_call>/g, "")
-    .replace(/<aera_tool_call[\s\S]*$/g, "");
+    .replace(/```[a-zA-Z0-9_-]*\s*<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>\s*```/g, "")
+    .replace(/<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>/g, "")
+    .replace(/<a?era_tool_call[\s\S]*$/g, "")
+    .replace(/<[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)[\s\S]*?<\/[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)>/g, "")
+    .replace(/<[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)[\s\S]*$/g, "");
 
   cleaned = cleaned.replace(/```(?:json)?\s*\n([\s\S]*?)```/gi, (match, body: string) =>
     isInternalToolJson(body) ? "" : match,
@@ -218,6 +253,23 @@ export default function FloatingBarApp() {
   const [mode, setMode] = useState<FloatingBarMode>("text");
   const [miniView, setMiniView] = useState<"chat" | "notes">("chat");
   const [appearKey, setAppearKey] = useState(0);
+  const [responseMode, setResponseMode] = useState<AIResponseMode>(() => {
+    try {
+      const saved = window.localStorage.getItem(FLOATING_RESPONSE_MODE_KEY);
+      if (saved === "quick" || saved === "conversation" || saved === "deep") {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return "quick";
+  });
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [previewFileId, setPreviewFileId] = useState<string | null>(null);
+  const [savedFileNoticeId, setSavedFileNoticeId] = useState<string | null>(null);
+  const [designStyle, setDesignStyle] = useState<DesignStyleId>(
+    () => loadAppearancePreferences().designStyle,
+  );
   const [lastExpandedMode, setLastExpandedMode] = useState<"text" | "voice" | "notes">("text");
   const [conversationId, setConversationId] = useState<string | null>(() => {
     try {
@@ -281,8 +333,18 @@ export default function FloatingBarApp() {
   const noteTitleRef = useRef<HTMLInputElement | null>(null);
   const noteBodyRef = useRef<HTMLTextAreaElement | null>(null);
   const [messages, setMessages] = useState<FloatingMessage[]>([]);
-  const [input, setInput] = useState("");
-  const [miniInput, setMiniInput] = useState("");
+  const draftSourceIdRef = useRef(`floating-${Math.random().toString(36).slice(2)}`);
+  const [input, setInput] = useState(() => loadPromptDraft(conversationId));
+  const [miniInput, setMiniInput] = useState(() => loadPromptDraft(conversationId));
+
+  const updateFloatingDraft = useCallback(
+    (nextVal: string) => {
+      setInput(nextVal);
+      setMiniInput(nextVal);
+      savePromptDraft(conversationId, nextVal, draftSourceIdRef.current);
+    },
+    [conversationId],
+  );
   const [pendingAttachments, setPendingAttachments] = useState<PendingFloatingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingFloatingAttachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
@@ -380,6 +442,10 @@ export default function FloatingBarApp() {
   const miniInputRef = useRef<HTMLTextAreaElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const miniChatScrollRef = useRef<HTMLDivElement | null>(null);
+  const isFloatingNearBottomRef = useRef(true);
+  const isMiniNearBottomRef = useRef(true);
+  const [showFloatingScrollBtn, setShowFloatingScrollBtn] = useState(false);
+  const [showMiniScrollBtn, setShowMiniScrollBtn] = useState(false);
   const activeStreamIdRef = useRef<string | null>(null);
   const skipHistoryLoadForIdRef = useRef<string | null>(null);
   const ignoreBlurUntilRef = useRef<number>(0);
@@ -475,13 +541,16 @@ export default function FloatingBarApp() {
   useEffect(() => {
     let unlistenAppearance: (() => void) | null = null;
 
-    applyAppearanceToDocument(loadAppearancePreferences(), {
+    const initialAppearance = loadAppearancePreferences();
+    setDesignStyle(initialAppearance.designStyle);
+    applyAppearanceToDocument(initialAppearance, {
       applyNativeZoom: false,
       broadcast: false,
     });
 
     void listen<AppearancePreferences>("aera:appearance-changed", (event) => {
       if (event.payload) {
+        setDesignStyle(event.payload.designStyle ?? "glass");
         applyAppearanceToDocument(event.payload, {
           applyNativeZoom: false,
           broadcast: false,
@@ -493,7 +562,9 @@ export default function FloatingBarApp() {
 
     const onStorage = (e: StorageEvent) => {
       if (e.key && e.key.includes("appearance")) {
-        applyAppearanceToDocument(loadAppearancePreferences(), {
+        const nextPrefs = loadAppearancePreferences();
+        setDesignStyle(nextPrefs.designStyle);
+        applyAppearanceToDocument(nextPrefs, {
           applyNativeZoom: false,
           broadcast: false,
         });
@@ -506,6 +577,17 @@ export default function FloatingBarApp() {
       window.removeEventListener("storage", onStorage);
     };
   }, []);
+
+  useEffect(() => {
+    const activeKey = normalizeDraftConversationKey(conversationId);
+    return subscribePromptDrafts((payload) => {
+      if (payload.sourceId === draftSourceIdRef.current) return;
+      if (payload.conversationId === activeKey) {
+        setInput(payload.text);
+        setMiniInput(payload.text);
+      }
+    });
+  }, [conversationId]);
 
   const scheduleListeningResume = useCallback(
     (delayMs = 400) => {
@@ -744,6 +826,9 @@ export default function FloatingBarApp() {
 
   // Load persisted floating bar conversation from SQLite on mount (never overwrite an active streaming send!)
   useEffect(() => {
+    const savedDraft = loadPromptDraft(conversationId);
+    setInput(savedDraft);
+    setMiniInput(savedDraft);
     setIsConvLocked(false);
     setFbUnlockPassword("");
     setFbUnlockError("");
@@ -756,15 +841,43 @@ export default function FloatingBarApp() {
       skipHistoryLoadForIdRef.current = null;
       return;
     }
-    void listMessages(conversationId)
-      .then((rows) => {
+    void Promise.all([
+      listMessages(conversationId),
+      listConversationFiles(conversationId).catch(() => []),
+    ])
+      .then(([rows, convFiles]) => {
         if (isLoadingRef.current) return;
+        const generatedByMsg = new Map<string, FileRecord[]>();
+        const attachmentsByMsg = new Map<string, { id: string; name: string; category: string }[]>();
+        for (const entry of convFiles) {
+          if (!entry.message_id) continue;
+          if (entry.link_role === "generated") {
+            const list = generatedByMsg.get(entry.message_id) ?? [];
+            if (!list.some((f) => f.id === entry.file.id)) list.push(entry.file);
+            generatedByMsg.set(entry.message_id, list);
+          } else {
+            const list = attachmentsByMsg.get(entry.message_id) ?? [];
+            if (!list.some((a) => a.id === entry.file.id)) {
+              list.push({
+                id: entry.file.id,
+                name: entry.file.display_name,
+                category: entry.file.category,
+              });
+            }
+            attachmentsByMsg.set(entry.message_id, list);
+          }
+        }
         setIsConvLocked(false);
         setMessages(
           rows.map((m) => ({
             id: m.id,
             role: m.role === "user" ? "user" : "assistant",
             content: m.content,
+            created_at: m.created_at,
+            model: m.model,
+            mode: m.mode,
+            attachments: attachmentsByMsg.get(m.id),
+            generatedFiles: generatedByMsg.get(m.id),
           })),
         );
       })
@@ -959,11 +1072,61 @@ export default function FloatingBarApp() {
     };
   }, [isVisible, mode, miniView, scrollToLatestUserBubble]);
 
-  // Auto-scroll chat area (both Expanded Text Mode and Minimized Mini Widget) to latest streaming chunk
-  useEffect(() => {
-    if (mode === "text" && chatScrollRef.current) {
+  const handleFloatingScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    isFloatingNearBottomRef.current = nearBottom;
+    setShowFloatingScrollBtn(!nearBottom);
+  }, []);
+
+  const handleMiniScroll = useCallback(() => {
+    const el = miniChatScrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    isMiniNearBottomRef.current = nearBottom;
+    setShowMiniScrollBtn(!nearBottom);
+  }, []);
+
+  const handleFloatingWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < -2) {
+      isFloatingNearBottomRef.current = false;
+      setShowFloatingScrollBtn(true);
+    }
+  }, []);
+
+  const handleMiniWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < -2) {
+      isMiniNearBottomRef.current = false;
+      setShowMiniScrollBtn(true);
+    }
+  }, []);
+
+  const scrollFloatingToBottom = useCallback(() => {
+    isFloatingNearBottomRef.current = true;
+    setShowFloatingScrollBtn(false);
+    if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
-    } else if (mode === "minimized" && miniChatScrollRef.current) {
+    }
+  }, []);
+
+  const scrollMiniToBottom = useCallback(() => {
+    isMiniNearBottomRef.current = true;
+    setShowMiniScrollBtn(false);
+    if (miniChatScrollRef.current) {
+      miniChatScrollRef.current.scrollTop = miniChatScrollRef.current.scrollHeight;
+    }
+  }, []);
+
+  // Auto-scroll chat area (Expanded & Minimized) ONLY when user is near the bottom
+  useEffect(() => {
+    if (mode === "text" && chatScrollRef.current && isFloatingNearBottomRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    } else if (
+      mode === "minimized" &&
+      miniChatScrollRef.current &&
+      isMiniNearBottomRef.current
+    ) {
       miniChatScrollRef.current.scrollTop = miniChatScrollRef.current.scrollHeight;
     }
   }, [messages, mode, pendingProposals.length]);
@@ -1342,6 +1505,10 @@ export default function FloatingBarApp() {
 
       setIsLoading(true);
       isLoadingRef.current = true;
+      isFloatingNearBottomRef.current = true;
+      isMiniNearBottomRef.current = true;
+      setShowFloatingScrollBtn(false);
+      setShowMiniScrollBtn(false);
       setActiveLiveStatus("Thinking");
       if (options?.speakReply) {
         isVoiceReplyStreamingRef.current = true;
@@ -1385,6 +1552,8 @@ export default function FloatingBarApp() {
             id: savedUser.id,
             role: "user",
             content: prompt,
+            created_at: savedUser.created_at,
+            mode: options?.responseMode ?? responseMode,
             attachments: attachedFiles.map((f) => ({
               id: f.id,
               name: f.display_name,
@@ -1512,18 +1681,39 @@ export default function FloatingBarApp() {
         const finalClean =
           stripToolCallTags(response.content) || stripToolCallTags(accumulated);
 
+        const resolvedModelLabel =
+          response.routing?.actual_model_display_name ??
+          response.model ??
+          null;
+
         const savedAssistant = await createMessage(
           convId,
           "assistant",
           finalClean,
-          response.model,
+          resolvedModelLabel,
           options?.responseMode ?? "quick",
         );
+
+        if (response.generated_files && response.generated_files.length > 0) {
+          void linkFilesToMessage(
+            response.generated_files.map((f) => f.id),
+            convId,
+            savedAssistant.id,
+            "generated",
+          ).catch(() => {});
+        }
 
         upsertAssistant(() => ({
           id: savedAssistant.id,
           role: "assistant",
           content: finalClean,
+          created_at: savedAssistant.created_at,
+          model: resolvedModelLabel,
+          mode: options?.responseMode ?? "quick",
+          generatedFiles:
+            response.generated_files && response.generated_files.length > 0
+              ? response.generated_files
+              : undefined,
           isStreaming: false,
           liveStatus: null,
         }));
@@ -2061,7 +2251,46 @@ export default function FloatingBarApp() {
     return () => window.clearInterval(timer);
   }, [voiceSessionActive, voiceLocale, sendMessageToAera, scheduleListeningResume]);
 
-  // Press Escape anywhere in Floating Bar to hide cleanly, or Space in Voice Mode to Send Now / Interrupt
+  const focusFloatingInput = useCallback((target: "text" | "minimized" = "text") => {
+    const attempt = () => {
+      const el = target === "minimized" ? miniInputRef.current : inputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // ignore selection errors
+      }
+    };
+    window.requestAnimationFrame(attempt);
+    window.setTimeout(attempt, 70);
+    window.setTimeout(attempt, 180);
+  }, []);
+
+  const handleMinimizeRef = useRef<() => void>(() => {});
+  const handleExpandRef = useRef<() => void>(() => {});
+
+  // Auto-focus input whenever Floating Bar becomes visible in text mode or regains window focus
+  useEffect(() => {
+    if (isVisible && mode === "text") {
+      focusFloatingInput("text");
+    }
+  }, [isVisible, mode, appearKey, focusFloatingInput]);
+
+  useEffect(() => {
+    const onWindowFocus = () => {
+      if (!isVisibleRef.current || modeRef.current !== "text") return;
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || (active.tagName !== "INPUT" && active.tagName !== "TEXTAREA")) {
+        focusFloatingInput("text");
+      }
+    };
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, [focusFloatingInput]);
+
+  // Press Escape anywhere in Floating Bar to hide cleanly, Cmd+M to toggle Mini Widget, or Space in Voice Mode to Send Now / Interrupt
   useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
       const editingNotes =
@@ -2070,6 +2299,21 @@ export default function FloatingBarApp() {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s" && editingNotes) {
         event.preventDefault();
         void persistFloatingNote();
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "m"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (modeRef.current === "minimized") {
+          handleExpandRef.current();
+        } else {
+          handleMinimizeRef.current();
+        }
         return;
       }
       if (event.key === " " && modeRef.current === "voice") {
@@ -2128,7 +2372,7 @@ export default function FloatingBarApp() {
         setAppearKey((k) => k + 1);
 
         if (next === "text") {
-          window.setTimeout(() => inputRef.current?.focus(), 60);
+          focusFloatingInput("text");
         } else if (next === "voice" && !voiceSessionRef.current && voiceCaptureModeRef.current === "auto") {
           void beginVoiceSession();
         }
@@ -2209,11 +2453,13 @@ export default function FloatingBarApp() {
     ignoreBlurUntilRef.current = Date.now() + 300;
     setMode(target);
     if (target === "text") {
-      window.setTimeout(() => inputRef.current?.focus(), 60);
+      focusFloatingInput("text");
     } else if (target === "notes" && activeNoteId !== "list") {
       window.setTimeout(() => noteBodyRef.current?.focus(), 60);
     }
   }
+  handleMinimizeRef.current = handleMinimize;
+  handleExpandRef.current = handleExpand;
 
   function handleNewFloatingChat() {
     setConvPickerOpen(false);
@@ -2263,7 +2509,7 @@ export default function FloatingBarApp() {
     const trimmed = input.trim();
     const readyFiles = await consumeReadyAttachmentsAsync();
     if ((!trimmed && readyFiles.length === 0) || isLoadingRef.current) return;
-    setInput("");
+    updateFloatingDraft("");
     if (autoMinimizeOnSend) {
       setLastExpandedMode("text");
       setMiniView("chat");
@@ -2271,7 +2517,7 @@ export default function FloatingBarApp() {
     }
     void sendMessageToAera(trimmed, {
       speakReply: false,
-      responseMode: fvSettingsRef.current.floatingChatMode,
+      responseMode,
       attachments: readyFiles,
     });
   }
@@ -2377,15 +2623,208 @@ export default function FloatingBarApp() {
     const trimmed = miniInput.trim();
     const readyFiles = await consumeReadyAttachmentsAsync();
     if ((!trimmed && readyFiles.length === 0) || isLoadingRef.current) return;
-    setMiniInput("");
+    updateFloatingDraft("");
     if (miniInputRef.current) {
       miniInputRef.current.style.height = "auto";
     }
     void sendMessageToAera(trimmed, {
       speakReply: false,
-      responseMode: fvSettingsRef.current.floatingChatMode,
+      responseMode,
       attachments: readyFiles,
     });
+  }
+
+  const updateResponseMode = useCallback((nextMode: AIResponseMode) => {
+    setResponseMode(nextMode);
+    try {
+      window.localStorage.setItem(FLOATING_RESPONSE_MODE_KEY, nextMode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleCopyFloatingMessage = useCallback((msgId: string, content: string) => {
+    void navigator.clipboard.writeText(content).then(() => {
+      setCopiedMessageId(msgId);
+      window.setTimeout(() => {
+        setCopiedMessageId((prev) => (prev === msgId ? null : prev));
+      }, 1600);
+    }).catch(() => {});
+  }, []);
+
+  function renderResponseModePills(compact = false) {
+    const items: { id: AIResponseMode; label: string; Icon: typeof Zap }[] = [
+      { id: "quick", label: "Quick", Icon: Zap },
+      { id: "conversation", label: "Conversation", Icon: MessageCircle },
+      { id: "deep", label: "Deep", Icon: Brain },
+    ];
+    return (
+      <div className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5">
+        {items.map(({ id, label, Icon }) => {
+          const active = responseMode === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              disabled={isLoading}
+              onClick={() => updateResponseMode(id)}
+              title={`${label} mode`}
+              aria-label={`${label} mode`}
+              className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-45 ${
+                active
+                  ? "border-[rgba(var(--aera-accent-rgb),0.45)] bg-[rgba(var(--aera-accent-rgb),0.2)] text-[#dce9ff]"
+                  : "border-transparent bg-transparent text-[#8ea1c2] hover:text-[#dce7fa]"
+              }`}
+            >
+              <Icon size={compact ? 10 : 11} />
+              {!compact && <span>{label}</span>}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+
+  function renderFloatingMessageMeta(msg: FloatingMessage, compact = false) {
+    if (msg.isStreaming) return null;
+    const isUser = msg.role === "user";
+    const timeLabel = formatFloatingMessageTime(msg.created_at);
+    const isCopied = copiedMessageId === msg.id;
+    const copyText = isUser ? msg.content : stripToolCallTags(msg.content);
+
+    return (
+      <div
+        className={`flex flex-wrap items-center gap-1.5 px-0.5 text-[9.5px] text-[#7c90b2] ${
+          isUser ? "justify-end" : "justify-start"
+        }`}
+      >
+        {timeLabel && <span>{timeLabel}</span>}
+        {!isUser && msg.model && (
+          <span className="max-w-[140px] truncate rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0 text-[9px] text-[#9fb3d6]">
+            {msg.model}
+          </span>
+        )}
+        {copyText && (
+          <button
+            type="button"
+            onClick={() => handleCopyFloatingMessage(msg.id, copyText)}
+            className="inline-flex cursor-pointer items-center gap-1 rounded border-none bg-transparent px-1 py-0.5 text-[9.5px] text-[#8ca0c4] transition-colors hover:bg-white/[0.07] hover:text-white"
+            title={isCopied ? "Copied" : "Copy message"}
+            aria-label="Copy message"
+          >
+            {isCopied ? <Check size={compact ? 10 : 11} className="text-[#7be0b4]" /> : <Copy size={compact ? 10 : 11} />}
+            {!compact && <span>{isCopied ? "Copied" : "Copy"}</span>}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  function renderGeneratedFiles(files: FileRecord[] | undefined, compact = false) {
+    if (!files || files.length === 0) return null;
+    return (
+      <div className={`mt-1 flex w-full flex-col ${compact ? "gap-1.5" : "gap-2"}`}>
+        {files.map((file) => {
+          const isSaved = savedFileNoticeId === file.id;
+          if (file.category === "image") {
+            return (
+              <div key={file.id} className={compact ? "max-w-[260px]" : "max-w-full"}>
+                <GeneratedImageCard
+                  file={file}
+                  onPreview={(id) => {
+                    if (compact) handleExpand();
+                    setPreviewFileId(id);
+                  }}
+                />
+              </div>
+            );
+          }
+
+          return (
+            <div
+              key={file.id}
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2b426b] bg-[#0e192e]/95 ${
+                compact ? "px-2.5 py-1.5" : "px-3 py-2"
+              }`}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <div
+                  className={`grid shrink-0 place-items-center rounded-lg border border-white/10 bg-white/[0.05] text-[#9ec0ff] ${
+                    compact ? "h-6 w-6" : "h-7 w-7"
+                  }`}
+                >
+                  <FileText size={compact ? 12 : 14} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={`truncate font-semibold text-[#e8edf8] ${
+                      compact ? "text-[11px]" : "text-[12px]"
+                    }`}
+                    title={file.display_name}
+                  >
+                    {file.display_name}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[9.5px] text-[#8ca0c4]">
+                    <span className="rounded bg-[#1a2945] px-1 py-0 font-semibold text-[#9ec0ff] uppercase">
+                      {file.extension}
+                    </span>
+                    <span>{formatFileSize(file.size_bytes)}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (compact) handleExpand();
+                    setPreviewFileId(file.id);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] font-medium text-[#d4e2fa] transition-colors hover:bg-white/[0.12] hover:text-white"
+                  title="Preview file"
+                >
+                  <Eye size={11} />
+                  {!compact && <span>Preview</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void openStoredFile(file.id).catch(() => {});
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] font-medium text-[#d4e2fa] transition-colors hover:bg-white/[0.12] hover:text-white"
+                  title="Open in default app"
+                >
+                  <ExternalLink size={11} />
+                  {!compact && <span>Open</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void exportStoredFile(file.id)
+                      .then(() => {
+                        setSavedFileNoticeId(file.id);
+                        window.setTimeout(() => {
+                          setSavedFileNoticeId((cur) => (cur === file.id ? null : cur));
+                        }, 1800);
+                      })
+                      .catch(() => {});
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] font-medium text-[#d4e2fa] transition-colors hover:bg-white/[0.12] hover:text-white"
+                  title="Save to Downloads"
+                >
+                  {isSaved ? (
+                    <Check size={11} className="text-[#7be0b4]" />
+                  ) : (
+                    <Download size={11} />
+                  )}
+                  {!compact && <span>{isSaved ? "Saved" : "Save"}</span>}
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
   }
 
   function handleMiniSubmit(e: React.FormEvent) {
@@ -2860,10 +3299,18 @@ export default function FloatingBarApp() {
   }
 
   const panelAlpha = Math.max(0.7, Math.min(1, fvSettings.floatingOpacity ?? 0.94));
-  const floatingSurfaceStyle: React.CSSProperties = {
-    borderColor: "rgba(var(--aera-accent-rgb), 0.30)",
-    backgroundImage: `radial-gradient(circle at 82% 12%, rgba(var(--aera-accent-rgb), 0.20), transparent 50%), radial-gradient(circle at 18% 88%, rgba(var(--aera-accent-rgb), 0.13), transparent 48%), linear-gradient(160deg, rgba(10, 16, 29, ${panelAlpha}) 0%, rgba(15, 24, 43, ${panelAlpha}) 55%, rgba(12, 20, 36, ${panelAlpha}) 100%)`,
-  };
+  const floatingSurfaceStyle: React.CSSProperties =
+    designStyle === "monochrome"
+      ? {
+          borderColor: "rgba(255, 255, 255, 0.11)",
+          backgroundColor: `rgba(11, 11, 14, ${panelAlpha})`,
+          backgroundImage: "none",
+          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.65)",
+        }
+      : {
+          borderColor: "rgba(var(--aera-accent-rgb), 0.30)",
+          backgroundImage: `radial-gradient(circle at 82% 12%, rgba(var(--aera-accent-rgb), 0.20), transparent 50%), radial-gradient(circle at 18% 88%, rgba(var(--aera-accent-rgb), 0.13), transparent 48%), linear-gradient(160deg, rgba(10, 16, 29, ${panelAlpha}) 0%, rgba(15, 24, 43, ${panelAlpha}) 55%, rgba(12, 20, 36, ${panelAlpha}) 100%)`,
+        };
 
   // --- MODE 4: FLOATING QUICK NOTES (Apple Notes-style right over any app!) ---
   if (mode === "notes") {
@@ -2957,7 +3404,7 @@ export default function FloatingBarApp() {
                 type="button"
                 onClick={handleMinimize}
                 className="grid h-7 w-7 cursor-pointer place-items-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#b4c5e4] hover:bg-white/[0.1]"
-                title="Minimize to Mini Widget"
+                title="Minimize to Mini Widget (⌘M)"
               >
                 <Minimize2 size={13} />
               </button>
@@ -3234,6 +3681,7 @@ export default function FloatingBarApp() {
             </button>
 
             <div className="flex shrink-0 items-center gap-1">
+              {miniView === "chat" && renderResponseModePills(true)}
               <button
                 type="button"
                 onClick={() => {
@@ -3485,10 +3933,13 @@ export default function FloatingBarApp() {
 
               {/* Mini Scrollable Chat Output Area */}
               {messages.length > 0 ? (
-                <div
-                  ref={miniChatScrollRef}
-                  className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto border-t border-white/[0.07] pt-2 pr-0.5"
-                >
+                <div className="relative flex min-h-0 flex-1 flex-col">
+                  <div
+                    ref={miniChatScrollRef}
+                    onScroll={handleMiniScroll}
+                    onWheel={handleMiniWheel}
+                    className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto border-t border-white/[0.07] pt-2 pr-0.5"
+                  >
                   {(miniChatSize ? messages : messages.slice(-4)).map((msg) => {
                     const isUser = msg.role === "user";
                     const isThinking = !isUser && Boolean(msg.isStreaming) && !msg.content;
@@ -3544,16 +3995,30 @@ export default function FloatingBarApp() {
                             {isWorking && (
                               <ThinkingStatus
                                 promptText={msg.thinkingPrompt ?? ""}
-                                mode="quick"
+                                mode={responseMode}
                                 liveStatus={msg.liveStatus}
                                 compact
                               />
                             )}
+                            {renderGeneratedFiles(msg.generatedFiles, true)}
+                            {renderFloatingMessageMeta(msg, true)}
                           </>
                         )}
                       </div>
                     );
                   })}
+                  </div>
+                  {showMiniScrollBtn && (
+                    <button
+                      type="button"
+                      onClick={scrollMiniToBottom}
+                      className="absolute right-1.5 bottom-1.5 z-10 grid h-6 w-6 cursor-pointer place-items-center rounded-full border border-white/15 bg-[#132038]/90 text-[#dbe7ff] shadow-md backdrop-blur-sm hover:bg-[#1c2e4f]"
+                      title="Scroll to bottom"
+                      aria-label="Scroll to bottom"
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                  )}
                 </div>
               ) : miniChatSize ? (
                 <div className="min-h-0 flex-1" />
@@ -3573,7 +4038,7 @@ export default function FloatingBarApp() {
                   value={miniInput}
                   onPaste={(e) => handlePasteEvent(e, "minimized")}
                   onChange={(e) => {
-                    setMiniInput(e.target.value);
+                    updateFloatingDraft(e.target.value);
                     const el = e.currentTarget;
                     el.style.height = "auto";
                     el.style.height = `${Math.min(76, Math.max(32, el.scrollHeight))}px`;
@@ -3613,26 +4078,6 @@ export default function FloatingBarApp() {
                   data-form-type="other"
                   className="max-h-[76px] min-h-[32px] flex-1 resize-none rounded-[10px] border border-white/[0.09] bg-white/[0.045] px-2.5 py-1.5 font-sans text-[12px] leading-[1.45] text-[#edf2fa] outline-none placeholder:text-white/35 focus:border-accent"
                 />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConvPickerOpen(false);
-                    setMode("voice");
-                    setLastExpandedMode("voice");
-                    if (!voiceSessionRef.current) {
-                      void beginVoiceSession();
-                    }
-                  }}
-                  className={`grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] border transition-colors ${
-                    voiceSessionActive && !voicePaused
-                      ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#5eead4]"
-                      : "border-white/[0.1] bg-white/[0.05] text-[#c5d8ff] hover:bg-white/[0.12]"
-                  }`}
-                  title="Open Voice Mode (⌥⌘A)"
-                  aria-label="Open Voice Mode"
-                >
-                  <Mic size={13} />
-                </button>
                 {svSettings.enabled && (
                   <button
                     type="button"
@@ -3662,12 +4107,33 @@ export default function FloatingBarApp() {
                   >
                     <Square size={11} fill="currentColor" />
                   </button>
+                ) : !miniInput.trim() && !hasReadyAttachments && pendingAttachments.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConvPickerOpen(false);
+                      setMode("voice");
+                      setLastExpandedMode("voice");
+                      if (!voiceSessionRef.current) {
+                        void beginVoiceSession();
+                      }
+                    }}
+                    className={`grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] border transition-colors ${
+                      voiceSessionActive && !voicePaused
+                        ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#5eead4]"
+                        : "border-white/[0.1] bg-white/[0.05] text-[#c5d8ff] hover:bg-white/[0.12]"
+                    }`}
+                    title="Record / Open Voice Mode (⌥⌘A)"
+                    aria-label="Record / Open Voice Mode"
+                  >
+                    <Mic size={13} />
+                  </button>
                 ) : (
                   <button
                     type="submit"
-                    disabled={!miniInput.trim() && !hasReadyAttachments && pendingAttachments.length === 0}
-                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] bg-accent text-white disabled:opacity-40"
+                    className="grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[10px] bg-accent text-white"
                     title="Send"
+                    aria-label="Send"
                   >
                     <Send size={12} />
                   </button>
@@ -3748,7 +4214,7 @@ export default function FloatingBarApp() {
                 type="button"
                 onClick={handleMinimize}
                 className="grid h-7 w-7 cursor-pointer place-items-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#b4c5e4] hover:bg-white/[0.1]"
-                title="Minimize to Mini Widget (keeps voice session active)"
+                title="Minimize to Mini Widget (⌘M, keeps voice session active)"
               >
                 <Minimize2 size={13} />
               </button>
@@ -4078,7 +4544,7 @@ export default function FloatingBarApp() {
           <div className="flex min-w-0 items-center gap-1.5">
             <GripVertical size={13} className="shrink-0 text-[#667899]" />
             <div className="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-[rgba(var(--aera-accent-rgb),0.18)] text-[#9fc0ff]">
-              <Sparkles size={13} />
+              <AeraLogo size={14} />
             </div>
             <button
               type="button"
@@ -4170,7 +4636,7 @@ export default function FloatingBarApp() {
               type="button"
               onClick={handleMinimize}
               className="grid h-7 w-7 cursor-pointer place-items-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#b4c5e4] hover:bg-white/[0.1]"
-              title="Minimize to Mini Widget"
+              title="Minimize to Mini Widget (⌘M)"
             >
               <Minimize2 size={13} />
             </button>
@@ -4203,10 +4669,13 @@ export default function FloatingBarApp() {
 
         {/* Conversation Area ABOVE Input Bar (grows upward, scrollable at max height) */}
         {messages.length > 0 && (
-          <div
-            ref={chatScrollRef}
-            className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
-          >
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <div
+              ref={chatScrollRef}
+              onScroll={handleFloatingScroll}
+              onWheel={handleFloatingWheel}
+              className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
+            >
             {messages.map((msg) => {
               const isUser = msg.role === "user";
               const isThinking = !isUser && Boolean(msg.isStreaming) && !msg.content;
@@ -4261,16 +4730,30 @@ export default function FloatingBarApp() {
                       {isWorking && (
                         <ThinkingStatus
                           promptText={msg.thinkingPrompt ?? ""}
-                          mode="quick"
+                          mode={responseMode}
                           liveStatus={msg.liveStatus}
                           compact
                         />
                       )}
+                      {renderGeneratedFiles(msg.generatedFiles, false)}
+                      {renderFloatingMessageMeta(msg, false)}
                     </>
                   )}
                 </div>
               );
             })}
+            </div>
+            {showFloatingScrollBtn && (
+              <button
+                type="button"
+                onClick={scrollFloatingToBottom}
+                className="absolute right-3 bottom-2 z-10 grid h-7 w-7 cursor-pointer place-items-center rounded-full border border-white/15 bg-[#132038]/90 text-[#dbe7ff] shadow-md backdrop-blur-sm hover:bg-[#1c2e4f]"
+                title="Scroll to bottom"
+                aria-label="Scroll to bottom"
+              >
+                <ArrowDown size={13} />
+              </button>
+            )}
           </div>
         )}
 
@@ -4290,7 +4773,7 @@ export default function FloatingBarApp() {
               rows={1}
               value={input}
               onPaste={(e) => handlePasteEvent(e, "expanded")}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => updateFloatingDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (handleFormatShortcut(e, inputRef.current, input, setInput)) {
                   return;
@@ -4312,27 +4795,6 @@ export default function FloatingBarApp() {
               spellCheck={false}
               data-form-type="other"
             />
-
-            <button
-              type="button"
-              onClick={() => {
-                setConvPickerOpen(false);
-                setMode("voice");
-                setLastExpandedMode("voice");
-                if (!voiceSessionRef.current) {
-                  void beginVoiceSession();
-                }
-              }}
-              className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border transition-colors ${
-                voiceSessionActive && !voicePaused
-                  ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#5eead4]"
-                  : "border-white/[0.1] bg-white/[0.05] text-[#c5d8ff] hover:bg-white/[0.12]"
-              }`}
-              title="Switch to Voice Mode (⌥⌘A)"
-              aria-label="Switch to Voice Mode"
-            >
-              <Mic size={15} />
-            </button>
 
             {svSettings.enabled && (
               <button
@@ -4364,51 +4826,52 @@ export default function FloatingBarApp() {
               >
                 <Square size={12} fill="currentColor" />
               </button>
+            ) : !input.trim() && !hasReadyAttachments && pendingAttachments.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setConvPickerOpen(false);
+                  setMode("voice");
+                  setLastExpandedMode("voice");
+                  if (!voiceSessionRef.current) {
+                    void beginVoiceSession();
+                  }
+                }}
+                className={`grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] border transition-colors ${
+                  voiceSessionActive && !voicePaused
+                    ? "border-[rgba(74,214,161,0.5)] bg-[rgba(74,214,161,0.2)] text-[#5eead4]"
+                    : "border-white/[0.1] bg-white/[0.05] text-[#c5d8ff] hover:bg-white/[0.12]"
+                }`}
+                title="Record / Open Voice Mode (⌥⌘A)"
+                aria-label="Record / Open Voice Mode"
+              >
+                <Mic size={15} />
+              </button>
             ) : (
               <button
                 type="button"
                 onClick={() => void handleTextSubmit()}
-                disabled={!input.trim() && !hasReadyAttachments && pendingAttachments.length === 0}
-                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-accent text-white transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+                className="grid h-9 w-9 shrink-0 cursor-pointer place-items-center rounded-[11px] bg-accent text-white transition-all hover:brightness-110"
                 title="Send message"
+                aria-label="Send message"
               >
                 <Send size={14} />
               </button>
             )}
           </div>
 
-          <div className="mt-1 flex items-center justify-between gap-2 pt-0.5">
-            <div className="flex items-center gap-0.5">
-              {(
-                [
-                  { id: "bold" as InlineFormatKind, label: "B", cls: "font-bold", title: "Bold (⌘B)" },
-                  { id: "italic" as InlineFormatKind, label: "I", cls: "italic", title: "Italic (⌘I)" },
-                  { id: "underline" as InlineFormatKind, label: "U", cls: "underline", title: "Underline (⌘U)" },
-                  { id: "strike" as InlineFormatKind, label: "S", cls: "line-through", title: "Strikethrough (⌘⇧S)" },
-                  { id: "code" as InlineFormatKind, label: "</>", cls: "font-mono text-[9.5px]", title: "Code (⌘E)" },
-                ] as const
-              ).map((fmt) => (
-                <button
-                  key={fmt.id}
-                  type="button"
-                  disabled={isLoading}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() =>
-                    applyInlineFormat(inputRef.current, input, setInput, fmt.id)
-                  }
-                  className={`grid h-5 min-w-5 cursor-pointer place-items-center rounded border border-transparent bg-transparent px-1 text-[10.5px] text-[#7f93b5] hover:border-white/10 hover:bg-white/[0.06] hover:text-white disabled:opacity-40 ${fmt.cls}`}
-                  title={fmt.title}
-                >
-                  {fmt.label}
-                </button>
-              ))}
-            </div>
+          <div className="mt-1.5 flex items-center justify-between gap-2 pt-0.5">
+            {renderResponseModePills(false)}
             <span className="text-[10px] text-[#6d80a3]">
-              ⌘B/I/U format · Enter send
+              Enter to send · Shift + Enter for new line
             </span>
           </div>
         </div>
       </div>
+      <FilePreviewModal
+        fileId={previewFileId}
+        onClose={() => setPreviewFileId(null)}
+      />
     </div>
   );
 }

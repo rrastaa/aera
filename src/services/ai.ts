@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { FileRecord } from "./files";
 import type { AIProvider } from "./secureStorage";
+import type { ContextRef } from "./contextMentions";
 
 // Mode respons yang tersedia di Aera
 export type AIResponseMode = "quick" | "conversation" | "deep";
@@ -99,11 +100,13 @@ export async function generateAIResponse(
   conversationId: string,
   mode: AIResponseMode,
   attachmentFileIds?: string[],
+  contextRefs?: ContextRef[],
 ): Promise<AIResponse> {
   return await invoke<AIResponse>("generate_ai_response", {
     conversationId,
     mode,
     attachmentFileIds: attachmentFileIds && attachmentFileIds.length > 0 ? attachmentFileIds : null,
+    contextRefs: contextRefs && contextRefs.length > 0 ? contextRefs : null,
   });
 }
 
@@ -115,6 +118,7 @@ export async function generateAIResponseStream(
   onChunk: (delta: string) => void,
   attachmentFileIds?: string[],
   onStatus?: (status: string) => void,
+  contextRefs?: ContextRef[],
 ): Promise<AIResponse> {
   const channel = new Channel<StreamEvent>();
 
@@ -131,6 +135,7 @@ export async function generateAIResponseStream(
     conversationId,
     mode,
     attachmentFileIds: attachmentFileIds && attachmentFileIds.length > 0 ? attachmentFileIds : null,
+    contextRefs: contextRefs && contextRefs.length > 0 ? contextRefs : null,
     onEvent: channel,
   });
 }
