@@ -224,9 +224,10 @@ function isInternalToolJson(candidate: string): boolean {
 function stripToolCallTags(text: string): string {
   if (!text) return text;
   let cleaned = text
-    .replace(/```[a-zA-Z0-9_-]*\s*<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>\s*```/g, "")
-    .replace(/<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>/g, "")
-    .replace(/<a?era_tool_call[\s\S]*$/g, "")
+    .replace(/```[a-zA-Z0-9_-]*\s*<\s*a?era_tool_call>[\s\S]*?<\/\s*a?era_tool_call>\s*```/g, "")
+    .replace(/<\s*a?era_tool_call>[\s\S]*?<\/\s*a?era_tool_call>/g, "")
+    .replace(/<\s*a?era_tool_call>\s*[\{\[][\s\S]*$/g, "")
+    .replace(/<\/?\s*a?era_tool_call\s*>/g, "")
     .replace(/<[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)[\s\S]*?<\/[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)>/g, "")
     .replace(/<[｜|]{1,2}DSML[｜|]{1,2}\s*(?:function_calls|calls|invoke)[\s\S]*$/g, "");
 

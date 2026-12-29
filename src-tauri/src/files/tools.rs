@@ -1531,9 +1531,28 @@ fn parse_tool_call_json_tolerant(json_str: &str) -> Result<Vec<ToolCallRequest>,
 
 /// Extracts `<aera_tool_call>{...}</aera_tool_call>` (and optional `<aera_python_code>...</aera_python_code>`)
 /// blocks from an AI response, returning `(cleaned_visible_text, parsed_tool_calls, malformed_diagnostics)`.
+fn normalize_aera_tag_whitespace(input: &str) -> String {
+    if !input.contains("< ") && !input.contains("</ ") {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for tag in [
+        "aera_tool_call",
+        "era_tool_call",
+        "aera_python_code",
+        "aera_html_code",
+    ] {
+        out = out.replace(&format!("< {tag}"), &format!("<{tag}"));
+        out = out.replace(&format!("</ {tag}"), &format!("</{tag}"));
+    }
+    out
+}
+
 pub fn extract_tool_calls_with_diagnostics(
     raw: &str,
 ) -> (String, Vec<ToolCallRequest>, Vec<String>) {
+    let normalized_raw = normalize_aera_tag_whitespace(raw);
+    let raw = normalized_raw.as_str();
     const OPEN: &str = "<aera_tool_call>";
     const CLOSE: &str = "</aera_tool_call>";
     const ERA_OPEN: &str = "<era_tool_call>";
@@ -1585,11 +1604,17 @@ pub fn extract_tool_calls_with_diagnostics(
                     }
                     cursor = json_start + close_rel + close_tag.len();
                 } else {
-                    diagnostics.push(format!(
-                        "Truncated {open_tag} tag (missing closing {close_tag})."
-                    ));
-                    cursor = raw.len();
-                    break;
+                    let rest = &raw[json_start..];
+                    if rest.trim_start().starts_with('{') || rest.trim_start().starts_with('[') {
+                        diagnostics.push(format!(
+                            "Truncated {open_tag} tag (missing closing {close_tag})."
+                        ));
+                        cursor = raw.len();
+                        break;
+                    } else {
+                        // Bare/empty `<aera_tool_call>` followed by normal prose: strip only the tag, keep the answer!
+                        cursor = json_start;
+                    }
                 }
             }
             Some((pi, 1)) => {
@@ -2142,6 +2167,7 @@ fn strip_empty_code_fences(text: &str) -> String {
 pub struct ToolCallStreamFilter {
     pending: String,
     active_close_tag: Option<&'static str>,
+    checked_body_start: bool,
 }
 
 impl Default for ToolCallStreamFilter {
@@ -2168,12 +2194,16 @@ impl ToolCallStreamFilter {
         Self {
             pending: String::new(),
             active_close_tag: None,
+            checked_body_start: false,
         }
     }
 
     /// Feeds a streamed delta and returns only the safe visible portion that should be emitted now.
     pub fn push(&mut self, delta: &str) -> String {
         self.pending.push_str(delta);
+        if self.pending.contains("< ") || self.pending.contains("</ ") {
+            self.pending = normalize_aera_tag_whitespace(&self.pending);
+        }
         let mut emit = String::new();
 
         loop {
@@ -2181,7 +2211,22 @@ impl ToolCallStreamFilter {
                 if let Some(close_idx) = self.pending.find(close_tag) {
                     self.pending.drain(..close_idx + close_tag.len());
                     self.active_close_tag = None;
+                    self.checked_body_start = false;
                     continue;
+                }
+                // Check ONCE on the first non-whitespace character after `<aera_tool_call>`:
+                // if it is NOT `{` or `[`, it's prose (bare/empty tag), so don't swallow the prose!
+                if !self.checked_body_start
+                    && matches!(close_tag, "</aera_tool_call>" | "</era_tool_call>")
+                {
+                    if let Some(first_ch) = self.pending.trim_start().chars().next() {
+                        self.checked_body_start = true;
+                        if first_ch != '{' && first_ch != '[' {
+                            self.active_close_tag = None;
+                            self.checked_body_start = false;
+                            continue;
+                        }
+                    }
                 }
                 let keep = close_tag.len().saturating_sub(1);
                 if self.pending.len() > keep {
@@ -2207,13 +2252,22 @@ impl ToolCallStreamFilter {
                 emit.push_str(&self.pending[..open_idx]);
                 self.pending.drain(..open_idx + open_tag.len());
                 self.active_close_tag = Some(close_tag);
+                self.checked_body_start = false;
                 continue;
             }
 
-            // Hold back only the longest trailing prefix that could still complete any open tag
+            // Hold back only the longest trailing prefix that could still complete any open tag (including `< ` / `</ `)
             let hold_len = Self::TAG_PAIRS
                 .iter()
                 .map(|(open_tag, _)| longest_tag_prefix_suffix(&self.pending, open_tag))
+                .chain(std::iter::once(longest_tag_prefix_suffix(
+                    &self.pending,
+                    "< aera_tool_call>",
+                )))
+                .chain(std::iter::once(longest_tag_prefix_suffix(
+                    &self.pending,
+                    "</ aera_tool_call>",
+                )))
                 .max()
                 .unwrap_or(0);
             let safe_len = self.pending.len() - hold_len;
@@ -2229,8 +2283,21 @@ impl ToolCallStreamFilter {
 
     /// Flushes any remaining safe non-tag text at end-of-stream.
     pub fn finish(&mut self) -> String {
-        if self.active_close_tag.is_some() {
+        if let Some(close_tag) = self.active_close_tag {
+            if !self.checked_body_start
+                && matches!(close_tag, "</aera_tool_call>" | "</era_tool_call>")
+            {
+                let trimmed = self.pending.trim_start();
+                if !trimmed.is_empty() && !trimmed.starts_with('{') && !trimmed.starts_with('[')
+                {
+                    self.active_close_tag = None;
+                    self.checked_body_start = false;
+                    return std::mem::take(&mut self.pending);
+                }
+            }
             self.pending.clear();
+            self.active_close_tag = None;
+            self.checked_body_start = false;
             return String::new();
         }
         std::mem::take(&mut self.pending)
@@ -2371,5 +2438,31 @@ mod stream_filter_tests {
         }
         streamed.push_str(&filter.finish());
         assert_eq!(streamed.trim(), "Sebentar ya, aku carikan dulu.");
+    }
+
+    #[test]
+    fn normalizes_spaced_aera_tool_call_and_preserves_prose_after_bare_tag() {
+        // Spaced tag `< aera_tool_call>` without closing tag followed by normal AI output
+        let raw = "< aera_tool_call>\nIni adalah jawaban lengkap dari AI.";
+        let (clean, calls, _) = extract_tool_calls_with_diagnostics(raw);
+        assert!(calls.is_empty());
+        assert_eq!(clean, "Ini adalah jawaban lengkap dari AI.");
+
+        // Stream filter also suppresses `< aera_tool_call>` and preserves the prose!
+        let mut filter = ToolCallStreamFilter::new();
+        let mut streamed = String::new();
+        for chunk in raw.as_bytes().chunks(5) {
+            streamed.push_str(&filter.push(&String::from_utf8_lossy(chunk)));
+        }
+        streamed.push_str(&filter.finish());
+        assert_eq!(streamed.trim(), "Ini adalah jawaban lengkap dari AI.");
+
+        // Spaced open & close tags around valid tool JSON still execute the tool!
+        let valid_spaced = "< aera_tool_call>{\"tool_name\":\"web_search\",\"arguments\":{\"query\":\"rust\"}}</ aera_tool_call>";
+        let (clean_v, calls_v, diags_v) = extract_tool_calls_with_diagnostics(valid_spaced);
+        assert!(diags_v.is_empty());
+        assert_eq!(clean_v, "");
+        assert_eq!(calls_v.len(), 1);
+        assert_eq!(calls_v[0].tool_name, "web_search");
     }
 }

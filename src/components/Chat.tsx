@@ -179,9 +179,10 @@ function isInternalToolJson(candidate: string): boolean {
 function stripToolCallTags(text: string): string {
   if (!text) return text;
   let cleaned = text
-    .replace(/```[a-zA-Z0-9_-]*\s*<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>\s*```/g, "")
-    .replace(/<a?era_tool_call>[\s\S]*?<\/a?era_tool_call>/g, "")
-    .replace(/<a?era_tool_call[\s\S]*$/g, "")
+    .replace(/```[a-zA-Z0-9_-]*\s*<\s*a?era_tool_call>[\s\S]*?<\/\s*a?era_tool_call>\s*```/g, "")
+    .replace(/<\s*a?era_tool_call>[\s\S]*?<\/\s*a?era_tool_call>/g, "")
+    .replace(/<\s*a?era_tool_call>\s*[\{\[][\s\S]*$/g, "")
+    .replace(/<\/?\s*a?era_tool_call\s*>/g, "")
     .replace(/```[a-zA-Z0-9_-]*\s*<aera_python_code>[\s\S]*?<\/aera_python_code>\s*```/g, "")
     .replace(/<aera_python_code>[\s\S]*?<\/aera_python_code>/g, "")
     .replace(/<aera_python_code[\s\S]*$/g, "")
