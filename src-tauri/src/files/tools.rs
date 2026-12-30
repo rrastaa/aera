@@ -1331,6 +1331,12 @@ pub fn build_file_workspace_system_prompt(
             "excel",
             "spreadsheet",
             "csv",
+            "html",
+            "htm",
+            "webpage",
+            "website",
+            "halaman web",
+            "landing page",
             "markdown",
             "export",
             "ekspor",
@@ -1419,7 +1425,7 @@ pub fn build_file_workspace_system_prompt(
          - inspect_spreadsheet: {{\"file_id\": \"...\", \"sample_rows\": 15}}\n\
          - analyze_spreadsheet: {{\"file_id\": \"...\", \"sheet_name\": \"Sheet1\", \"row_offset\": 0, \"row_limit\": 60}}\n\
          - create_document: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"report.docx\", \"format\": \"docx|pdf|md|txt|html\", \"sections\": [{{\"heading\": \"...\", \"level\": 2, \"paragraphs\": [\"...\"], \"bullets\": [\"...\"], \"table\": {{\"headers\": [...], \"rows\": [[...]]}}}}]}}\n\
-         - create_html: {{\"title\": \"...\", \"filename\": \"page.html\", \"html_content\": \"<!DOCTYPE html>...\"}} (OR omit `html_content` in the JSON and put raw HTML right after `<aera_tool_call>` inside `<aera_html_code>...</aera_html_code>` to avoid JSON escaping!)\n\
+         - create_html: {{\"title\": \"...\", \"filename\": \"page.html\"}} + <aera_html_code>\\n<!DOCTYPE html>...\\n</aera_html_code> (self-contained HTML with inline `<style>` CSS and `<script>` JS is saved verbatim; NEVER put raw HTML in ```html chat blocks when the user asks to generate an HTML file!)\n\
          - export_pdf: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"summary.pdf\", \"sections\": [...]}}\n\
          - create_spreadsheet: {{\"title\": \"...\", \"filename\": \"data.xlsx\", \"format\": \"xlsx|csv\", \"sheets\": [{{\"name\": \"Summary\", \"headers\": [...], \"rows\": [[...]]}}]}}\n\
          - create_presentation: {{\"title\": \"...\", \"subtitle\": \"...\", \"filename\": \"deck.pptx\", \"theme\": \"white|dark|minimal|corporate|warm\", \"background_color\": \"#FFFFFF\", \"title_color\": \"#0F172A\", \"text_color\": \"#334155\", \"accent_color\": \"#2563EB\", \"font_family\": \"Calibri\", \"template_file_id\": \"optional-uploaded-pptx-id\", \"background_image_file_id\": \"optional-bg-image-id\", \"slides\": [{{\"title\": \"...\", \"subtitle\": \"...\", \"layout\": \"cover|title_and_bullets|two_column|section_header|image_right|image_left|full_image\", \"source_template_slide\": 1, \"slot_texts\": [\"optional explicit text per template slot\"], \"bullets\": [\"...\"], \"second_column_bullets\": [\"...\"], \"image_file_id\": \"optional-image-id\", \"image_caption\": \"...\", \"table\": {{\"headers\": [...], \"rows\": [[...]]}}, \"notes\": \"...\"}}]}}\n\
@@ -1455,14 +1461,14 @@ pub fn build_file_workspace_system_prompt(
               <aera_grill_question>{{\"step\": 1, \"total_estimate\": 2, \"question\": \"...\", \"options\": [{{\"label\": \"...\", \"recommended\": true}}, {{\"label\": \"...\", \"recommended\": false}}], \"allow_custom\": true, \"custom_placeholder\": \"Atau ketik detail lainnya...\"}}</aera_grill_question>\n\
            5. After 1–2 answers, immediately present the concise locked brief using:\n\
               <aera_grill_ready>{{\"title\": \"Ringkasan Brief Siap Dieksekusi\", \"summary_points\": [\"Point 1\", \"Point 2\", \"Point 3\"], \"cta_label\": \"Lanjut Buat Sekarang\"}}</aera_grill_ready>\n\
-           6. As soon as the user clicks the confirmation button or confirms ('Lanjut buat sekarang', 'gass', 'lanjut'), IMMEDIATELY emit `<aera_tool_call>` + `<aera_python_code>` to generate the file right away — do NOT reply with only 'Aku mulai membaca template...' without executing the tool!\n\n\
+           6. As soon as the user clicks the confirmation button or confirms ('Lanjut buat sekarang', 'gass', 'lanjut'), IMMEDIATELY emit `<aera_tool_call>` (plus `<aera_html_code>` for HTML files or `<aera_python_code>` for Python-generated DOCX/PDF/PPTX) to generate the file right away — do NOT reply with only 'Aku mulai...' or paste raw code blocks in chat without executing the tool!\n\n\\
          PDF VISUALS & POWERPOINT STYLING CAPABILITIES:\n\
          1. PDF Color, Font & Visual Perception: Attached PDFs automatically include rendered visual page previews AND deterministic `[PDF Visual, Color & Typography Metadata]` (dominant page background hex such as `#FFFFFF`, accent/foreground hex colors, embedded font names, and embedded image count). You can also call `inspect_pdf_visuals` on any attached PDF to get per-page hex palettes, font families, and extract embedded illustrations (`extract_images: true`) or rendered page snapshots (`render_pages_as_images: true`) as reusable image `file_id`s.\n\
          2. Full PowerPoint Styling & Templates (`create_presentation` vs `run_pptx_python`): \n\
             - Prefer `run_pptx_python` whenever the user wants visually rich, custom-designed slides (flowcharts/diagrams with arrows, timelines, KPI cards, multi-box infographics, custom vector shapes, or faithfully recreating a reference PDF's visual design & layout). In `run_pptx_python`, `OUTPUT_PATH` (string) and `ASSETS` (dict mapping each `asset_file_ids` entry to its local path) are pre-defined; always set widescreen 16:9 (`prs.slide_width = Inches(13.333); prs.slide_height = Inches(7.5)`), use blank layout (`prs.slide_layouts[6]`), ensure crisp typography with zero overlapping text, and call `prs.save(OUTPUT_PATH)`. If a script fails, AERA returns the Python traceback so you can fix and retry automatically.\n\
             - Prefer `create_presentation` for fast structured decks (defaults to clean white `#FFFFFF` with full custom hex colors, `font_family`, layouts, native tables, and embedded images) OR when cloning an uploaded `.pptx` template via `template_file_id` + `source_template_slide`.\n\
          3. Matching a Reference PDF or PPTX Template: When the user uploads a `.pptx` template and asks to match its shapes/design, call `inspect_pptx_template` to see each template slide's decorative shapes and text slots, then pass `template_file_id` + per-slide `source_template_slide` (and optional `slot_texts` for multi-card slides) into `create_presentation` (or open `ASSETS[tpl_id]` with `Presentation(ASSETS[tpl_id])` in `run_pptx_python`). For PDF references, inspect visual metadata / call `inspect_pdf_visuals` and recreate the matched palette, typography, diagrams, and extracted/generated illustrations cleanly. NEVER claim that AERA cannot control PPT background color, fonts, shapes, diagrams, or illustrations, or that PDF reading lacks color/visual information.\n\n\
-         When generating a file or image (e.g. a presentation, Word doc, PDF, Excel workbook, or AI image/illustration), plan rich, complete content or visual prompt and ALWAYS wrap the call in `<aera_tool_call>{{\"tool_name\": \"generate_image\", \"arguments\": {{...}}}}</aera_tool_call>` (NEVER output bare JSON or markdown ```json blocks without `<aera_tool_call>` tags) together with a concise explanation for the user. CRITICAL: NEVER claim that you already generated or are showing an image/file (e.g. \"Ini dia hasilnya\") unless you ACTUALLY emit the `<aera_tool_call>` block in the exact same response!"
+         When generating a file or image (e.g. an HTML page with CSS/JS, a presentation, Word doc, PDF, Excel workbook, or AI image/illustration), plan rich, complete content or visual prompt and ALWAYS wrap the call in `<aera_tool_call>{{\"tool_name\": \"...\", \"arguments\": {{...}}}}</aera_tool_call>` (for `create_html`, put the full self-contained `<!DOCTYPE html>` including `<style>` and `<script>` inside `<aera_html_code>...</aera_html_code>` right after `<aera_tool_call>`, NEVER as a ```html chat code block; NEVER output bare JSON or markdown ```json blocks without `<aera_tool_call>` tags) together with a concise explanation for the user. CRITICAL: NEVER claim that you already generated or are showing an image/file (e.g. \"Ini dia hasilnya\") unless you ACTUALLY emit the `<aera_tool_call>` block in the exact same response!"
     ))
 }
 
@@ -1734,6 +1740,121 @@ pub fn extract_tool_calls_with_diagnostics(
 pub fn extract_tool_calls_from_response(raw: &str) -> (String, Vec<ToolCallRequest>) {
     let (cleaned, calls, _) = extract_tool_calls_with_diagnostics(raw);
     (cleaned, calls)
+}
+
+/// Returns true if recent user text looks like a request to create/export an HTML page or file.
+pub fn is_html_generation_request(user_texts: &[&str]) -> bool {
+    let combined = user_texts.join("\n").to_lowercase();
+    let mentions_html = [
+        "html",
+        "htm",
+        "webpage",
+        "website",
+        "halaman web",
+        "landing page",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw));
+    if !mentions_html {
+        return false;
+    }
+    [
+        "buat",
+        "bikin",
+        "generate",
+        "create",
+        "format",
+        "ekspor",
+        "export",
+        "jadiin",
+        "jadikan",
+        "ubah ke",
+        "convert",
+        "file",
+        "simpan",
+        "save",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
+fn extract_html_title_and_filename(html: &str) -> (String, String) {
+    let lower = html.to_lowercase();
+    let title = lower
+        .find("<title>")
+        .and_then(|start| {
+            let content_start = start + "<title>".len();
+            lower[content_start..]
+                .find("</title>")
+                .map(|rel_end| html[content_start..content_start + rel_end].trim())
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(&['—', '-', '|', ':'][..]).next().unwrap_or(s).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Halaman HTML".to_string());
+
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let filename = if slug.is_empty() {
+        "page.html".to_string()
+    } else {
+        format!("{slug}.html")
+    };
+    (title, filename)
+}
+
+/// Fallback recovery when an AI model outputs a complete ```html ... ``` fenced code block
+/// (containing <!DOCTYPE html> or <html>) instead of invoking `create_html`.
+pub fn recover_fenced_html_tool_call(raw: &str) -> Option<(String, ToolCallRequest)> {
+    let fence_start = raw.find("```html").or_else(|| raw.find("```HTML"))?;
+    let after_header = raw[fence_start + 7..].trim_start_matches(|c| c == ' ' || c == '\t');
+    let code_start_offset = raw.len() - after_header.len();
+    let code_start = if raw[code_start_offset..].starts_with('\n') {
+        code_start_offset + 1
+    } else if raw[code_start_offset..].starts_with("\r\n") {
+        code_start_offset + 2
+    } else {
+        code_start_offset
+    };
+
+    let close_rel = raw[code_start..].find("```")?;
+    let close_idx = code_start + close_rel;
+    let html_content = raw[code_start..close_idx].trim();
+    let lower_html = html_content.to_lowercase();
+    if !lower_html.contains("<!doctype html") && !lower_html.contains("<html") {
+        return None;
+    }
+
+    let (title, filename) = extract_html_title_and_filename(html_content);
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(raw[..fence_start].trim_end());
+    let tail = raw[close_idx + 3..].trim_start();
+    if !tail.is_empty() {
+        if !cleaned.is_empty() {
+            cleaned.push_str("\n\n");
+        }
+        cleaned.push_str(tail);
+    }
+
+    let call = ToolCallRequest {
+        tool_name: "create_html".to_string(),
+        arguments: serde_json::json!({
+            "title": title,
+            "filename": filename,
+            "html_content": html_content,
+        }),
+    };
+    Some((cleaned, call))
 }
 
 fn looks_like_image_gen_args(obj: &serde_json::Map<String, Value>) -> bool {
@@ -2464,5 +2585,25 @@ mod stream_filter_tests {
         assert_eq!(clean_v, "");
         assert_eq!(calls_v.len(), 1);
         assert_eq!(calls_v[0].tool_name, "web_search");
+    }
+
+    #[test]
+    fn triggers_and_recovers_fenced_html_file_requests() {
+        assert!(build_file_workspace_system_prompt(&[], "buat dalam format html").is_some());
+        assert!(is_html_generation_request(&["buat dalam format html"]));
+        assert!(!is_html_generation_request(&[
+            "apa bedanya div dan span di html?"
+        ]));
+
+        let raw = "Ini hasilnya:\n```html\n<!DOCTYPE html>\n<html><head><title>GESER JANJI — Demo</title></head><body><h1>Halo</h1></body></html>\n```";
+        let (clean, call) = recover_fenced_html_tool_call(raw).expect("should recover HTML");
+        assert_eq!(clean, "Ini hasilnya:");
+        assert_eq!(call.tool_name, "create_html");
+        assert_eq!(call.arguments["filename"], "geser-janji.html");
+        assert_eq!(call.arguments["title"], "GESER JANJI");
+        assert!(call.arguments["html_content"]
+            .as_str()
+            .unwrap()
+            .contains("<!DOCTYPE html>"));
     }
 }

@@ -89,6 +89,7 @@ import {
 } from "../services/files";
 import FilePreviewModal from "./FilePreviewModal";
 import AeraLogo from "./AeraLogo";
+import ChatSearchBar, { useChatSearch } from "./ChatSearchBar";
 import GeneratedImageCard from "./GeneratedImageCard";
 
 import {
@@ -359,6 +360,16 @@ export default function Chat({
 
   // Per-conversation password lock & unlock state
   const [isConversationLocked, setIsConversationLocked] = useState(false);
+
+  const chatSearch = useChatSearch({
+    messages,
+    containerRef: conversationScrollRef,
+    enabled: Boolean(isActive && conversationId && !isConversationLocked),
+    onJumpToMatch: () => {
+      isNearBottomRef.current = false;
+      setShowScrollToBottom(true);
+    },
+  });
   const [unlockPassword, setUnlockPassword] = useState("");
   const [unlockError, setUnlockError] = useState("");
   const [isUnlocking, setIsUnlocking] = useState(false);
@@ -2253,6 +2264,23 @@ export default function Chat({
           onScroll={handleConversationScroll}
           onWheel={handleConversationWheel}
         >
+          {chatSearch.isOpen && (
+            <div className="sticky top-2.5 z-30 flex justify-end px-4 pointer-events-none">
+              <div className="pointer-events-auto">
+                <ChatSearchBar
+                  isOpen={chatSearch.isOpen}
+                  query={chatSearch.query}
+                  onQueryChange={chatSearch.setQuery}
+                  inputRef={chatSearch.inputRef}
+                  matchCount={chatSearch.matchedIds.length}
+                  activeMatchIndex={chatSearch.activeMatchIndex}
+                  onNext={chatSearch.nextMatch}
+                  onPrev={chatSearch.prevMatch}
+                  onClose={chatSearch.closeSearch}
+                />
+              </div>
+            </div>
+          )}
           {!conversationId ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center">
               <div className="grid h-[58px] w-[58px] place-items-center rounded-[18px] border border-[rgba(120,157,255,0.2)] bg-[rgba(100,143,255,0.12)] text-[#a9c0ff]">
@@ -2472,11 +2500,22 @@ export default function Chat({
                 Boolean(message.isStreaming) &&
                 Boolean(message.liveStatus);
 
+              const isSearchMatch = chatSearch.isOpen && chatSearch.matchedIdSet.has(message.id);
+              const isActiveSearchMatch =
+                chatSearch.isOpen && chatSearch.activeMatchId === message.id;
+
               return (
                 <div
                   key={message.id}
-                  className={`group flex max-w-[85%] min-w-0 items-start gap-[11px] ${
+                  data-message-id={message.id}
+                  className={`group flex max-w-[85%] min-w-0 items-start gap-[11px] rounded-2xl transition-shadow ${
                     isUser ? "self-end" : "self-start"
+                  } ${
+                    isActiveSearchMatch
+                      ? "ring-2 ring-accent ring-offset-2 ring-offset-transparent"
+                      : isSearchMatch
+                        ? "ring-1 ring-accent/45"
+                        : ""
                   }`}
                 >
                   {!isUser && (

@@ -1482,6 +1482,51 @@ fn describe_tool_activity(tool_name: &str, arguments: &serde_json::Value) -> Str
 }
 
 /// Runs AI-directed file tools emitted in `<aera_tool_call>...</aera_tool_call>` blocks
+fn response_claims_file_generation(text: &str) -> bool {
+    if text.contains("<aera_grill_question>") || text.contains("<aera_grill_ready>") {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let mentions_tool_name = [
+        "create_html",
+        "create_document",
+        "export_pdf",
+        "create_spreadsheet",
+        "create_presentation",
+        "run_docx_python",
+        "run_pdf_python",
+        "run_pptx_python",
+        "generate_image",
+    ]
+    .iter()
+    .any(|t| lower.contains(t));
+    if mentions_tool_name {
+        return true;
+    }
+    let claims_created = [
+        "sudah aku buatkan",
+        "sudah kubuatkan",
+        "sudah saya buatkan",
+        "sudah dibuatkan",
+        "sudah jadi",
+        "ini dia file",
+        "berikut file",
+        "file yang sudah aku buat",
+        "langsung buatkan file",
+        "i've created the file",
+        "i have created the file",
+        "here is the file",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    claims_created
+        && [
+            ".html", ".docx", ".pdf", ".pptx", ".xlsx", ".csv", ".png", "file ",
+        ]
+        .iter()
+        .any(|ext| lower.contains(ext))
+}
+
 /// with up to `MAX_FILE_TOOL_STEPS` multi-step execution and optional follow-up synthesis.
 #[allow(clippy::too_many_arguments)]
 async fn execute_ai_file_tool_loop<S>(
@@ -1511,8 +1556,25 @@ where
     let mut step = 0usize;
     let mut last_tool_summaries: Vec<String> = Vec::new();
     while step < file_tools::MAX_FILE_TOOL_STEPS {
-        let (clean_text, calls, malformed_diags) =
+        let (mut clean_text, mut calls, malformed_diags) =
             file_tools::extract_tool_calls_with_diagnostics(&response.content);
+        if calls.is_empty() {
+            let recent_user_texts: Vec<&str> = base_messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == "user")
+                .take(3)
+                .map(|m| m.content.as_str())
+                .collect();
+            if file_tools::is_html_generation_request(&recent_user_texts) {
+                if let Some((recovered_clean, recovered_call)) =
+                    file_tools::recover_fenced_html_tool_call(&response.content)
+                {
+                    clean_text = recovered_clean;
+                    calls.push(recovered_call);
+                }
+            }
+        }
         if calls.is_empty() {
             if !malformed_diags.is_empty() && step < 2 {
                 // Jika jawaban terlihat sudah lengkap dan bukan kegagalan tool generator file/gambar,
@@ -1552,6 +1614,38 @@ where
                          Keep the script concise and complete so it does not get truncated.]",
                         malformed_diags.join(" | ")
                     ),
+                });
+                let retry_req = build_ai_request(messages.clone(), model_id.to_string());
+                match gateway
+                    .generate_with_provider(primary_bound, retry_req)
+                    .await
+                {
+                    Ok(next_resp) => {
+                        response.content = next_resp.content;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if generated_files.is_empty()
+                && step < 2
+                && response_claims_file_generation(&response.content)
+            {
+                step += 1;
+                on_status("Membuat file...");
+                messages.push(AIMessage {
+                    role: "assistant".to_string(),
+                    content: response.content.clone(),
+                });
+                messages.push(AIMessage {
+                    role: "user".to_string(),
+                    content: "[AERA SYSTEM ENFORCEMENT — Your previous reply claimed you created or are creating a file, \
+                              but NO `<aera_tool_call>` tag was emitted, so NO file was actually created! \
+                              NEVER claim a file was created without emitting `<aera_tool_call>` in the exact same response. \
+                              Emit `<aera_tool_call>` NOW to actually create the file (for HTML, use \
+                              `<aera_tool_call>{\"tool_name\": \"create_html\", \"arguments\": {\"title\": \"...\", \"filename\": \"page.html\"}}</aera_tool_call>` \
+                              followed immediately by `<aera_html_code>\\n<!DOCTYPE html>...\\n</aera_html_code>`).]"
+                        .to_string(),
                 });
                 let retry_req = build_ai_request(messages.clone(), model_id.to_string());
                 match gateway

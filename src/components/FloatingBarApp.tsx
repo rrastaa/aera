@@ -43,6 +43,7 @@ import {
 
 import MarkdownMessage from "./MarkdownMessage";
 import AeraLogo from "./AeraLogo";
+import ChatSearchBar, { useChatSearch } from "./ChatSearchBar";
 import FilePreviewModal from "./FilePreviewModal";
 import GeneratedImageCard from "./GeneratedImageCard";
 import ThinkingStatus from "./ThinkingStatus";
@@ -333,6 +334,7 @@ export default function FloatingBarApp() {
   const lastSavedNoteRef = useRef({ title: "", content: "", pinned: false });
   const noteTitleRef = useRef<HTMLInputElement | null>(null);
   const noteBodyRef = useRef<HTMLTextAreaElement | null>(null);
+  const suppressNextMinimizedFocusRef = useRef(false);
   const [messages, setMessages] = useState<FloatingMessage[]>([]);
   const draftSourceIdRef = useRef(`floating-${Math.random().toString(36).slice(2)}`);
   const [input, setInput] = useState(() => loadPromptDraft(conversationId));
@@ -787,7 +789,7 @@ export default function FloatingBarApp() {
     if (activeNoteId === "list") {
       startNewFloatingNoteDraft();
     } else {
-      window.setTimeout(() => noteBodyRef.current?.focus(), 60);
+      focusFloatingNoteInput("body");
     }
   }
 
@@ -820,6 +822,28 @@ export default function FloatingBarApp() {
   }
 
   const [isConvLocked, setIsConvLocked] = useState(false);
+
+  const activeFloatingScrollRef =
+    mode === "minimized" ? miniChatScrollRef : chatScrollRef;
+
+  const chatSearch = useChatSearch({
+    messages,
+    containerRef: activeFloatingScrollRef,
+    enabled: Boolean(
+      isVisible &&
+        !isConvLocked &&
+        (mode === "text" || (mode === "minimized" && miniView === "chat")),
+    ),
+    onJumpToMatch: () => {
+      if (modeRef.current === "minimized") {
+        isMiniNearBottomRef.current = false;
+        setShowMiniScrollBtn(true);
+      } else {
+        isFloatingNearBottomRef.current = false;
+        setShowFloatingScrollBtn(true);
+      }
+    },
+  });
   const [fbUnlockPassword, setFbUnlockPassword] = useState("");
   const [fbUnlockError, setFbUnlockError] = useState("");
   const [fbUnlocking, setFbUnlocking] = useState(false);
@@ -1026,7 +1050,10 @@ export default function FloatingBarApp() {
     }
 
     ignoreBlurUntilRef.current = Date.now() + 260;
-    void setFloatingBarLayout(mode, width, height, mode !== "minimized");
+    const shouldFocus =
+      mode !== "minimized" ? true : !suppressNextMinimizedFocusRef.current;
+    suppressNextMinimizedFocusRef.current = false;
+    void setFloatingBarLayout(mode, width, height, shouldFocus);
   }, [
     isVisible,
     mode,
@@ -2269,27 +2296,67 @@ export default function FloatingBarApp() {
     window.setTimeout(attempt, 180);
   }, []);
 
+  const focusFloatingNoteInput = useCallback((prefer: "title" | "body" = "body") => {
+    const attempt = () => {
+      const primary = prefer === "title" ? noteTitleRef.current : noteBodyRef.current;
+      const fallback = prefer === "title" ? noteBodyRef.current : noteTitleRef.current;
+      const el = primary ?? fallback;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // ignore selection errors
+      }
+    };
+    window.requestAnimationFrame(attempt);
+    window.setTimeout(attempt, 70);
+    window.setTimeout(attempt, 180);
+  }, []);
+
   const handleMinimizeRef = useRef<() => void>(() => {});
   const handleExpandRef = useRef<() => void>(() => {});
 
-  // Auto-focus input whenever Floating Bar becomes visible in text mode or regains window focus
+  // Auto-focus active input whenever Floating Bar becomes visible or changes mode
   useEffect(() => {
-    if (isVisible && mode === "text") {
+    if (!isVisible) return;
+    if (mode === "text") {
       focusFloatingInput("text");
+    } else if (mode === "notes") {
+      focusFloatingNoteInput("body");
+    } else if (mode === "minimized") {
+      if (suppressNextMinimizedFocusRef.current) return;
+      if (miniView === "notes") {
+        focusFloatingNoteInput("body");
+      } else {
+        focusFloatingInput("minimized");
+      }
     }
-  }, [isVisible, mode, appearKey, focusFloatingInput]);
+  }, [isVisible, mode, miniView, appearKey, focusFloatingInput, focusFloatingNoteInput]);
 
   useEffect(() => {
     const onWindowFocus = () => {
-      if (!isVisibleRef.current || modeRef.current !== "text") return;
+      if (!isVisibleRef.current) return;
       const active = document.activeElement as HTMLElement | null;
-      if (!active || (active.tagName !== "INPUT" && active.tagName !== "TEXTAREA")) {
+      if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+        return;
+      }
+      if (modeRef.current === "text") {
         focusFloatingInput("text");
+      } else if (modeRef.current === "notes") {
+        focusFloatingNoteInput("body");
+      } else if (modeRef.current === "minimized") {
+        if (miniViewRef.current === "notes") {
+          focusFloatingNoteInput("body");
+        } else {
+          focusFloatingInput("minimized");
+        }
       }
     };
     window.addEventListener("focus", onWindowFocus);
     return () => window.removeEventListener("focus", onWindowFocus);
-  }, [focusFloatingInput]);
+  }, [focusFloatingInput, focusFloatingNoteInput]);
 
   // Press Escape anywhere in Floating Bar to hide cleanly, Cmd+M to toggle Mini Widget, or Space in Voice Mode to Send Now / Interrupt
   useEffect(() => {
@@ -2361,19 +2428,67 @@ export default function FloatingBarApp() {
       }
     });
 
-    void listen<{ mode: "text" | "voice" }>(
+    void listen<{ mode: "text" | "voice" | "notes" | "minimized"; miniView?: "chat" | "notes" }>(
       "aera:floating-bar-activate",
       (event) => {
-        const next = event.payload?.mode === "voice" ? "voice" : "text";
+        const rawMode = event.payload?.mode;
+        const next: FloatingBarMode =
+          rawMode === "voice"
+            ? "voice"
+            : rawMode === "notes"
+              ? "notes"
+              : rawMode === "minimized"
+                ? "minimized"
+                : "text";
+        const nextMiniView: "chat" | "notes" =
+          event.payload?.miniView === "notes" ? "notes" : "chat";
         ignoreBlurUntilRef.current = Date.now() + 350;
+        suppressNextMinimizedFocusRef.current = false;
+        setConvPickerOpen(false);
         setIsVisible(true);
-        setMiniView("chat");
+        setMiniView(nextMiniView);
         setMode(next);
-        setLastExpandedMode(next);
+        if (next !== "minimized") {
+          setLastExpandedMode(next);
+        }
         setAppearKey((k) => k + 1);
 
         if (next === "text") {
           focusFloatingInput("text");
+        } else if (next === "notes") {
+          void refreshNotesList();
+          setActiveNoteId((prev) => {
+            if (prev === "list") {
+              lastSavedNoteRef.current = { title: "", content: "", pinned: false };
+              setNoteTitle("");
+              setNoteContent("");
+              setNotePinned(false);
+              setNoteSaveState("idle");
+              focusFloatingNoteInput("title");
+              return "new";
+            }
+            focusFloatingNoteInput("body");
+            return prev;
+          });
+        } else if (next === "minimized") {
+          if (nextMiniView === "notes") {
+            void refreshNotesList();
+            setActiveNoteId((prev) => {
+              if (prev === "list") {
+                lastSavedNoteRef.current = { title: "", content: "", pinned: false };
+                setNoteTitle("");
+                setNoteContent("");
+                setNotePinned(false);
+                setNoteSaveState("idle");
+                focusFloatingNoteInput("title");
+                return "new";
+              }
+              focusFloatingNoteInput("body");
+              return prev;
+            });
+          } else {
+            focusFloatingInput("minimized");
+          }
         } else if (next === "voice" && !voiceSessionRef.current && voiceCaptureModeRef.current === "auto") {
           void beginVoiceSession();
         }
@@ -2400,6 +2515,7 @@ export default function FloatingBarApp() {
         }
         setConvPickerOpen(false);
         setLastExpandedMode(modeRef.current);
+        suppressNextMinimizedFocusRef.current = true;
         setMode("minimized");
       }
     }).then((fn) => {
@@ -2514,6 +2630,7 @@ export default function FloatingBarApp() {
     if (autoMinimizeOnSend) {
       setLastExpandedMode("text");
       setMiniView("chat");
+      suppressNextMinimizedFocusRef.current = true;
       setMode("minimized");
     }
     void sendMessageToAera(trimmed, {
@@ -3306,11 +3423,12 @@ export default function FloatingBarApp() {
           borderColor: "rgba(255, 255, 255, 0.11)",
           backgroundColor: `rgba(11, 11, 14, ${panelAlpha})`,
           backgroundImage: "none",
-          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.65)",
+          boxShadow: "none",
         }
       : {
           borderColor: "rgba(var(--aera-accent-rgb), 0.30)",
           backgroundImage: `radial-gradient(circle at 82% 12%, rgba(var(--aera-accent-rgb), 0.20), transparent 50%), radial-gradient(circle at 18% 88%, rgba(var(--aera-accent-rgb), 0.13), transparent 48%), linear-gradient(160deg, rgba(10, 16, 29, ${panelAlpha}) 0%, rgba(15, 24, 43, ${panelAlpha}) 55%, rgba(12, 20, 36, ${panelAlpha}) 100%)`,
+          boxShadow: "none",
         };
 
   // --- MODE 4: FLOATING QUICK NOTES (Apple Notes-style right over any app!) ---
@@ -3320,7 +3438,7 @@ export default function FloatingBarApp() {
         <div
           key={`notes-${appearKey}`}
           style={floatingSurfaceStyle}
-          className="aera-floating-enter aera-floating-surface flex h-full w-full flex-col overflow-hidden rounded-[22px] border backdrop-blur-2xl"
+          className="aera-floating-enter aera-floating-surface flex h-full w-full flex-col overflow-hidden rounded-[22px] border"
         >
           {/* Compact Notes Header (draggable) */}
           <div
@@ -3545,7 +3663,7 @@ export default function FloatingBarApp() {
           onDragOver={handleHtmlDragOver}
           onDragLeave={handleHtmlDragLeave}
           onDrop={handleHtmlDrop}
-          className={`aera-floating-enter aera-floating-surface relative flex w-full flex-col gap-2 overflow-hidden rounded-[18px] border px-3.5 py-2.5 backdrop-blur-2xl ${
+          className={`aera-floating-enter aera-floating-surface relative flex w-full flex-col gap-2 overflow-hidden rounded-[18px] border px-3.5 py-2.5 ${
             hasCustomMiniHeight ? "h-full" : "max-h-full"
           }`}
         >
@@ -3935,23 +4053,53 @@ export default function FloatingBarApp() {
               {/* Mini Scrollable Chat Output Area */}
               {messages.length > 0 ? (
                 <div className="relative flex min-h-0 flex-1 flex-col">
+                  {chatSearch.isOpen && (
+                    <div className="mb-1.5 shrink-0">
+                      <ChatSearchBar
+                        compact
+                        isOpen={chatSearch.isOpen}
+                        query={chatSearch.query}
+                        onQueryChange={chatSearch.setQuery}
+                        inputRef={chatSearch.inputRef}
+                        matchCount={chatSearch.matchedIds.length}
+                        activeMatchIndex={chatSearch.activeMatchIndex}
+                        onNext={chatSearch.nextMatch}
+                        onPrev={chatSearch.prevMatch}
+                        onClose={chatSearch.closeSearch}
+                      />
+                    </div>
+                  )}
                   <div
                     ref={miniChatScrollRef}
                     onScroll={handleMiniScroll}
                     onWheel={handleMiniWheel}
                     className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto border-t border-white/[0.07] pt-2 pr-0.5"
                   >
-                  {(miniChatSize ? messages : messages.slice(-4)).map((msg) => {
+                  {(miniChatSize || (chatSearch.isOpen && chatSearch.query.trim())
+                    ? messages
+                    : messages.slice(-4)
+                  ).map((msg) => {
                     const isUser = msg.role === "user";
                     const isThinking = !isUser && Boolean(msg.isStreaming) && !msg.content;
                     const isWorking = !isUser && Boolean(msg.isStreaming) && Boolean(msg.liveStatus);
+                    const isSearchMatch =
+                      chatSearch.isOpen && chatSearch.matchedIdSet.has(msg.id);
+                    const isActiveSearchMatch =
+                      chatSearch.isOpen && chatSearch.activeMatchId === msg.id;
 
                     return (
                       <div
                         key={msg.id}
+                        data-message-id={msg.id}
                         data-user-bubble={isUser ? "true" : undefined}
-                        className={`flex max-w-[94%] flex-col gap-0.5 ${
+                        className={`flex max-w-[94%] flex-col gap-0.5 rounded-[11px] transition-shadow ${
                           isUser ? "self-end" : "self-start"
+                        } ${
+                          isActiveSearchMatch
+                            ? "ring-2 ring-accent"
+                            : isSearchMatch
+                              ? "ring-1 ring-accent/45"
+                              : ""
                         }`}
                       >
                         {isThinking ? (
@@ -4154,7 +4302,7 @@ export default function FloatingBarApp() {
         <div
           key={`voice-${appearKey}`}
           style={floatingSurfaceStyle}
-          className="aera-floating-enter aera-floating-surface flex w-full flex-col justify-between rounded-[22px] border p-4 backdrop-blur-2xl"
+          className="aera-floating-enter aera-floating-surface flex w-full flex-col justify-between rounded-[22px] border p-4"
         >
           {/* Top Bar (draggable) */}
           <div
@@ -4534,7 +4682,7 @@ export default function FloatingBarApp() {
         onDragOver={handleHtmlDragOver}
         onDragLeave={handleHtmlDragLeave}
         onDrop={handleHtmlDrop}
-        className="aera-floating-enter aera-floating-surface relative flex max-h-full w-full flex-col overflow-hidden rounded-[22px] border backdrop-blur-2xl"
+        className="aera-floating-enter aera-floating-surface relative flex max-h-full w-full flex-col overflow-hidden rounded-[22px] border"
       >
         {renderDragOverlay(false)}
         {/* Compact Header Bar (draggable) */}
@@ -4671,6 +4819,22 @@ export default function FloatingBarApp() {
         {/* Conversation Area ABOVE Input Bar (grows upward, scrollable at max height) */}
         {messages.length > 0 && (
           <div className="relative flex min-h-0 flex-1 flex-col">
+            {chatSearch.isOpen && (
+              <div className="px-3.5 pt-2">
+                <ChatSearchBar
+                  compact
+                  isOpen={chatSearch.isOpen}
+                  query={chatSearch.query}
+                  onQueryChange={chatSearch.setQuery}
+                  inputRef={chatSearch.inputRef}
+                  matchCount={chatSearch.matchedIds.length}
+                  activeMatchIndex={chatSearch.activeMatchIndex}
+                  onNext={chatSearch.nextMatch}
+                  onPrev={chatSearch.prevMatch}
+                  onClose={chatSearch.closeSearch}
+                />
+              </div>
+            )}
             <div
               ref={chatScrollRef}
               onScroll={handleFloatingScroll}
@@ -4681,13 +4845,24 @@ export default function FloatingBarApp() {
               const isUser = msg.role === "user";
               const isThinking = !isUser && Boolean(msg.isStreaming) && !msg.content;
               const isWorking = !isUser && Boolean(msg.isStreaming) && Boolean(msg.liveStatus);
+              const isSearchMatch =
+                chatSearch.isOpen && chatSearch.matchedIdSet.has(msg.id);
+              const isActiveSearchMatch =
+                chatSearch.isOpen && chatSearch.activeMatchId === msg.id;
 
               return (
                 <div
                   key={msg.id}
+                  data-message-id={msg.id}
                   data-user-bubble={isUser ? "true" : undefined}
-                  className={`flex max-w-[92%] flex-col gap-1 ${
+                  className={`flex max-w-[92%] flex-col gap-1 rounded-[13px] transition-shadow ${
                     isUser ? "self-end" : "self-start"
+                  } ${
+                    isActiveSearchMatch
+                      ? "ring-2 ring-accent"
+                      : isSearchMatch
+                        ? "ring-1 ring-accent/45"
+                        : ""
                   }`}
                 >
                   {isThinking ? (

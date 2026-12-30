@@ -366,15 +366,22 @@ fn position_floating_bar_window(win: &tauri::WebviewWindow, anchor: &str, width:
     let _ = win.set_position(LogicalPosition::new(x, y));
 }
 
-fn trigger_floating_bar(app: &tauri::AppHandle, mode: &str) {
+fn trigger_floating_bar(app: &tauri::AppHandle, mode: &str, mini_view: Option<&str>) {
     let Some(win) = app.get_webview_window("floating-bar") else {
         return;
     };
 
-    let (w, h) = if mode == "voice" {
-        (420.0, 320.0)
-    } else {
-        (640.0, 136.0)
+    let (w, h) = match mode {
+        "voice" => (420.0, 320.0),
+        "notes" => (560.0, 440.0),
+        "minimized" => {
+            if mini_view == Some("notes") {
+                (380.0, 320.0)
+            } else {
+                (380.0, 200.0)
+            }
+        }
+        _ => (640.0, 136.0),
     };
     #[cfg(target_os = "macos")]
     if let Ok(ns_win) = win.ns_window() {
@@ -384,11 +391,11 @@ fn trigger_floating_bar(app: &tauri::AppHandle, mode: &str) {
     {
         position_floating_bar_window(&win, mode, w, h);
         let _ = win.show();
-        let _ = win.set_focus();
     }
+    let _ = win.set_focus();
     let _ = win.emit(
         "aera:floating-bar-activate",
-        serde_json::json!({ "mode": mode }),
+        serde_json::json!({ "mode": mode, "miniView": mini_view }),
     );
 }
 
@@ -406,6 +413,9 @@ fn floating_bar_set_layout(
     #[cfg(target_os = "macos")]
     if let Ok(ns_win) = win.ns_window() {
         let _ = native::macos_bridge::show_floating_window(ns_win, &mode, width, height, focus);
+        if focus {
+            let _ = win.set_focus();
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -639,10 +649,21 @@ pub fn run() {
                     let mods = shortcut.mods;
                     if shortcut.key == Code::KeyA {
                         if mods.contains(Modifiers::ALT) && mods.contains(Modifiers::SUPER) {
-                            trigger_floating_bar(app, "voice");
+                            trigger_floating_bar(app, "voice", None);
+                            return;
+                        } else if mods.contains(Modifiers::ALT) && mods.contains(Modifiers::SHIFT) {
+                            trigger_floating_bar(app, "minimized", Some("chat"));
                             return;
                         } else if mods.contains(Modifiers::ALT) {
-                            trigger_floating_bar(app, "text");
+                            trigger_floating_bar(app, "text", None);
+                            return;
+                        }
+                    } else if shortcut.key == Code::KeyN {
+                        if mods.contains(Modifiers::ALT) && mods.contains(Modifiers::SHIFT) {
+                            trigger_floating_bar(app, "minimized", Some("notes"));
+                            return;
+                        } else if mods.contains(Modifiers::ALT) {
+                            trigger_floating_bar(app, "notes", None);
                             return;
                         }
                     }
@@ -908,14 +929,25 @@ pub fn run() {
                 }
             }
 
-            // Daftarkan global shortcut: Option + A (Text Mode), Option + Command + A (Voice Mode), & Option + Shift + S (Screen Vision)
+            // Daftarkan global shortcut:
+            // - Option + A (Floating Chat), Option + Command + A (Voice Mode)
+            // - Option + N (Floating Notes), Option + Shift + A (Minimized Chat), Option + Shift + N (Minimized Notes)
+            // - Option + Shift + S (Screen Vision)
             {
                 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
                 let text_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyA);
                 let voice_shortcut =
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyA);
+                let notes_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyN);
+                let mini_chat_shortcut =
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyA);
+                let mini_notes_shortcut =
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyN);
                 let _ = app.global_shortcut().register(text_shortcut);
                 let _ = app.global_shortcut().register(voice_shortcut);
+                let _ = app.global_shortcut().register(notes_shortcut);
+                let _ = app.global_shortcut().register(mini_chat_shortcut);
+                let _ = app.global_shortcut().register(mini_notes_shortcut);
                 let default_sv = "Alt+Shift+KeyS";
                 if let Ok(sv_shortcut) = default_sv.parse::<Shortcut>() {
                     if app.global_shortcut().register(sv_shortcut).is_ok() {

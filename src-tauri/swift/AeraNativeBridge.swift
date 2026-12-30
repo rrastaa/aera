@@ -770,6 +770,9 @@ private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @un
         )
         p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 2)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
         p.isFloatingPanel = true
         p.becomesKeyOnlyIfNeeded = false
         p.hidesOnDeactivate = false
@@ -784,10 +787,22 @@ private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @un
         tauriWindow.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
         contentView.frame = NSRect(x: 0, y: 0, width: 640, height: 136)
         contentView.autoresizingMask = [.width, .height]
+        clearTransparencyAndShadows(in: contentView)
         p.contentView = contentView
+        p.invalidateShadow()
         tauriWindow.orderOut(nil)
 
         panel = p
+    }
+
+    private func clearTransparencyAndShadows(in view: NSView) {
+        view.wantsLayer = true
+        view.layer?.isOpaque = false
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.layer?.shadowOpacity = 0
+        for subview in view.subviews {
+            clearTransparencyAndShadows(in: subview)
+        }
     }
 
     func showAndPosition(anchor: String, width: Double, height: Double, shouldFocus: Bool) -> Bool {
@@ -835,6 +850,9 @@ private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @un
 
         p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 2)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
 
         hideToken &+= 1
         let targetFrame = NSRect(x: x, y: y, width: w, height: h)
@@ -877,6 +895,7 @@ private final class AeraFloatingPanelController: NSObject, NSWindowDelegate, @un
                 p.makeFirstResponder(cv)
             }
         }
+        p.invalidateShadow()
         return true
     }
 
