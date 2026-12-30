@@ -1093,12 +1093,108 @@ fn load_conversation_history(
         .collect())
 }
 
+const HISTORY_MAX_MESSAGES: usize = 16;
+const HISTORY_MAX_CHARS: usize = 48_000;
+const HISTORY_RECENT_FULL_TURNS: usize = 4;
+const HISTORY_OLD_MSG_MAX_CHARS: usize = 1_500;
+const HISTORY_SUMMARY_LINE_CHARS: usize = 140;
+const HISTORY_SUMMARY_MAX_CHARS: usize = 2_400;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.char_indices();
+    if let Some((idx, _)) = iter.nth(max_chars) {
+        let mut out = text[..idx].trim_end().to_string();
+        out.push('…');
+        out
+    } else {
+        text.to_string()
+    }
+}
+
+/// Membatasi riwayat chat yang dikirim ke AI dengan sliding window, batas karakter,
+/// pemangkasan pesan lama yang terlalu panjang, dan ringkasan deterministik untuk pesan yang terpotong.
+fn compact_conversation_history(history: Vec<AIMessage>) -> (Vec<AIMessage>, Option<String>) {
+    let non_system: Vec<AIMessage> = history
+        .into_iter()
+        .filter(|m| m.role != "system")
+        .collect();
+
+    let total = non_system.len();
+    if total == 0 {
+        return (non_system, None);
+    }
+
+    let recent_full_start = total.saturating_sub(HISTORY_RECENT_FULL_TURNS);
+    let mut kept_rev: Vec<AIMessage> = Vec::with_capacity(total.min(HISTORY_MAX_MESSAGES));
+    let mut used_chars: usize = 0;
+
+    for (idx, mut msg) in non_system.iter().cloned().enumerate().rev() {
+        let is_recent_full = idx >= recent_full_start;
+        if !is_recent_full && msg.content.chars().count() > HISTORY_OLD_MSG_MAX_CHARS {
+            let trimmed = truncate_chars(&msg.content, HISTORY_OLD_MSG_MAX_CHARS);
+            msg.content = format!("{trimmed}\n[truncated earlier message]");
+        }
+
+        let msg_chars = msg.content.chars().count();
+        let must_keep = kept_rev.len() < 2;
+        if !must_keep
+            && (kept_rev.len() >= HISTORY_MAX_MESSAGES
+                || used_chars.saturating_add(msg_chars) > HISTORY_MAX_CHARS)
+        {
+            break;
+        }
+
+        used_chars = used_chars.saturating_add(msg_chars);
+        kept_rev.push(msg);
+    }
+
+    kept_rev.reverse();
+    let dropped_count = total.saturating_sub(kept_rev.len());
+    if dropped_count == 0 {
+        return (kept_rev, None);
+    }
+
+    let mut summary_lines: Vec<String> = Vec::new();
+    let mut summary_chars: usize = 0;
+    for msg in non_system.iter().take(dropped_count) {
+        let compact_line = msg
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if compact_line.is_empty() {
+            continue;
+        }
+        let role_tag = if msg.role == "assistant" { "Assistant" } else { "User" };
+        let snippet = truncate_chars(&compact_line, HISTORY_SUMMARY_LINE_CHARS);
+        let line = format!("- {role_tag}: {snippet}");
+        let line_len = line.chars().count() + 1;
+        if summary_chars.saturating_add(line_len) > HISTORY_SUMMARY_MAX_CHARS {
+            break;
+        }
+        summary_chars = summary_chars.saturating_add(line_len);
+        summary_lines.push(line);
+    }
+
+    let summary_block = if summary_lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Earlier Conversation Summary ({dropped_count} older messages compacted to save context):\n{}",
+            summary_lines.join("\n")
+        ))
+    };
+
+    (kept_rev, summary_block)
+}
+
 // Menyusun payload pesan lengkap (identitas sistem AERA + preferensi pengguna + memori relevan + riwayat kronologis SQLite)
 fn build_request_messages(
     database: &Database,
     conversation_id: &str,
 ) -> Result<Vec<AIMessage>, String> {
-    let history = load_conversation_history(database, conversation_id)?;
+    let raw_history = load_conversation_history(database, conversation_id)?;
+    let (history, compacted_summary) = compact_conversation_history(raw_history);
     let user_preferences = preferences::load(database)?;
 
     let latest_user_query = history
@@ -1114,6 +1210,13 @@ fn build_request_messages(
 
     let mut built =
         identity::with_system_context(history.clone(), &user_preferences, &relevant_memories);
+
+    if let Some(summary) = compacted_summary {
+        if let Some(sys_msg) = built.first_mut().filter(|m| m.role == "system") {
+            sys_msg.content.push_str("\n\n");
+            sys_msg.content.push_str(&summary);
+        }
+    }
 
     // Selalu sertakan tanggal & waktu lokal aktual dari jam sistem Mac pengguna pada setiap percakapan
     if let Some(sys_msg) = built.first_mut().filter(|m| m.role == "system") {
@@ -5682,5 +5785,32 @@ mod provider_variant_integration_tests {
             drop(db);
             let _ = std::fs::remove_file(path);
         });
+    }
+
+    #[test]
+    fn compacts_long_conversation_history_and_truncates_old_turns() {
+        let mut history = Vec::new();
+        for i in 0..24 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let content = if i == 16 {
+                "x".repeat(3000)
+            } else {
+                format!("Message number {i}")
+            };
+            history.push(AIMessage {
+                role: role.to_string(),
+                content,
+            });
+        }
+
+        let (kept, summary) = compact_conversation_history(history);
+        assert_eq!(kept.len(), HISTORY_MAX_MESSAGES);
+        assert_eq!(kept.last().unwrap().content, "Message number 23");
+        // Message 16 is inside the 16-message window (indices 8..24), but outside the latest 4 turns (20..24)
+        let msg16 = kept.iter().find(|m| m.content.contains("[truncated earlier message]"));
+        assert!(msg16.is_some());
+        let summary_text = summary.expect("expected summary for 8 dropped messages");
+        assert!(summary_text.contains("8 older messages compacted"));
+        assert!(summary_text.contains("Message number 0"));
     }
 }
